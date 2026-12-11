@@ -3,6 +3,7 @@
 //! ⚠️ [`graph`] 原名 `sacore::render`（避免出现 `render::render`）。
 
 pub mod diffraction;
+pub mod directivity;
 pub mod graph;
 pub mod late;
 pub mod spatial;
