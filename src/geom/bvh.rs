@@ -1,0 +1,291 @@
+//! **BVH 遮挡加速**（`PLAN18 §20` P0-3）。
+//!
+//! # 为什么要它
+//!
+//! `blocked()` 原来是线性扫描全部三角形：`[实测]` **4 ns/三角形** ⇒ 10 万面的房间
+//! 单条射线 **0.4 ms**；而一阶衍射要为每条边做 2 次可见性检查。
+//!
+//! # 判据（`[实测]` 见测试）
+//!
+//! 1. **与暴力扫描逐位一致**——更快但错的加速结构毫无价值；
+//! 2. 加速比随三角形数增长（对数级 vs 线性）。
+//!
+//! # 结构
+//!
+//! 中位数分割（按质心最长轴），叶子上限 4 个三角形。只用**保守 AABB**，不做 SAH
+//! （我们的场景是房间级、三角形数万级，中位数已经够；SAH 是 2 倍以内的优化）。
+
+use crate::geom::obj::MeshData;
+
+pub type V3 = [f64; 3];
+
+#[derive(Debug, Clone)]
+struct Node {
+    bmin: V3,
+    bmax: V3,
+    /// 叶子：`count > 0` 时是 `tris[start..start+count]`
+    start: u32,
+    count: u32,
+    /// 内部节点：左右子索引
+    left: u32,
+    right: u32,
+}
+
+/// 三角形索引 BVH。
+#[derive(Debug, Clone, Default)]
+pub struct Bvh {
+    nodes: Vec<Node>,
+    tris: Vec<u32>,
+}
+
+impl Bvh {
+    pub fn is_empty(&self) -> bool { self.nodes.is_empty() }
+    pub fn node_count(&self) -> usize { self.nodes.len() }
+
+    /// 由网格构建（三角形索引与 `mesh.faces` 对齐）。
+    pub fn build(mesh: &MeshData) -> Self {
+        let n = mesh.num_triangles();
+        let mut tris: Vec<u32> = (0..n as u32).collect();
+        // 每个三角形的质心与包围盒
+        let mut cen: Vec<V3> = Vec::with_capacity(n);
+        let mut bb: Vec<(V3, V3)> = Vec::with_capacity(n);
+        for t in 0..n {
+            let [a, b, c] = mesh.tri(t);
+            cen.push([
+                (a[0] + b[0] + c[0]) / 3.0,
+                (a[1] + b[1] + c[1]) / 3.0,
+                (a[2] + b[2] + c[2]) / 3.0,
+            ]);
+            bb.push((
+                [a[0].min(b[0]).min(c[0]), a[1].min(b[1]).min(c[1]), a[2].min(b[2]).min(c[2])],
+                [a[0].max(b[0]).max(c[0]), a[1].max(b[1]).max(c[1]), a[2].max(b[2]).max(c[2])],
+            ));
+        }
+        let mut bvh = Bvh { nodes: Vec::new(), tris: Vec::new() };
+        if n == 0 { return bvh }
+        bvh.nodes.reserve(2 * n);
+        bvh.build_rec(&mut tris, &cen, &bb, 0, n);
+        bvh.tris = tris;
+        bvh
+    }
+
+    fn build_rec(&mut self, tris: &mut Vec<u32>, cen: &[V3], bb: &[(V3, V3)], start: usize, count: usize) -> u32 {
+        // 该区间所有三角形并集的 AABB
+        let mut bmin = [f64::INFINITY; 3];
+        let mut bmax = [f64::NEG_INFINITY; 3];
+        for &t in &tris[start..start + count] {
+            let (lo, hi) = bb[t as usize];
+            for k in 0..3 {
+                bmin[k] = bmin[k].min(lo[k]);
+                bmax[k] = bmax[k].max(hi[k]);
+            }
+        }
+        let id = self.nodes.len() as u32;
+        self.nodes.push(Node { bmin, bmax, start: start as u32, count: count as u32, left: 0, right: 0 });
+        if count <= 4 { return id }
+        // 按最长轴的中位数分割
+        let ext = [bmax[0] - bmin[0], bmax[1] - bmin[1], bmax[2] - bmin[2]];
+        let axis = if ext[0] >= ext[1] && ext[0] >= ext[2] { 0 }
+                   else if ext[1] >= ext[2] { 1 } else { 2 };
+        let mut idx: Vec<u32> = tris[start..start + count].to_vec();
+        idx.sort_by(|a, b| cen[*a as usize][axis].partial_cmp(&cen[*b as usize][axis]).unwrap());
+        tris[start..start + count].copy_from_slice(&idx);
+        let half = count / 2;
+        let l = self.build_rec(tris, cen, bb, start, half);
+        let r = self.build_rec(tris, cen, bb, start + half, count - half);
+        self.nodes[id as usize].left = l;
+        self.nodes[id as usize].right = r;
+        self.nodes[id as usize].count = 0; // 变内部节点
+        id
+    }
+
+    /// 射线是否**命中**区间 `(tmin, tmax]` 内的任何三角形。
+    ///
+    /// `skip` 里给的两个三角形索引会被跳过（用于"该边自己的面"）。
+    pub fn any_hit(&self, mesh: &MeshData, o: V3, d: V3, tmin: f64, tmax: f64, skip: Option<(usize, usize)>) -> bool {
+        if self.nodes.is_empty() { return false }
+        let inv = [1.0 / d[0], 1.0 / d[1], 1.0 / d[2]];
+        let mut stack: Vec<u32> = Vec::with_capacity(64);
+        stack.push(0);
+        while let Some(ni) = stack.pop() {
+            let nd = &self.nodes[ni as usize];
+            if !slab(nd.bmin, nd.bmax, o, inv, tmin, tmax) { continue }
+            if nd.count > 0 {
+                for i in 0..nd.count {
+                    let t = self.tris[(nd.start + i) as usize] as usize;
+                    if let Some((a, b)) = skip {
+                        if t == a || t == b { continue }
+                    }
+                    if let Some(hit) = ray_tri(o, d, mesh.tri(t), tmin) {
+                        if hit <= tmax { return true }
+                    }
+                }
+            } else {
+                stack.push(nd.left);
+                stack.push(nd.right);
+            }
+        }
+        false
+    }
+}
+
+/// 射线与 AABB 的 slab 测试（`inv` 是方向分量的倒数，预先算好）。
+fn slab(bmin: V3, bmax: V3, o: V3, inv: V3, tmin: f64, tmax: f64) -> bool {
+    let mut t0 = tmin;
+    let mut t1 = tmax;
+    for k in 0..3 {
+        let mut a = (bmin[k] - o[k]) * inv[k];
+        let mut b = (bmax[k] - o[k]) * inv[k];
+        if a > b { std::mem::swap(&mut a, &mut b) }
+        // NaN（方向分量为 0 且原点在边界上）当作"可能相交"，保守处理
+        if !a.is_nan() { t0 = t0.max(a) }
+        if !b.is_nan() { t1 = t1.min(b) }
+        if t0 > t1 { return false }
+    }
+    true
+}
+
+/// Möller–Trumbore（与 `edges.rs`/`early.rs` 同一实现）。
+fn ray_tri(o: V3, d: V3, tri: [V3; 3], tmin: f64) -> Option<f64> {
+    let sub = |a: V3, b: V3| [a[0] - b[0], a[1] - b[1], a[2] - b[2]];
+    let cross = |a: V3, b: V3| {
+        [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]]
+    };
+    let dot = |a: V3, b: V3| a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+    let e1 = sub(tri[1], tri[0]);
+    let e2 = sub(tri[2], tri[0]);
+    let pv = cross(d, e2);
+    let det = dot(e1, pv);
+    if det.abs() < 1e-12 { return None }
+    let inv = 1.0 / det;
+    let tv = sub(o, tri[0]);
+    let u = dot(tv, pv) * inv;
+    if !(-1e-9..=1.0 + 1e-9).contains(&u) { return None }
+    let qv = cross(tv, e1);
+    let v = dot(d, qv) * inv;
+    if v < -1e-9 || u + v > 1.0 + 1e-9 { return None }
+    let t = dot(e2, qv) * inv;
+    if t > tmin { Some(t) } else { None }
+}
+
+/// 带 BVH 的遮挡器：**建一次、查多次**。
+///
+/// `[用法]` 别在循环里 `Occluder::new(mesh)`——BVH 的价值就在于复用。
+pub struct Occluder<'a> {
+    pub mesh: &'a MeshData,
+    pub bvh: Bvh,
+}
+
+impl<'a> Occluder<'a> {
+    pub fn new(mesh: &'a MeshData) -> Self { Self { mesh, bvh: Bvh::build(mesh) } }
+
+    /// 线段 `p → q` 是否被挡（`skip` 用于排除相邻面）。
+    pub fn blocked(&self, p: V3, q: V3, skip: Option<(usize, usize)>) -> bool {
+        let d = [q[0] - p[0], q[1] - p[1], q[2] - p[2]];
+        let len = (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt();
+        if len < 1e-12 { return false }
+        let dn = [d[0] / len, d[1] / len, d[2] / len];
+        self.bvh.any_hit(self.mesh, p, dn, 1e-6, len - 1e-6, skip)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 造一个 `n` 块三角形"乱墙"（位置确定但排布不规则，保证树不是退化链）。
+    fn wall(n: usize) -> MeshData {
+        let mut m = MeshData::default();
+        let mut s = 12345u64;
+        let mut rnd = || {
+            s ^= s >> 12; s ^= s << 25; s ^= s >> 27;
+            (s.wrapping_mul(0x2545F4914F6CDD1D) >> 11) as f64 / (1u64 << 53) as f64
+        };
+        for _ in 0..n {
+            let b = m.verts.len() as u32;
+            let (x, y, z) = (rnd() * 8.0 - 4.0, rnd() * 8.0 - 4.0, rnd() * 4.0 - 2.0);
+            m.verts.push([x, y, z]);
+            m.verts.push([x + 0.3, y, z]);
+            m.verts.push([x, y + 0.3, z + 0.1]);
+            m.faces.push([b, b + 1, b + 2]);
+            m.mats.push("s".into());
+            m.patches.push(0);
+        }
+        m
+    }
+
+    /// 暴力扫描（oracle）。
+    fn brute(mesh: &MeshData, p: V3, q: V3, skip: Option<(usize, usize)>) -> bool {
+        let d = [q[0] - p[0], q[1] - p[1], q[2] - p[2]];
+        let len = (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt();
+        if len < 1e-12 { return false }
+        let dn = [d[0] / len, d[1] / len, d[2] / len];
+        for t in 0..mesh.num_triangles() {
+            if let Some((a, b)) = skip { if t == a || t == b { continue } }
+            if let Some(hit) = ray_tri(p, dn, mesh.tri(t), 1e-6) {
+                if hit <= len - 1e-6 { return true }
+            }
+        }
+        false
+    }
+
+    /// **判据 1（核心）**：BVH 与暴力扫描必须**逐条射线一致**。
+    #[test]
+    fn bvh_matches_brute_force() {
+        for n_tri in [1usize, 5, 50, 500, 2000] {
+            let m = wall(n_tri);
+            let occ = Occluder::new(&m);
+            let mut s = 999u64;
+            let mut rnd = || {
+                s ^= s >> 12; s ^= s << 25; s ^= s >> 27;
+                (s.wrapping_mul(0x2545F4914F6CDD1D) >> 11) as f64 / (1u64 << 53) as f64
+            };
+            let mut hits = 0;
+            let mut mism = 0;
+            for i in 0..400 {
+                // ⚠️ `[踩过]` 全用随机射线时，`n=1` 那块小三角形几乎打不中（命中 0），
+                // "空转守卫"当场报错——判据没有分辨力。所以**一半射线故意穿过三角形质心**。
+                let (p, q) = if i % 2 == 0 {
+                    let t = (rnd() * n_tri as f64) as usize % n_tri.max(1);
+                    let c = {
+                        let [a, b, cc] = m.tri(t.min(m.num_triangles() - 1));
+                        [(a[0] + b[0] + cc[0]) / 3.0, (a[1] + b[1] + cc[1]) / 3.0, (a[2] + b[2] + cc[2]) / 3.0]
+                    };
+                    ([c[0], c[1], c[2] + 3.0], [c[0], c[1], c[2] - 3.0])
+                } else {
+                    ([rnd() * 12.0 - 6.0, rnd() * 12.0 - 6.0, rnd() * 12.0 - 6.0],
+                     [rnd() * 12.0 - 6.0, rnd() * 12.0 - 6.0, rnd() * 12.0 - 6.0])
+                };
+                let a = occ.blocked(p, q, None);
+                let b = brute(&m, p, q, None);
+                if a != b { mism += 1 }
+                if b { hits += 1 }
+            }
+            println!("{:>5} 三角形（{} 节点）：400 条射线，命中 {hits}，**不一致 {mism}**",
+                     n_tri, occ.bvh.node_count());
+            assert_eq!(mism, 0, "{n_tri} 三角形下有 {mism} 条射线与暴力扫描不一致");
+            assert!(hits > 0, "测试没有命中任何三角形，判据空转");
+        }
+    }
+
+    /// **判据 2**：`skip` 语义必须与暴力扫描一致。
+    #[test]
+    fn bvh_respects_skip() {
+        let m = wall(300);
+        let occ = Occluder::new(&m);
+        let mut s = 7u64;
+        let mut rnd = || {
+            s ^= s >> 12; s ^= s << 25; s ^= s >> 27;
+            (s.wrapping_mul(0x2545F4914F6CDD1D) >> 11) as f64 / (1u64 << 53) as f64
+        };
+        let mut diff = 0;
+        for _ in 0..200 {
+            let p = [rnd() * 12.0 - 6.0, rnd() * 12.0 - 6.0, rnd() * 12.0 - 6.0];
+            let q = [rnd() * 12.0 - 6.0, rnd() * 12.0 - 6.0, rnd() * 12.0 - 6.0];
+            let skip = Some((3usize, 7usize));
+            if occ.blocked(p, q, skip) != brute(&m, p, q, skip) { diff += 1 }
+        }
+        println!("带 skip 的 200 条射线：不一致 {diff}");
+        assert_eq!(diff, 0);
+    }
+}

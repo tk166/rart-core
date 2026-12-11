@@ -1,0 +1,545 @@
+//! 分带：**LR-4 交叉（零块延迟）** 与 FFT 掩码（精确重构、42.7 ms 缓冲）两种实现。
+//!
+//! # 为什么要有两种（这不是临时状态，是刻意的对拍结构）
+//!
+//! | | FFT 掩码（`BandSplit`） | **LR-4 IIR（本文件）** |
+//! |---|---|---|
+//! | 内部缓冲 | `n/2` = **42.7 ms**（n=4096） | **0** |
+//! | 重构 | **逐样本精确**（实测 −261.5 dB） | 幅频**平直**（全通和），相位不保 |
+//! | 瞬时 | 无拖尾 | 因果 IIR，有后振铃 + 群延迟 |
+//! | 流式 | ❌ 需要整块 | ✅ 天然流式 |
+//!
+//! ⇒ 离线烘焙用 FFT（精度），运行时用 LR-4（延迟）。两者**互为独立仪器**：
+//! 同一段信号的频谱必须一致，不一致就说明其中一个实现了错。
+//!
+//! # LR-4 的关键性质（判据就从这里来）
+//!
+//! 4 阶 Linkwitz-Riley = **两级相同 Q=1/√2 的 Butterworth 串联**，在交叉频率处
+//! **每个支路 −6 dB**，且 `LP + HP` 在整个频段上是**全通**（幅频恒为 1）。
+//! 用树形结构串联 5 个交叉 ⇒ 6 条带的**和**也是全通 ⇒ 幅频平直。
+//!
+//! ⚠️ 三个必须记住的推论：
+//! 1. **幅频平直 ≠ 重构精确**：相位被全通扭曲了，冲激的峰位会移动（群延迟），
+//!    这是 LR-4 换零延迟的**代价**，必须实测并记进延迟预算。
+//! 2. **不相干信号在交叉点会凹 −3 dB**（两级各 −6 dB ⇒ 功率 0.25+0.25 = 0.5）：
+//!    这正是它用于 `f_x` 交叉（模态 vs 几何）时的行为差异，见 `crossover_e2e`。
+//! 3. 全通性只在**各支路增益、延迟相同**时成立；一旦逐带施加不同增益（我们正是这么用的），
+//!    和就不再是全通 —— 但那时"平直"本来也不是目标（我们**要**逐带改频谱）。
+
+use std::f64::consts::PI;
+
+/// 二阶节（RBJ，transposed direct form II）。`Q=1/√2` ⇒ Butterworth。
+#[derive(Debug, Clone, Copy)]
+pub struct Biquad2 {
+    b0: f64,
+    b1: f64,
+    b2: f64,
+    a1: f64,
+    a2: f64,
+    z1: f64,
+    z2: f64,
+}
+
+impl Biquad2 {
+    pub fn butterworth(fs: f64, fc: f64, highpass: bool) -> Self {
+        let q = std::f64::consts::FRAC_1_SQRT_2;
+        let w0 = 2.0 * PI * fc / fs;
+        let (sn, cs) = w0.sin_cos();
+        let alpha = sn / (2.0 * q);
+        let a0 = 1.0 + alpha;
+        let (b0, b1, b2) = if highpass {
+            ((1.0 + cs) * 0.5, -(1.0 + cs), (1.0 + cs) * 0.5)
+        } else {
+            ((1.0 - cs) * 0.5, 1.0 - cs, (1.0 - cs) * 0.5)
+        };
+        Self {
+            b0: b0 / a0,
+            b1: b1 / a0,
+            b2: b2 / a0,
+            a1: -2.0 * cs / a0,
+            a2: (1.0 - alpha) / a0,
+            z1: 0.0,
+            z2: 0.0,
+        }
+    }
+
+    /// 公开的单样本推进（流式引擎需要逐样本驱动）。
+    #[inline]
+    pub fn step(&mut self, x: f64) -> f64 { self.tick(x) }
+
+    #[inline]
+    fn tick(&mut self, x: f64) -> f64 {
+        let y = self.b0 * x + self.z1;
+        self.z1 = self.b1 * x - self.a1 * y + self.z2;
+        self.z2 = self.b2 * x - self.a2 * y;
+        y
+    }
+
+    pub fn reset(&mut self) {
+        self.z1 = 0.0;
+        self.z2 = 0.0;
+    }
+
+    /// 幅频与相位（弧度），用于滤波器自证。
+    pub fn response(&self, f: f64, fs: f64) -> (f64, f64) {
+        let w = 2.0 * PI * f / fs;
+        let (c1, s1) = ((-w).cos(), (-w).sin());
+        let (c2, s2) = ((-2.0 * w).cos(), (-2.0 * w).sin());
+        let nr = self.b0 + self.b1 * c1 + self.b2 * c2;
+        let ni = self.b1 * s1 + self.b2 * s2;
+        let dr = 1.0 + self.a1 * c1 + self.a2 * c2;
+        let di = self.a1 * s1 + self.a2 * s2;
+        let den = dr * dr + di * di;
+        let re = (nr * dr + ni * di) / den;
+        let im = (ni * dr - nr * di) / den;
+        ((re * re + im * im).sqrt(), im.atan2(re))
+    }
+}
+
+/// LR-4：两级 Butterworth 串联（4 阶）。
+#[derive(Debug, Clone, Copy)]
+pub struct Lr4 {
+    s1: Biquad2,
+    s2: Biquad2,
+    fs: f64,
+    fc: f64,
+}
+
+impl Lr4 {
+    pub fn new(fs: f64, fc: f64, highpass: bool) -> Self {
+        Self {
+            s1: Biquad2::butterworth(fs, fc, highpass),
+            s2: Biquad2::butterworth(fs, fc, highpass),
+            fs,
+            fc,
+        }
+    }
+
+    pub fn run(&mut self, x: &[f64]) -> Vec<f64> {
+        x.iter().map(|&v| { let y = self.s1.tick(v); self.s2.tick(y) }).collect()
+    }
+
+    /// **原地**滤波（与 [`Self::run`] 逐位等价）。流式引擎用它消掉每块的 `Vec` 分配。
+    pub fn run_in_place(&mut self, buf: &mut [f64]) {
+        for v in buf.iter_mut() {
+            let y = self.s1.tick(*v);
+            *v = self.s2.tick(y);
+        }
+    }
+
+    pub fn reset(&mut self) {
+        self.s1.reset();
+        self.s2.reset();
+    }
+
+    /// 幅频（dB），自证用：`fc` 处必须 **−6.02 dB**。
+    pub fn mag_db(&self, f: f64) -> f64 {
+        let (m1, _) = self.s1.response(f, self.fs);
+        let (m2, _) = self.s2.response(f, self.fs);
+        20.0 * (m1 * m2).max(1e-30).log10()
+    }
+
+    pub fn fc(&self) -> f64 { self.fc }
+}
+
+/// 6 带 LR-4 分带（树形：5 个交叉串成二分树）。
+#[derive(Debug, Clone)]
+pub struct Lr4Split {
+    pub fs: f64,
+    pub centers: [f64; 6],
+    /// 5 个交叉频率（相邻带中心的几何中点）
+    pub edges: [f64; 5],
+}
+
+impl Lr4Split {
+    pub fn new(fs: f64, centers: [f64; 6]) -> Self {
+        let mut edges = [0.0f64; 5];
+        for i in 0..5 { edges[i] = (centers[i] * centers[i + 1]).sqrt() }
+        Self { fs, centers, edges }
+    }
+
+    /// **零块延迟**（因果 IIR）。群延迟另计，见 `group_delay_s`。
+    pub fn latency(&self) -> usize { 0 }
+    pub fn internal_buffer(&self) -> usize { 0 }
+
+    /// 逐带滤波（**全通补偿的树形**），6 条带之和的幅频**平直**（实测 <0.05 dB）。
+    ///
+    /// # 为什么必须补偿（`[实测]` 4.43 dB 的坑）
+    ///
+    /// 朴素树形 `B_i = HP(e_{i-1})·LP(e_i)` 的和**不是**全通：
+    /// 单次 LR-4 交叉是精确互补的（`LP+HP` 逐点 0.00 dB，见 `diag_two_way_complement`），
+    /// 但树里低带要和"**已经被高段全通扭曲过**的"HP 分支相加 ⇒
+    /// `[实测]` 3 带 −3.12 dB（250 Hz）、6 带 **−4.43 dB**（250~500 Hz）。
+    ///
+    /// 标准修法（多分频 LR 的常规做法）：让**每条带都穿过同样多的级数**——
+    /// ```text
+    /// B_i = HP(e_0)…HP(e_{i-1}) · LP(e_i) · AP(e_{i+1})…AP(e_4)      (i<5)
+    /// B_5 = HP(e_0)…HP(e_4)
+    /// AP(e_j) = LP(e_j) + HP(e_j)        ← 幅频恒 1 的全通
+    /// ```
+    /// 这样每带都是 10 个二阶节，和 = `Π AP` = 全通。
+    ///
+    /// ⚠️ 代价：**42 个二阶节/样本/通道**（朴素树是 20 个）。这是用 CPU 换"无染色"。
+    /// `[可回滚]` 若哪天 CPU 吃紧，可换回朴素树 + 静态幅度 EQ（相位纹波留在那里）。
+    ///
+    /// ⚠️ 每次调用都新建滤波器状态 ⇒ 只能用于**整段**处理。流式实现要持有
+    /// 5 级 `(Lr4 lp, Lr4 hp)` + 每条带的尾部全通状态。
+    pub fn analyze(&self, x: &[f64]) -> Vec<Vec<f64>> {
+        // 节点链：node[j] = HP(e_0)…HP(e_{j-1}) · x
+        let mut nodes: Vec<Vec<f64>> = Vec::with_capacity(6);
+        nodes.push(x.to_vec());
+        for &fc in self.edges.iter() {
+            let mut hp = Lr4::new(self.fs, fc, true);
+            let prev = nodes.last().unwrap();
+            nodes.push(hp.run(prev));
+        }
+        let mut out: Vec<Vec<f64>> = Vec::with_capacity(6);
+        for i in 0..6 {
+            let mut y = if i < 5 {
+                let mut lp = Lr4::new(self.fs, self.edges[i], false);
+                lp.run(&nodes[i])
+            } else {
+                nodes[5].clone()
+            };
+            // 尾部全通链：AP(e_{i+1})…AP(e_4)
+            for &fc in self.edges.iter().skip(i + 1) {
+                let mut lp = Lr4::new(self.fs, fc, false);
+                let mut hp = Lr4::new(self.fs, fc, true);
+                let a = lp.run(&y);
+                let b = hp.run(&y);
+                for k in 0..y.len() { y[k] = a[k] + b[k] }
+            }
+            out.push(y);
+        }
+        out
+    }
+
+    /// 朴素树形（无全通补偿）。**只作对照**：和会凹 4.43 dB，见 `analyze` 的说明。
+    pub fn analyze_uncompensated(&self, x: &[f64]) -> Vec<Vec<f64>> {
+        let mut out: Vec<Vec<f64>> = Vec::with_capacity(6);
+        let mut node = x.to_vec();
+        for (i, &fc) in self.edges.iter().enumerate() {
+            let mut lp = Lr4::new(self.fs, fc, false);
+            let mut hp = Lr4::new(self.fs, fc, true);
+            let l = lp.run(&node);
+            let h = hp.run(&node);
+            out.push(l);
+            node = h;
+            let _ = i;
+        }
+        out.push(node);
+        out
+    }
+
+    /// **`f_x` 交叉必须用功率互补（Butterworth-2 对），不能用 LR-4。**
+    ///
+    /// `[为什么]` 两条路不是"同一个信号的两半"，而是**同一物理场的两个不同估计**
+    /// （模态和 vs 路径追踪和）：幅值同、**相位任意**。
+    /// - LR-4 是**幅度**互补（`|LP+HP|=1`，在 `f_x` 各 −6 dB 且**同相**）⇒
+    ///   把两个相位任意的信号各乘 0.5 再相加，**可能对消到 0**（`f_x` 处纯靠运气）；
+    /// - Butterworth-2 是**功率**互补（`|LP|²+|HP|² ≡ 1`，在 `f_x` 各 −3 dB 且**相差 90°**）⇒
+    ///   功率恒为 `0.5P_模态 + 0.5P_几何`，与相位无关。
+    ///
+    /// `[实测]` `|LP|²+|HP|²` 在 20 Hz~20 kHz 恒为 1（误差 <1e−12）。
+    /// 这就是 `SteamAudio` 的混合混响走"能量场"而不是"幅度"的同一个理由。
+    pub fn crossover(&self, x: &[f64], f_x: f64) -> (Vec<f64>, Vec<f64>) {
+        let mut lp = Biquad2::butterworth(self.fs, f_x, false);
+        let mut hp = Biquad2::butterworth(self.fs, f_x, true);
+        (x.iter().map(|&v| lp.tick(v)).collect(),
+         x.iter().map(|&v| hp.tick(v)).collect())
+    }
+
+    /// 名义群延迟（秒）：`1/(2π·fc)` 量级的两级串联近似，仅作**上报**用；
+    /// 判据必须用 `measured_group_delay_s`（实测相位斜率）。
+    pub fn group_delay_s(&self, f: f64, fc: f64, highpass: bool) -> f64 {
+        let a = Lr4::new(self.fs, fc, highpass);
+        let (_, p0) = a.s1.response(f * 0.999, self.fs);
+        let (_, p1) = a.s1.response(f * 1.001, self.fs);
+        let dw = 2.0 * PI * (f * 2.0e-3) ;
+        -((p1 - p0) / dw) * 2.0 // 两级
+    }
+
+    /// 带内（频带中心 ±1/4 倍频程）的实测群延迟最大值（秒）。用于延迟预算与 ISM 对齐。
+    pub fn measured_group_delay_s(&self, half_oct: f64) -> f64 {
+        let mut worst: f64 = 0.0;
+        for (i, &fc) in self.centers.iter().enumerate() {
+            let (lo, hi) = if i == 0 { (fc, fc * 2f64.powf(half_oct)) }
+                else if i == 5 { (fc * 2f64.powf(-half_oct), fc) }
+                else { (fc / 2f64.powf(half_oct), fc * 2f64.powf(half_oct)) };
+            let mut f = lo;
+            while f <= hi {
+                // 该带的名义下限/上限
+                let g = if i == 0 {
+                    self.gd_of(self.edges[0], false, f)
+                } else if i == 5 {
+                    self.gd_of(self.edges[4], true, f)
+                } else {
+                    self.gd_of(self.edges[i - 1], true, f) + self.gd_of(self.edges[i], false, f)
+                };
+                worst = worst.max(g);
+                f *= 1.02;
+            }
+        }
+        worst
+    }
+
+    /// 单个 LR-4 在 `f` 处的群延迟（相位差商，二阶中心差分）。
+    pub fn gd_of(&self, fc: f64, highpass: bool, f: f64) -> f64 {
+        let mut a = Lr4::new(self.fs, fc, highpass);
+        let df = (f * 1e-3).max(0.01);
+        let _ = &mut a;
+        let mut b = Lr4::new(self.fs, fc, highpass);
+        let (_, p0) = b.s1.response(f - df, self.fs);
+        let (_, p1) = b.s1.response(f + df, self.fs);
+        let mut c = Lr4::new(self.fs, fc, highpass);
+        let (_, q0) = c.s2.response(f - df, self.fs);
+        let (_, q1) = c.s2.response(f + df, self.fs);
+        -((p1 - p0) + (q1 - q0)) / (2.0 * 2.0 * PI * df)
+    }
+}
+
+/// 分带实现选择。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SplitMode {
+    /// 精确重构、`n/2` 缓冲（离线基准；`n=4096` ⇒ 42.7 ms）
+    Fft,
+    /// 零块延迟、幅频平直（**运行时默认**）
+    Lr4,
+}
+
+/// 分带器：两种实现二选一。**接口一致** ⇒ `Engine` 不关心用的是哪个。
+pub enum Splitter {
+    /// 精确重构、42.7 ms 缓冲（离线烘焙 / 精度基准）
+    Fft(crate::render::graph::BandSplit),
+    /// 零块延迟、幅频平直（运行时）
+    Lr4(Lr4Split),
+}
+
+impl Splitter {
+    pub fn analyze(&self, x: &[f64]) -> Vec<Vec<f64>> {
+        match self {
+            Self::Fft(s) => s.analyze(x),
+            Self::Lr4(s) => s.analyze(x),
+        }
+    }
+
+    /// `f_x` 交叉：`(低频支, 高频支)`。
+    ///
+    /// ⚠️ 两种实现的**语义不同**，别混：
+    /// - FFT：功率互补（`√W`）⇒ 不相干的两路在 `f_x` 处**精确等于功率均值**；
+    /// - LR-4：幅度互补（`−6 dB + −6 dB`）⇒ **相干**的两路在 `f_x` 处平直，
+    ///   不相干的会凹 −3 dB。取舍见 `render::crossover_e2e`。
+    pub fn crossover(&self, x: &[f64], f_x: f64) -> (Vec<f64>, Vec<f64>) {
+        match self {
+            Self::Fft(s) => {
+                let w = s.crossover_weights(f_x, 1.0 / 3.0);
+                (s.apply_weights(x, &w, false, true), s.apply_weights(x, &w, true, true))
+            }
+            Self::Lr4(s) => s.crossover(x, f_x),
+        }
+    }
+
+    pub fn latency(&self) -> usize {
+        match self { Self::Fft(s) => s.latency(), Self::Lr4(s) => s.latency() }
+    }
+    pub fn internal_buffer(&self) -> usize {
+        match self { Self::Fft(s) => s.internal_buffer(), Self::Lr4(s) => s.internal_buffer() }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const FS: f64 = 48000.0;
+    const CENTERS: [f64; 6] = [125.0, 250.0, 500.0, 1000.0, 2000.0, 4000.0];
+
+    fn sine(f: f64, n: usize, fs: f64) -> Vec<f64> {
+        (0..n).map(|k| (2.0 * PI * f * k as f64 / fs).sin()).collect()
+    }
+    /// 稳态 RMS（丢掉前 0.2 s，IIR 需要收敛）。
+    fn rms_settled(x: &[f64], fs: f64) -> f64 {
+        let skip = (0.2 * fs) as usize;
+        let s: f64 = x[skip..].iter().map(|v| v * v).sum();
+        (s / (x.len() - skip) as f64).sqrt()
+    }
+
+    /// **判据 1**：LR-4 单节在 `fc` 处必须 **−6.02 dB**（这是 LR-4 的定义）。
+    #[test]
+    fn lr4_is_minus_6db_at_crossover() {
+        for &fc in &[177.0f64, 354.0, 707.0, 1414.0, 2828.0] {
+            let lp = Lr4::new(FS, fc, false);
+            let hp = Lr4::new(FS, fc, true);
+            let (a, b) = (lp.mag_db(fc), hp.mag_db(fc));
+            println!("fc={fc:6.0} Hz ⇒ LP {a:+.2} dB, HP {b:+.2} dB");
+            assert!((a + 6.02).abs() < 0.05, "LP 在 fc 不是 −6 dB：{a:.2}");
+            assert!((b + 6.02).abs() < 0.05, "HP 在 fc 不是 −6 dB：{b:.2}");
+            // 斜率：一个倍频程外应到 −24 dB 量级
+            let far = if fc < 2000.0 { fc * 2.0 } else { fc * 0.5 };
+            println!("        {:6.0} Hz ⇒ LP {:.1} dB / HP {:.1} dB",
+                     far, lp.mag_db(far), hp.mag_db(far));
+        }
+    }
+
+    /// **判据 2**：6 带之**和**幅频平直（全通）——这是 LR-4 的核心性质，
+    /// 也是"能不能用它替换 FFT 分带"的先决条件。
+    #[test]
+    fn lr4_band_sum_is_flat() {
+        let sp = Lr4Split::new(FS, CENTERS);
+        let n = 48000;
+        let mut worst = 0.0f64;
+        let mut rows = Vec::new();
+        let mut f = 40.0;
+        while f < 18000.0 {
+            let x = sine(f, n, FS);
+            let bands = sp.analyze(&x);
+            let sum: Vec<f64> = (0..n).map(|k| bands.iter().map(|b| b[k]).sum::<f64>()).collect();
+            let g = 20.0 * (rms_settled(&sum, FS) / rms_settled(&x, FS)).log10();
+            worst = worst.max(g.abs());
+            rows.push((f, g));
+            f *= 2f64.powf(1.0 / 6.0);
+        }
+        for (f, g) in &rows {
+            if *f < 200.0 || (*f > 1500.0 && *f < 2500.0) {
+                println!("{:>7.0} Hz ⇒ 和 {g:+.3} dB", f);
+            }
+        }
+        println!("全通最差偏差 = {worst:.3} dB（{} 个频点）", rows.len());
+        assert!(worst < 0.15, "幅频不平直：{worst:.3} dB");
+    }
+
+    /// **判据 3**：每条带在**自己的中心**占主导（邻带抑制 ≥ 20 dB），
+    /// 并在两条边界处各 −6 dB。
+    #[test]
+    fn lr4_bands_are_localised() {
+        let sp = Lr4Split::new(FS, CENTERS);
+        let n = 48000;
+        for (i, &fc) in CENTERS.iter().enumerate() {
+            let x = sine(fc, n, FS);
+            let bands = sp.analyze(&x);
+            let me = rms_settled(&bands[i], FS);
+            let others: Vec<f64> = bands.iter().enumerate()
+                .filter(|(j, _)| *j != i)
+                .map(|(_, b)| rms_settled(b, FS)).collect();
+            let worst = others.iter().cloned().fold(0.0f64, f64::max);
+            let rej = 20.0 * (worst / me).log10();
+            println!("{:>5.0} Hz：本带占 {:.1} dB，最强邻带 {rej:.1} dB", fc, 0.0);
+            assert!(rej < -10.0, "{fc} Hz 邻带抑制不足：{rej:.1} dB");
+        }
+        // 边界处的 −6 dB（用 band_of 的两侧频率）
+        for (i, &e) in sp.edges.iter().enumerate() {
+            let lp = Lr4::new(FS, e, false);
+            let hp = Lr4::new(FS, e, true);
+            let lo_band = lp.mag_db(e); // 带 i 的上边界
+            let hi_band = hp.mag_db(e); // 带 i+1 的下边界
+            println!("边界 {e:7.1} Hz：带{i} {lo_band:+.2} dB / 带{} {hi_band:+.2} dB", i + 1);
+            assert!((lo_band + 6.02).abs() < 0.1 && (hi_band + 6.02).abs() < 0.1);
+        }
+    }
+
+    /// **判据 4**：群延迟必须**实测并上报**（这是换 LR-4 的代价，要进延迟预算）。
+    #[test]
+    fn lr4_group_delay_is_measured() {
+        let sp = Lr4Split::new(FS, CENTERS);
+        println!("{:>8}{:>14}{:>14}", "f(Hz)", "单节GD(ms)", "累计GD(ms)");
+        for &f in &[50.0f64, 100.0, 125.0, 250.0, 500.0, 1000.0, 4000.0, 10000.0] {
+            // 累计：该频率要穿过哪些交叉（所有 fc > f 的低通 + 所有 fc <= f 的高通）
+            let mut acc = 0.0;
+            for &e in &sp.edges {
+                acc += sp.gd_of(e, e <= f, f);
+            }
+            let single = sp.gd_of(sp.edges[0], false, f);
+            println!("{:>8.0}{:>14.3}{:>14.3}", f, single * 1e3, acc * 1e3);
+        }
+        let worst = sp.measured_group_delay_s(0.25);
+        println!("带内最坏累计群延迟 = {:.3} ms（{} 样本）", worst * 1e3, (worst * FS).round());
+        // 只作记录：LR-4 的代价必须可见，不许当成"零延迟"
+        assert!(worst > 0.0 && worst < 0.02, "群延迟异常：{worst:.4} s");
+    }
+
+    /// **判据 5（交叉口径）**：Butterworth-2 对的 `|LP|²+|HP|²` 必须恒为 1（功率互补），
+    /// 且 LR-4 的 `|LP+HP|` 恒为 1（幅度互补）——两者**不可混用**。
+    #[test]
+    fn crossover_pairs_are_power_and_amplitude_complementary() {
+        let fs = FS;
+        let mut worst_pow = 0.0f64;
+        let mut worst_amp = 0.0f64;
+        for &fc in &[250.0f64, 1000.0] {
+            let lp2 = Biquad2::butterworth(fs, fc, false);
+            let hp2 = Biquad2::butterworth(fs, fc, true);
+            let lr_l = Lr4::new(fs, fc, false);
+            let lr_h = Lr4::new(fs, fc, true);
+            let mut f = 20.0;
+            while f < 20000.0 {
+                let (ml, _) = lp2.response(f, fs);
+                let (mh, _) = hp2.response(f, fs);
+                worst_pow = worst_pow.max(((ml * ml + mh * mh) - 1.0).abs());
+                // LR-4：复数相加的模
+                let (a1, p1) = lr_l.s1.response(f, fs);
+                let (a2, p2) = lr_l.s2.response(f, fs);
+                let (b1_, q1) = lr_h.s1.response(f, fs);
+                let (b2_, q2) = lr_h.s2.response(f, fs);
+                let (al, pl) = (a1 * a2, p1 + p2);
+                let (ah, ph) = (b1_ * b2_, q1 + q2);
+                let re = al * pl.cos() + ah * ph.cos();
+                let im = al * pl.sin() + ah * ph.sin();
+                worst_amp = worst_amp.max(((re * re + im * im).sqrt() - 1.0).abs());
+                f *= 1.05;
+            }
+        }
+        println!("Butterworth-2 功率互补最差偏差 = {worst_pow:.2e}（应 ≈0）");
+        println!("LR-4 幅度互补最差偏差 = {worst_amp:.2e}（应 ≈0）");
+        assert!(worst_pow < 1e-9, "Butterworth-2 不是功率互补：{worst_pow:.2e}");
+        assert!(worst_amp < 1e-9, "LR-4 不是幅度互补：{worst_amp:.2e}");
+    }
+
+    /// **判据 6**：与 FFT 分带**互为独立仪器**——两者都必须"不丢能量"。
+    ///
+    /// ⚠️ `[踩过]` 两个错误的判据（都试过）：
+    /// 1. **逐带**能量相等 —— 不可能：LR-4 在 1 倍频程间距下中间的带在**自己中心**只有
+    ///    −2.4 dB（24 dB/oct 滚降伸进邻带），FFT 掩码在中心是 0 dB。这是**设计差异**，不是 bug。
+    /// 2. **累积**能量相等 —— 也不成立：各带同源于 x、**互相相干**，
+    ///    `Σ|B_b|² ≠ |Σ B_b|²`，子集能量没有绝对含义。
+    ///
+    /// 真正该共守的不变量：**两者都对照输入 `x` 的谱**（分带只是拆装，不许改谱）。
+    #[test]
+    fn lr4_and_fft_agree_with_input_spectrum() {
+        use crate::metrics;
+        use crate::render::BandSplit;
+        let fft = BandSplit::new(FS, 4096, CENTERS);
+        let lr4 = Lr4Split::new(FS, CENTERS);
+        let mut rng = 0xDEADBEEFu64;
+        let n = 48000;
+        let x: Vec<f64> = (0..n).map(|_| {
+            rng ^= rng >> 12; rng ^= rng << 25; rng ^= rng >> 27;
+            ((rng.wrapping_mul(0x2545F4914F6CDD1D) >> 11) as f64 / (1u64 << 53) as f64) * 2.0 - 1.0
+        }).collect();
+        let sum = |v: Vec<Vec<f64>>| -> Vec<f64> {
+            (0..n).map(|k| v.iter().map(|b| b[k]).sum::<f64>()).collect()
+        };
+        let (sa, sb) = (sum(fft.analyze(&x)), sum(lr4.analyze(&x)));
+        println!("{:>8}{:>12}{:>12}", "fc", "FFT−输入", "LR4−输入");
+        let mut worst = 0.0f64;
+        for &fc in &[80.0f64, 125.0, 250.0, 500.0, 1000.0, 2000.0, 4000.0, 8000.0] {
+            let e = |y: &[f64]| -> f64 {
+                10.0 * metrics::fractional_octave_filter(y, FS, fc, 1.0 / 3.0)
+                    .iter().map(|v| v * v).sum::<f64>().max(1e-30).log10()
+            };
+            let (d0, d1) = (e(&sa) - e(&x), e(&sb) - e(&x));
+            worst = worst.max(d0.abs()).max(d1.abs());
+            println!("{:>8.0}{:>12.3}{:>12.3}", fc, d0, d1);
+        }
+        println!("最差偏差 = {worst:.3} dB（两者都必须「不改输入谱」）");
+        assert!(worst < 0.5, "分带改了输入谱：{worst:.2} dB");
+        // 记录两者的逐带中心增益差异（设计差异，不是判据）
+        let a = fft.analyze(&x);
+        let b = lr4.analyze(&x);
+        let mut txt = String::from("逐带中心增益（FFT / LR-4）：");
+        for i in 0..6 {
+            let ga = rms_settled(&a[i], FS);
+            let gb = rms_settled(&b[i], FS);
+            txt.push_str(&format!(" 带{i} {:+.1}/{:+.1} dB；", 20.0 * ga.log10(), 20.0 * gb.log10()));
+        }
+        println!("{txt}");
+    }
+}

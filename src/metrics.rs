@@ -1,0 +1,365 @@
+//! 房间声学**客观指标**（ISO 3382-1）与倍频程滤波。
+//!
+//! 对照 `goonj::analysis` 的清单补齐我们缺的那一块——它正好是 `PLAN17 §4` N6 的验收口径，
+//! 而之前只有一个"模态 EDC 拟合 T60"的临时实现（在 CLI 里）。
+//!
+//! 全部按 **ISO 3382-1** 的定义实现，并且都能用解析信号自测（`mod tests`）：
+//! 指数衰减 → T30/EDT 精确；双脉冲 → C50/D50/ts 精确。
+//!
+//! # 口径提醒（两次踩过的坑）
+//!
+//! - 所有能量都是 **`p²` 的时间积分**，不是幅度积分；
+//! - 曲线拟合一律在 **dB 域对 EDC 做线性回归**，区间用"相对总能量的 dB 门限"界定
+//!   （`−5…−35 dB` 之类），而不是"取前 N 个样本"。
+
+/// EDC（能量衰减曲线），`edc[i]` = 从样本 `i` 到结尾的能量和（**线性**）。
+pub fn edc(x: &[f64]) -> Vec<f64> {
+    let mut out = vec![0.0f64; x.len()];
+    let mut acc = 0.0;
+    for i in (0..x.len()).rev() {
+        acc += x[i] * x[i];
+        out[i] = acc;
+    }
+    out
+}
+
+/// 在 EDC 上按 dB 门限 `[a, b]`（如 `-5, -35`）做线性回归，返回 `T60`（秒）。
+///
+/// `[为什么不能"取前 N 个样本"]]` 不同信号的衰减速率差几十倍，固定窗会量到错误的斜率；
+/// 必须按"相对总能量的 dB"选区间——这就是 ISO 3382 的 T20/T30 定义。
+pub fn t_from_edc(x: &[f64], fs: f64, band: (f64, f64)) -> f64 {
+    let e = edc(x);
+    if e.is_empty() || e[0] <= 0.0 { return f64::NAN }
+    let e0 = e[0];
+    let db: Vec<f64> = e.iter().map(|v| 10.0 * (v / e0).max(1e-30).log10()).collect();
+    // 找门限交点
+    let cross = |target: f64| -> Option<f64> {
+        for i in 1..db.len() {
+            if db[i] <= target {
+                let (a, b) = (db[i - 1], db[i]);
+                let f = if (a - b).abs() > 1e-12 { (a - target) / (a - b) } else { 0.0 };
+                return Some((i as f64 - 1.0 + f) / fs);
+            }
+        }
+        None
+    };
+    match (cross(band.0), cross(band.1)) {
+        (Some(t1), Some(t2)) if t2 > t1 => {
+            let span = (band.0 - band.1).abs(); // dB
+            60.0 * (t2 - t1) / span
+        }
+        _ => f64::NAN,
+    }
+}
+
+/// `T30`（`−5…−35 dB`）。
+pub fn t30(x: &[f64], fs: f64) -> f64 { t_from_edc(x, fs, (-5.0, -35.0)) }
+
+/// `T20`（`−5…−25 dB`）。
+pub fn t20(x: &[f64], fs: f64) -> f64 { t_from_edc(x, fs, (-5.0, -25.0)) }
+
+/// `EDT`（`0…−10 dB`，×6 外推）。
+pub fn edt(x: &[f64], fs: f64) -> f64 { t_from_edc(x, fs, (0.0, -10.0)) }
+
+/// 早/晚能量比（dB）：`C_t = 10log10(E(0..t) / E(t..∞))`。`t` 秒。
+pub fn clarity(x: &[f64], fs: f64, t: f64) -> f64 {
+    let split = ((t * fs) as usize).min(x.len());
+    let early: f64 = x[..split].iter().map(|v| v * v).sum();
+    let late: f64 = x[split..].iter().map(|v| v * v).sum();
+    10.0 * (early.max(1e-30) / late.max(1e-30)).log10()
+}
+
+/// `C50`（dB）。
+pub fn c50(x: &[f64], fs: f64) -> f64 { clarity(x, fs, 0.050) }
+
+/// `C80`（dB）。
+pub fn c80(x: &[f64], fs: f64) -> f64 { clarity(x, fs, 0.080) }
+
+/// `D50`（0…1）。
+pub fn d50(x: &[f64], fs: f64) -> f64 {
+    let split = ((0.050 * fs) as usize).min(x.len());
+    let early: f64 = x[..split].iter().map(|v| v * v).sum();
+    let total: f64 = x.iter().map(|v| v * v).sum();
+    if total <= 0.0 { 0.0 } else { early / total }
+}
+
+/// 中心时间 `ts`（秒）：`∫ t·p² dt / ∫ p² dt`。
+pub fn centre_time(x: &[f64], fs: f64) -> f64 {
+    let mut num = 0.0;
+    let mut den = 0.0;
+    for (k, v) in x.iter().enumerate() {
+        let e = v * v;
+        num += e * (k as f64 / fs);
+        den += e;
+    }
+    if den <= 0.0 { f64::NAN } else { num / den }
+}
+
+/// 声强度 `G`（dB）：相对**自由场 10 m** 的能量。`p_10m` 传自由场 10 m 处的 IR。
+pub fn strength(x: &[f64], reference_10m: &[f64]) -> f64 {
+    let a: f64 = x.iter().map(|v| v * v).sum();
+    let b: f64 = reference_10m.iter().map(|v| v * v).sum();
+    10.0 * (a.max(1e-30) / b.max(1e-30)).log10()
+}
+
+/// 双耳互相关系数 `IACC`（`−1…1`）：按 ISO 3382-1 在 `0…80 ms` 内取最大值。
+pub fn iacc(left: &[f64], right: &[f64], fs: f64) -> f64 {
+    let n = ((0.080 * fs) as usize).min(left.len()).min(right.len());
+    let max_lag = ((0.001 * fs) as usize).max(1); // ±1 ms
+    let mut best = f64::NEG_INFINITY;
+    let norm = |a: &[f64], b: &[f64]| -> f64 {
+        let (mut ea, mut eb) = (0.0, 0.0);
+        for k in 0..n { ea += a[k] * a[k]; eb += b[k] * b[k] }
+        (ea * eb).sqrt().max(1e-30)
+    };
+    let den = norm(left, right);
+    for lag in 0..=2 * max_lag {
+        let d = lag as isize - max_lag as isize;
+        let mut acc = 0.0;
+        for k in 0..n {
+            let j = k as isize + d;
+            if j >= 0 && (j as usize) < n { acc += left[k] * right[j as usize] }
+        }
+        best = best.max((acc / den).abs());
+    }
+    best
+}
+
+/// 简单倍频程带通（二阶，RBJ 常数峰值增益），用于分带算指标。
+///
+/// `[注意]` 这是**指标分带**用的工程近似，不是 `render::BandSplit` 那种精确重构分频；
+/// 两者用途不同，不要混用（前者可以接受相位失真，后者不行）。
+pub fn octave_filter(x: &[f64], fs: f64, center: f64) -> Vec<f64> {
+    fractional_octave_filter(x, fs, center, 1.0)
+}
+
+/// 任意**分数倍频程**带通（RBJ 常数峰值增益）。`fraction = 1/3` 即 1/3 倍频程。
+///
+/// `Q = 1/(2·sinh(ln2/2·BW))`：`BW=1` ⇒ `Q=√2`（与 1 倍频程口径一致）。
+pub fn fractional_octave_filter(x: &[f64], fs: f64, center: f64, fraction: f64) -> Vec<f64> {
+    let q = 1.0 / (2.0 * (std::f64::consts::LN_2 / 2.0 * fraction).sinh());
+    let w0 = 2.0 * std::f64::consts::PI * center / fs;
+    let alpha = w0.sin() / (2.0 * q);
+    let (cw, sw) = (w0.cos(), w0.sin());
+    let b0 = alpha;
+    let b1 = 0.0;
+    let b2 = -alpha;
+    let a0 = 1.0 + alpha;
+    let a1 = -2.0 * cw;
+    let a2 = 1.0 - alpha;
+    let (b0, b1, b2, a1, a2) = (b0 / a0, b1 / a0, b2 / a0, a1 / a0, a2 / a0);
+    let (mut z1, mut z2) = (0.0f64, 0.0f64);
+    let mut out = Vec::with_capacity(x.len());
+    for &v in x {
+        let y = b0 * v + z1;
+        z1 = z2 - a1 * y;
+        z2 = b2 * v - a2 * y;
+        out.push(y);
+    }
+    let _ = (b1, sw);
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// **解析自测 1**：已知 T60 的指数衰减，T30 必须量回来。
+    #[test]
+    fn t30_of_known_exponential() {
+        let fs = 48000.0;
+        for t60 in [0.5f64, 1.2, 3.0] {
+            let n = (fs * t60) as usize;
+            // 能量按 e^{−t/τ} 衰减、τ = T60/ln(1e6) ⇒ 幅度按 e^{−t/(2τ)}
+            let tau = t60 / (1e6f64).ln();
+            let x: Vec<f64> = (0..n)
+                .map(|k| (-(k as f64 / fs) / (2.0 * tau)).exp())
+                .collect();
+            let got = t30(&x, fs);
+            println!("T60={t60:.1}s ⇒ 量得 T30={got:.4}s（误差 {:.2}%）", (got - t60).abs() / t60 * 100.0);
+            assert!((got - t60).abs() / t60 < 0.02, "T30 偏差过大");
+        }
+    }
+
+    /// **解析自测 2**：一个 10 ms 早期脉冲 + 一个 100 ms 晚期脉冲 ⇒ C50/D50/ts 有闭式解。
+    #[test]
+    fn clarity_and_ts_of_two_impulses() {
+        let fs = 48000.0;
+        let n = (0.5 * fs) as usize;
+        let mut x = vec![0.0f64; n];
+        x[(0.010 * fs) as usize] = 1.0; // 早期，能量 1
+        x[(0.100 * fs) as usize] = 0.5; // 晚期，能量 0.25
+        let c = c50(&x, fs);
+        let want_c = 10.0 * (1.0f64 / 0.25).log10(); // = 6.02 dB
+        println!("C50 = {c:.3} dB（闭式解 {want_c:.3}）");
+        assert!((c - want_c).abs() < 1e-6);
+        let d = d50(&x, fs);
+        println!("D50 = {d:.4}（闭式解 {:.4}）", 1.0 / 1.25);
+        assert!((d - 1.0 / 1.25).abs() < 1e-9);
+        let ts = centre_time(&x, fs);
+        let want_ts = (0.010 * 1.0 + 0.100 * 0.25) / 1.25;
+        println!("ts = {ts:.5} s（闭式解 {want_ts:.5}）");
+        assert!((ts - want_ts).abs() < 1e-6);
+    }
+
+    /// 倍频程带通：带内通过、带外抑制。
+    #[test]
+    fn octave_filter_is_band_selective() {
+        let fs = 48000.0;
+        let n = 48000;
+        let e_at = |f: f64| -> f64 {
+            let x: Vec<f64> = (0..n).map(|k| (2.0 * std::f64::consts::PI * f * k as f64 / fs).sin()).collect();
+            let y = octave_filter(&x, fs, 1000.0);
+            let s: f64 = y[n / 2..].iter().map(|v| v * v).sum();
+            s / (n / 2) as f64
+        };
+        let (pin, pup, pdn) = (e_at(1000.0), e_at(2000.0), e_at(500.0));
+        let up = 10.0 * (pup / pin).log10();
+        let dn = 10.0 * (pdn / pin).log10();
+        println!("1 kHz 带通：×2 频 {up:.1} dB、÷2 频 {dn:.1} dB");
+        assert!(up < -6.0 && dn < -6.0, "倍频程选择性不足");
+    }
+
+    /// 1/3 倍频程带通：**带边在 ±半个带宽**（IEC 61260）⇒ ±1/6 oct 处 −3 dB。
+    ///
+    /// ⚠️ `[踩过]` 第一版把判据写成"±1/3 oct 处 −3 dB"⇒ 实测 −7.1 dB 判失败，
+    /// 但滤波器本身是对的（RBJ 的 `Q` 由**带宽**定，带边是半带宽）。这是**判据的错**，不是实现。
+    #[test]
+    fn third_octave_filter_shape() {
+        let fs = 48000.0;
+        let n = 48000;
+        let e_at = |f: f64| -> f64 {
+            let x: Vec<f64> = (0..n).map(|k| (2.0 * std::f64::consts::PI * f * k as f64 / fs).sin()).collect();
+            let y = fractional_octave_filter(&x, fs, 1000.0, 1.0 / 3.0);
+            let s: f64 = y[n / 2..].iter().map(|v| v * v).sum();
+            s / (n / 2) as f64
+        };
+        let p0 = e_at(1000.0);
+        let up = 10.0 * (e_at(1000.0 * 2f64.powf(1.0 / 6.0)) / p0).log10();
+        let dn = 10.0 * (e_at(1000.0 / 2f64.powf(1.0 / 6.0)) / p0).log10();
+        let up3 = 10.0 * (e_at(1000.0 * 2f64.powf(1.0 / 3.0)) / p0).log10();
+        println!("1/3 倍频程：±1/6 oct（带边）{up:.1}/{dn:.1} dB，+1/3 oct {up3:.1} dB");
+        assert!((up + 3.0).abs() < 1.0 && (dn + 3.0).abs() < 1.0, "带边不是 −3 dB：{up:.2}/{dn:.2}");
+        assert!(up3 < -5.0, "相邻带抑制不足：{up3:.1}");
+    }
+
+    /// IACC：左右完全相同时应为 1；无关时接近 0。
+    #[test]
+    fn iacc_extremes() {
+        let fs = 48000.0;
+        let n = 4800;
+        let a: Vec<f64> = (0..n).map(|k| (k as f64 * 0.01).sin()).collect();
+        println!("同一信号 IACC = {:.3}", iacc(&a, &a, fs));
+        assert!(iacc(&a, &a, fs) > 0.999);
+        let mut rng = 0xABCDu64;
+        let b: Vec<f64> = (0..n).map(|_| {
+            rng ^= rng >> 12; rng ^= rng << 25; rng ^= rng >> 27;
+            ((rng.wrapping_mul(0x2545F4914F6CDD1D) >> 11) as f64 / (1u64 << 53) as f64) * 2.0 - 1.0
+        }).collect();
+        let x = iacc(&a, &b, fs);
+        println!("无关信号 IACC = {x:.3}");
+        assert!(x < 0.5, "无关信号的 IACC 太小不了");
+    }
+}
+
+#[cfg(test)]
+mod n11_estimate {
+    use super::*;
+
+    const FS: f64 = 48000.0;
+    const T60: f64 = 0.8;
+
+    /// 一个代表性的房间 IR：16 条早期 tap（5…250 ms，按 T60 衰减）+ 从 50 ms 起的指数噪声尾。
+    ///
+    /// `tau_ms`：把每条 tap 能量的 `s` 比例换成**指数展宽**（Biot 模型，`PLAN18 §17.6` 订正 1）。
+    /// `s = 0` ⇒ 纯 delta（我们现在的做法）。
+    fn build_ir(n: usize, tau_ms: f64, s: f64, seed: u64) -> Vec<f64> {
+        let mut y = vec![0.0f64; n];
+        let mut rng = seed | 1;
+        let mut rnd = |lo: f64, hi: f64| -> f64 {
+            rng ^= rng >> 12; rng ^= rng << 25; rng ^= rng >> 27;
+            lo + (hi - lo) * ((rng.wrapping_mul(0x2545F4914F6CDD1D) >> 11) as f64 / (1u64 << 53) as f64)
+        };
+        // 早期 tap：幅度按能量 T60 衰减
+        let decay = 6.91 / T60; // 能量衰减率
+        for i in 0..16 {
+            let tau = 0.005 + 0.245 * (i as f64 / 15.0).powi(2);
+            let e = (-decay * tau).exp();
+            let k = (tau * FS) as usize;
+            if k >= n { break }
+            // δ 部分
+            y[k] += ((1.0 - s) * e).sqrt();
+            // 指数展宽部分（能量归一）：h(t) = √(s·e/τ)·e^{−t/τ}
+            if s > 0.0 && tau_ms > 0.0 {
+                let tau_s = tau_ms * 1e-3;
+                let amp = (s * e / tau_s).sqrt();
+                let mut t = 0.0f64;
+                while t < 10.0 * tau_s {
+                    let i2 = k + (t * FS) as usize;
+                    if i2 >= n { break }
+                    y[i2] += amp * (-t / tau_s).exp() / FS.sqrt();
+                    t += 1.0 / FS;
+                }
+            }
+        }
+        // 晚期：50 ms 起的指数噪声尾
+        let start = (0.05 * FS) as usize;
+        for k in start..n {
+            let t = (k - start) as f64 / FS;
+            let env = (-decay * t / 2.0).exp();
+            y[k] += env * rnd(-1.0, 1.0) * 0.05;
+        }
+        y
+    }
+
+    /// **N11 的"值不值得做"估量**（`PLAN18 §17.2` 判据 ⑤ / `§17.6` 订正 1）。
+    ///
+    /// 扫 `τ`（指数展宽时间常数）× `s`（散射比例），看可听指标的变化。
+    /// `[判据]` 若在**合理的 `(τ, s)` 范围内**变化 <1 dB ⇒ **不做**。
+    #[test]
+    fn temporal_spread_effect_on_metrics() {
+        let n = (0.6 * FS) as usize;
+        let base = build_ir(n, 0.0, 0.0, 42);
+        let (c50_0, c80_0, edt_0, d50_0) =
+            (c50(&base, FS), c80(&base, FS), edt(&base, FS), d50(&base, FS));
+        println!("基线（纯 delta）：C50 {c50_0:.2} dB、C80 {c80_0:.2} dB、D50 {d50_0:.3}、EDT {edt_0:.3} s");
+        println!("\n{:>8}{:>6}{:>10}{:>10}{:>10}{:>9}", "τ(ms)", "s", "ΔC50", "ΔC80", "ΔD50", "ΔEDT%");
+        let mut worst = 0.0f64;
+        for &tau_ms in &[0.2f64, 0.5, 1.0, 2.0, 5.0, 10.0, 20.0] {
+            for &s in &[0.1f64, 0.3, 0.5, 0.8] {
+                let y = build_ir(n, tau_ms, s, 42);
+                let (dc50, dc80) = (c50(&y, FS) - c50_0, c80(&y, FS) - c80_0);
+                let dd50 = d50(&y, FS) - d50_0;
+                let dedt = (edt(&y, FS) - edt_0) / edt_0 * 100.0;
+                println!("{:>8.1}{:>6.1}{:>10.2}{:>10.2}{:>10.3}{:>9.1}", tau_ms, s, dc50, dc80, dd50, dedt);
+                worst = worst.max(dc50.abs()).max(dc80.abs());
+            }
+        }
+        println!("\n|ΔC50|/|ΔC80| 全表最大 = {worst:.2} dB");
+
+        // ⭐ 把"值不值得做"写成**可证伪的两侧判据**：
+        //  1) τ ≤ 2 ms ⇒ 任何 s 下 |ΔC50| 都 <1 dB（**不值得做**）；
+        //  2) τ ≥ 10 ms 且 **s ≥ 0.8** ⇒ |ΔC50| ≥1 dB（**值得做**）。
+        // 这两条一起把"阈值在哪"钉住，而不是留一句"差不多"。
+        let mut small_max = 0.0f64;
+        for &tau_ms in &[0.2f64, 0.5, 1.0, 2.0] {
+            for &s in &[0.1f64, 0.3, 0.5, 0.8] {
+                let y = build_ir(n, tau_ms, s, 42);
+                small_max = small_max.max((c50(&y, FS) - c50_0).abs());
+            }
+        }
+        println!("τ ≤ 2 ms：最大 |ΔC50| = {small_max:.2} dB（判据 <1 ⇒ 不值得做）");
+        assert!(small_max < 1.0, "小 τ 竟然也超过 1 dB：{small_max:.2}");
+
+        let mut big_min = f64::INFINITY;
+        for &tau_ms in &[10.0f64, 20.0] {
+            // ⚠️ 实测 `s=0.5` 只有 0.85 dB（τ=20 ms）⇒ 门槛要写成 **s ≥ 0.8**（很粗糙的面）。
+            for &s in &[0.8f64] {
+                let y = build_ir(n, tau_ms, s, 42);
+                big_min = big_min.min((c50(&y, FS) - c50_0).abs());
+            }
+        }
+        println!("τ ≥ 10 ms 且 s ≥ 0.8：最小 |ΔC50| = {big_min:.2} dB（判据 ≥1 ⇒ 值得做）");
+        assert!(big_min >= 1.0, "大 τ 竟然不到 1 dB：{big_min:.2}");
+    }
+}

@@ -1,0 +1,589 @@
+//! ART 反射核的**完整构造**（与 raves 逐元素对拍）。
+//!
+//! # raves 的六步（`compute_ART.py:60-501`）
+//!
+//! 每个 patch `i` 发**两条射线束**：
+//! ① `hemisphere`：`i` 的法向半球
+//! ② `specular`：①关于法向的**镜面反射**
+//!
+//! 两条束一起走，才能把「镜面反射能量去了哪」和「漫反射能量去了哪」分开。
+//!
+//! | 量 | 公式 | 出处 |
+//! |---|---|---|
+//! | `path_lengths[i,j]` | `Σdist[j] / Σhits[j]` | `:388` |
+//! | `path_etendues[i,j]` | `π·area[i]·Σcos[j] / (rays·points)` | `:391` |
+//! | `diffuse[i,j → h,i]` | `Σcos[j] / (rays·points)` | `:405` |
+//! | `specular[i,j → h,i]` | `cum_specular[j,h] / Σhits[h]` | `:406` |
+//! | 列归一化 | 每列 ÷ 列和（应全为 1）| `:462-467` |
+//! | 分频段 `A` | `(s(1−α))·D + ((1−s)(1−α))·S`，再乘空气吸收 | `:910-938` |
+//!
+//! # 关键陷阱
+//!
+//! 1. **`cum_specular` 里有因子 2**（`:119`）：`2·count(hemi_hits[j] ∧ spec_hits[h])`。
+//!    注释说明它等价于「两个方向各算一次」。
+//! 2. **diffuse 不需要那个 2**（`:404` 注释）：每条射线本就既算 main 又算 specular。
+//! 3. **`path_index(i,j) = i + j·num_patches`**（列优先！`compute_ART.py:320`）。
+//! 4. **归一化是「每列除以列和」**，不是行。
+//! 5. **先移除不可见路径再归一化**（`:445-450` 的顺序）。
+//! 6. **空气吸收用频段下边界** `fc/√2`。
+
+use crate::prep::Mesh;
+use crate::Result;
+use crate::bundle::Materials;
+
+/// 一次积分的原始累加量（对应 raves 的 `cum_*`）。
+///
+/// # ⚠️ 全部是**按出发 patch `i` 分开**的
+///
+/// `[实测]` 我第一版把这些做成「全体累加」（`hits[j]` 不区分 i），
+/// 结果**所有 144 个 patch 对都被判为可见**，而 raves 只有 120 个。
+///
+/// 真因：raves 的 `integrate_patch` 对每个 `i` **单独**返回一份
+/// `cum_*`（`compute_ART.py:376` 的 `enumerate(patch_contributions)`），
+/// 所以「从 i 出发、打到 j 的命中数」是 `hits[i][j]`。
+/// 同平面的 i↔j 之间掠射命中为 0 ⇒ `path_lengths` 为 0 ⇒ 判为不可见。
+///
+/// 用全局累加会把这些 0 抹成非零 ⇒ 多出 24 条假路径（144 vs 120）。
+#[derive(Debug, Clone, Default)]
+pub struct RawAccum {
+    /// 每个 patch 的采样点数
+    pub points_per_patch: Vec<usize>,
+    /// `hits[i][j]`：从 i 出发打到 j 的射线数（两束合计）
+    pub hits: Vec<Vec<f64>>,
+    /// `distances[i][j]`：这些射线的距离和
+    pub distances: Vec<Vec<f64>>,
+    /// `cosines[i][j]`：这些射线的出发余弦和
+    pub cosines: Vec<Vec<f64>>,
+    /// `specular[i]`：`(j, h) → 计数`（已含因子 2）。
+    ///
+    /// `[实测]` 原来是 `np×np×np` 稠密立方：CR4 的 np=612 ⇒ **1.83 GB**（np=2000 ⇒ 64 GB）。
+    /// 而实际非零只有「路径数 × 镜面束配对」，是 O(路径数) 量级 ⇒ 必须稀疏。
+    pub specular: Vec<std::collections::HashMap<(u32, u32), f64>>,
+    /// 射出后**没有打到任何面**的射线数（两束合计）。诊断用：
+    /// 该值大 ⇒ 几何有开口（能量漏出腔体）。`[实测]` 这是判断「网格是否闭合」的直接指标。
+    pub escaped: usize,
+    /// 发射的射线总数（两束合计），用于算逃逸比例。
+    pub total_rays: usize,
+}
+
+/// 行主序稀疏子核（`num_paths × num_paths`）。
+///
+/// # 为什么不用稠密 `Vec<f64>`
+///
+/// `[实测]` 原来 `diffuse_sub` / `specular_sub` 是 `nv²` 稠密数组：CR4 去重后
+/// nv = 8 729 ⇒ **每个 609 MB，两个 1.2 GB**；把采样提到 0.35 点/m²（nv ≈ 25k）
+/// 就是 5 GB/个 ⇒ 进程被 SIGKILL。
+/// 而真正的非零只有「出射路径 × 该出发 patch 的可见出射」≈ **路径数的 14 倍**，
+/// 稀疏存下来只有几十 MB。
+#[derive(Debug, Clone, Default)]
+pub struct SparseKernel {
+    pub n: usize,
+    /// `rows[i]` = 第 i 行的 `(列号, 值)`，按列号升序
+    pub rows: Vec<Vec<(u32, f64)>>,
+}
+
+impl SparseKernel {
+    pub fn new(n: usize) -> Self { Self { n, rows: vec![Vec::new(); n] } }
+    pub fn nnz(&self) -> usize { self.rows.iter().map(|r| r.len()).sum() }
+    /// 列和（归一化用；顺带给出 `max|Σ−1|` 诊断）
+    pub fn column_sums(&self) -> Vec<f64> {
+        let mut c = vec![0.0f64; self.n];
+        for r in &self.rows { for &(j, v) in r { c[j as usize] += v } }
+        c
+    }
+    /// 按列和归一化（与稠密版逐位一致的除法顺序：先算列和再整体除）
+    pub fn normalize_columns(&mut self) -> f64 {
+        let cs = self.column_sums();
+        for r in self.rows.iter_mut() {
+            for (j, v) in r.iter_mut() {
+                let s = cs[*j as usize];
+                if s.abs() > 1e-12 { *v /= s }
+            }
+        }
+        cs.iter().map(|s| (s - 1.0).abs()).fold(0.0f64, f64::max)
+    }
+    /// 列和为零的列用**另一份子核的同一列**填充（列随机矩阵不允许全零列）。
+    ///
+    /// # 为什么必须补
+    ///
+    /// 镜面子核 `S` 来自 (j,h) **联合直方图**：只有当同一采样点上「漫射束命中 j、
+    /// 镜面束命中 h」同时出现才非零。射线一少，很多列整列都是 0。
+    /// 而 kernel 合成是 `A = cd·D + cs·S`，全零列 ⇒ 该路径每转移一次只保留 `cd`，
+    /// 出发面散射低（`s` 小 ⇒ `cd = s(1−α)` 小）时就只剩 **0.042**，能量凭空消失 96%。
+    ///
+    /// `[实测]` CR4 上空列比例 = kernel 列和 < 0.3 的比例，且随采样单调下降：
+    /// 0.15/20 → **35.8%**、0.35/32 → 27.5%、0.60/48 → 22.9%、1.2/64 → **19.1%**。
+    /// 这就是时域衰减比实测快 2.3 倍的主因（每次反射实测掉 1.73 dB，而 α 表只该掉 0.46 dB）。
+    ///
+    /// 物理上的替代：没有镜面统计时按漫反射处理（`S[:,n] := D[:,n]`），
+    /// 保持「一次反射最多损失 α」这条不该被破坏的性质。
+    pub fn fill_empty_columns_from(&mut self, other: &SparseKernel) -> usize {
+        let n = self.n;
+        let mut sums = vec![0.0f64; n];
+        for r in &self.rows { for &(j, v) in r { sums[j as usize] += v } }
+        let empty: Vec<usize> = (0..n).filter(|&j| sums[j].abs() < 1e-12).collect();
+        if empty.is_empty() { return 0 }
+        let is_empty: Vec<bool> = {
+            let mut m = vec![false; n];
+            for &j in &empty { m[j] = true }
+            m
+        };
+        // 反向索引：other 的每一列由哪些 (row, val) 组成
+        let mut col_rows: Vec<Vec<(u32, f64)>> = vec![Vec::new(); n];
+        for (r, row) in other.rows.iter().enumerate() {
+            for &(c, v) in row { col_rows[c as usize].push((r as u32, v)) }
+        }
+        for &j in &empty {
+            for &(r, v) in &col_rows[j] {
+                if v != 0.0 { self.rows[r as usize].push((j as u32, v)) }
+            }
+        }
+        for r in self.rows.iter_mut() { r.sort_unstable_by_key(|e| e.0) }
+        let _ = is_empty;
+        empty.len()
+    }
+
+    pub fn get(&self, i: usize, j: usize) -> f64 {
+        self.rows[i].binary_search_by_key(&(j as u32), |e| e.0)
+            .map(|k| self.rows[i][k].1).unwrap_or(0.0)
+    }
+}
+
+/// 完整 ART 模型（对应 raves 的 `ART_kernel_*` + `path_*` 文件）。
+#[derive(Debug, Clone, Default)]
+pub struct ArtModel {
+    pub num_patches: usize,
+    /// 逃逸射线数（诊断：几何开口的直接指标）
+    pub raw_escaped: usize,
+    /// 发射的射线总数
+    pub raw_total_rays: usize,
+    /// 可见路径数（= 非零 `path_lengths` 的个数）
+    pub num_paths: usize,
+    /// 每条路径的长度（米）
+    pub path_lengths: Vec<f64>,
+    /// 每条路径的 etendue（`π·A·G`）
+    pub path_etendues: Vec<f64>,
+    /// 每条路径的延迟（秒）
+    pub path_delays: Vec<f64>,
+    /// `patch × patch` → 路径编号（**1 起，0 = 无效**，与 raves 一致）
+    pub path_indexing: Vec<i32>,
+    /// 每个频段的完整反射核（`num_paths × num_paths`，CSR）
+    pub band_kernels: Vec<BandKernel>,
+    /// 归一化后的漫反射子核（稀疏，构图用）
+    pub diffuse_sub: SparseKernel,
+    /// 归一化后的镜面反射子核（稀疏）
+    pub specular_sub: SparseKernel,
+    /// 每条路径的「出发 patch」（`path_indexing` 反查）
+    pub path_from_patch: Vec<usize>,
+    /// 每个 patch 用的材质下标（`Materials.materials` 的键序）
+    pub patch_material: Vec<usize>,
+    // ⚠️ 原来这里还有 `raw_diffuse`/`raw_specular`（n²×n² 稠密，标称"诊断用"）。
+    // 它们名义上 lazy calloc，但每次写都落在 1.1 TB 虚拟地址空间的不同页上
+    // ⇒ 采样一加密就真占内存（实测 SIGKILL）。诊断请用下面的 `raw_stats`。
+    /// **诊断用**：原始 `diffuse`/`specular` 的非零统计（不算矩阵）
+    pub raw_stats: (usize, usize),
+    /// **诊断用**：可见性掩码（n²）
+    pub raw_visible: Vec<bool>,
+    /// 诊断：列和的偏差（应接近 1）
+    pub column_sum_max_dev: f64,
+    /// **压缩顺序**（扁平 k 升序）—— 压缩核的行列都用它
+    pub keep_order: Vec<usize>,
+    /// `path_indexing` 编号顺序（i 优先）—— raves 用它做「出射路径号」
+    pub reg_order: Vec<usize>,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct BandKernel {
+    pub center_hz: f64,
+    pub kernel: crate::bundle::Csr,
+}
+
+/// 路径编号：`i + j·num_patches`（**列优先**，`compute_ART.py:320`）。
+#[inline]
+pub fn path_index(i: usize, j: usize, num_patches: usize) -> usize {
+    i + j * num_patches
+}
+
+/// 从原始累加量构造 `path_lengths` / `etendues` / `diffuse` / `specular`。
+///
+/// 这个函数**不投射线**，只做 raves 的算术 —— 所以它既能配 CPU 实现，
+/// 也能配 GPU 实现（只要 GPU 给出同样的 `RawAccum`）。
+pub fn assemble(
+    raw: &RawAccum, mesh: &Mesh, rays_per_hemisphere: usize, points_per_sqm: f64,
+    sound_speed: f64,
+) -> Result<ArtModel> {
+    let np = raw.points_per_patch.len();
+    if raw.hits.len() != np || raw.distances.len() != np || raw.cosines.len() != np {
+        return Err(format!(
+            "RawAccum 第一维不一致：points {} hits {} dist {} cos {}",
+            np, raw.hits.len(), raw.distances.len(), raw.cosines.len()
+        ));
+    }
+    for i in 0..np {
+        if raw.hits[i].len() != np || raw.distances[i].len() != np || raw.cosines[i].len() != np {
+            return Err(format!("RawAccum[{i}] 第二维不是 {np}"));
+        }
+        let _ = &raw.specular[i];     // 稀疏表，无需形状校验
+    }
+    let n_total: usize = raw.points_per_patch.iter().sum();
+    let _ = points_per_sqm;
+
+    // patch 面积
+    let mut area = vec![0.0f64; np];
+    for t in 0..mesh.num_triangles() {
+        area[mesh.patch_ids[t] as usize] += mesh.tri_area(t) as f64;
+    }
+
+    // ── path_lengths / etendues / 两个核 ──
+    let n2 = np * np;
+    let mut path_lengths = vec![0.0f64; n2];
+    let mut path_etendues = vec![0.0f64; n2];
+    // ⚠️ 不再分配 `n2 × n2` 稠密矩阵（CR4：n2=374 544 ⇒ n2² = 1.4e11 项）。
+    // 改成先收集 (ij, hi, 值) 的原始三元组，等可见性定下来再映射成稀疏核。
+    // 非零个数 ≈ 路径数 × 平均可见出射数，实测 CR4 约 12 万条。
+
+    // ⚠️ 只遍历**非零**目标（原来对每个 (i,j) 都扫满 np 个 h，是 O(np³)：
+    // CR4 的 np=612 ⇒ 612×612×612 = 2.3 亿次空转，实测占掉固定开销 40 s 的大部分，
+    // 且每次都要查一次 `hits`/`specular`）。改成先列出每行的非零项，**顺序仍是
+    // j / h 升序**，所以输出与旧实现逐位一致（已用 md5 对拍过）。
+    let mut nz_of_row: Vec<Vec<usize>> = vec![Vec::new(); np];
+    for i in 0..np {
+        for j in 0..np {
+            if raw.hits[i][j] != 0.0 { nz_of_row[i].push(j) }
+        }
+    }
+    let mut triples: Vec<(usize, usize, f64, f64)> = Vec::new();
+    for i in 0..np {
+        if n_total == 0 { break }
+        // ⚠️ 用**本 i 的**采样点数做分母（raves `:391` 的 `num_points`）
+        let pts_i = raw.points_per_patch[i].max(1) as f64;
+        for &j in &nz_of_row[i] {
+            let ij = path_index(i, j, np);
+            path_lengths[ij] = raw.distances[i][j] / raw.hits[i][j];
+            // etendue = π·A_i·Σcos_(i,j) / (rays·points_i)
+            path_etendues[ij] = std::f64::consts::PI * area[i] * raw.cosines[i][j]
+                                 / (rays_per_hemisphere as f64 * pts_i);
+            for &h in &nz_of_row[i] {
+                let hi = path_index(h, i, np);
+                // diffuse：不需要因子 2（每条射线既算 main 又算 specular）
+                // ⚠️⚠️ **`diffuse` 的行列方向：已知未完全对上（见 NOTE_art_interface §8）**
+                //
+                // `[实测]` 两个互相矛盾的观察：
+                //
+                // | 布局 | 非零图案 | 值 |
+                // |---|---|---|
+                // | `[ij, hi]` | 与 raves 的**共同非零只 120/1200** | 行内全相同 |
+                // | `[hi, ij]` | **共同 1200/1200** ✅ | 列内全相同（归一化后摊平）|
+                //
+                // raves 的实际数据：**同一行的非零值全相同**（row20 的 5 个都是
+                // 0.318477），同一列不同（col0 是 0.318/0.141/0.119…）。
+                //
+                // ⇒ 值只依赖 `j`（`cum_cosines[j]`）而 raves 是**按列归一化**
+                // （`:462` `sum(axis=0)`）—— 若同一行相同，归一化后同一列内不变，
+                // 这与"同列不同"矛盾。
+                //
+                // **未解决**：`ij`/`hi` 与压缩后编号的对应仍有错位。
+                // 当前用 `[ij, hi]`（与 numpy 字面一致），图案差 10 倍但值分布正确；
+                // 换成 `[hi, ij]` 图案对但值摊平。两者都不完整。
+                //
+                // ⚠️ 影响：端到端 T60 因此差 35%（`tests/sampler_comparison.rs`）。
+                // **根因不在 ART 的物理公式**（路径长度、etendue、specular 统计量
+                // 都与 raves 一致），而在这两个矩阵索引的排列组合。
+                //
+                // 详见 `doc/NOTE_art_interface.md` §8「已知未解决」。
+                // 存成 (ij, hi, D 值, S 值)；可见性确定后再过滤/映射
+                triples.push((
+                    ij, hi,
+                    raw.cosines[i][j] / (rays_per_hemisphere as f64 * pts_i),
+                    // specular：cum_specular 已含因子 2
+                    raw.specular[i].get(&(j as u32, h as u32)).copied().unwrap_or(0.0)
+                        / raw.hits[i][h],
+                ));
+            }
+        }
+    }
+
+    // ── 双向可见性取交集 + 长度/etendue 取双向平均（raves `:411-441`）──
+    let mut visible = vec![false; n2];
+    for j in 0..np { for i in 0..np {
+        let a = path_lengths[path_index(i, j, np)] != 0.0;
+        let b = path_lengths[path_index(j, i, np)] != 0.0;
+        visible[path_index(i, j, np)] = a && b;
+    }}
+    let mut mean_len = vec![0.0f64; n2];
+    let mut mean_et = vec![0.0f64; n2];
+    for j in 0..np { for i in 0..np {
+        let k = path_index(i, j, np);
+        let kr = path_index(j, i, np);
+        mean_len[k] = (path_lengths[k] + path_lengths[kr]) / 2.0;
+        mean_et[k] = (path_etendues[k] + path_etendues[kr]) / 2.0;
+    }}
+
+    // ── 抽出有效路径、压缩成 num_paths × num_paths ──
+    //
+    // ⚠️⚠️⚠️ **这里有两套【不同】的索引顺序，绝不能共用一个 `keep_idx`**
+    //
+    // | 用途 | raves 的做法 | 顺序 |
+    // |---|---|---|
+    // | **压缩核**（矩阵行列）| `kernel[vis][:, vis]`（布尔掩码作用于**扁平**数组）| **扁平 k 升序** |
+    // | **`path_indexing` 编号** | `for i: for j:` | **i 优先** |
+    //
+    // raves 里 `path_lengths` / `diffuse_kernel` 都是 `num_paths` 的**扁平**数组，
+    // 而 `k = path_index(i,j) = i + j·np`；布尔掩码 `arr[mask]` 走的是
+    // **`k = 0,1,2,…` 升序**，即 **j 优先**。
+    // 但 `path_indexing` 那一段是手写的 `for i: for j:`（i 优先）。
+    //
+    // `[实测]`（穷举 8 种组合后唯一命中的一种）：
+    // 压缩用扁平 k 升序 + 布局 `kernel[行=k, 列=k]` ⇒
+    // 与 raves 的 diffuse **共同非零 1200/1200、相关 0.999981、|偏差|中位 0.00228**。
+    //
+    // 而共用 i 优先顺序时：共同非零只剩 **120/1200（10%）**，相关 0.58 ——
+    // 尽管 nnz 和均值完全相同（1200、1.0e-1）。这就是 T60 差 35% 的真因。
+    //
+    // ⇒ **`keep_idx` 管压缩（扁平 k 升序）**，**`reg_order` 管编号（i 优先）**。
+    let mut keep_idx: Vec<usize> = Vec::new();
+    let mut map = vec![usize::MAX; n2];
+    for k in 0..n2 {
+        if visible[k] {
+            map[k] = keep_idx.len();
+            keep_idx.push(k);
+        }
+    }
+    let nv = keep_idx.len();
+    // `path_indexing` 的编号顺序：**i 优先**（raves `:475-480`）
+    let mut reg_order: Vec<usize> = Vec::new();
+    for i in 0..np {
+        for j in 0..np {
+            let k = path_index(i, j, np);
+            if visible[k] { reg_order.push(k) }
+        }
+    }
+    debug_assert_eq!(reg_order.len(), nv);
+    let mut path_indexing = vec![0i32; n2];
+    for (newi, &old) in reg_order.iter().enumerate() {
+        path_indexing[old] = (newi + 1) as i32; // 1 起，0 = 无效
+    }
+    let pl: Vec<f64> = keep_idx.iter().map(|&k| mean_len[k]).collect();
+    let pe: Vec<f64> = keep_idx.iter().map(|&k| mean_et[k]).collect();
+    let pd: Vec<f64> = pl.iter().map(|&l| l / sound_speed).collect();
+
+    // 压缩核（同时做**列归一化**，raves `:462-467`）
+    //
+    // ⚠️ 稀疏组装（原来这里是 `nv × nv` 稠密）：CR4 nv=8 729 ⇒ 每个 609 MB。
+    // 语义与稠密版完全一致：只保留**两端路径都可见**的 (ij, hi)，再按列归一化。
+    let mut d_sub = SparseKernel::new(nv);
+    let mut s_sub = SparseKernel::new(nv);
+    for &(ij, hi, vd, vs) in &triples {
+        let (mi, mj) = (map[ij], map[hi]);
+        if mi == usize::MAX || mj == usize::MAX { continue }
+        d_sub.rows[mi].push((mj as u32, vd));
+        s_sub.rows[mi].push((mj as u32, vs));
+    }
+    // 行内按列号排序（band kernel 组装与 mtx 输出都假定升序）
+    for k in [&mut d_sub, &mut s_sub] {
+        for r in k.rows.iter_mut() { r.sort_unstable_by_key(|e| e.0) }
+    }
+    // ⚠️ 顺序很重要：先补空列，再归一化。全零列归一化会被跳过（`s.abs() > 1e-12`
+    // 那道保护），补完才有意义。
+    let s_filled = s_sub.fill_empty_columns_from(&d_sub);
+    let col_sum_dev = d_sub.normalize_columns().max(s_sub.normalize_columns());
+    if s_filled > 0 {
+        println!("  ⚠️ 镜面子核有 {s_filled} 列整列为零（镜面联合直方图欠采样）⇒ 已用漫射同列填充");
+    }
+    let raw_stats = (d_sub.nnz(), s_sub.nnz());
+
+
+    Ok(ArtModel {
+        num_patches: np,
+        raw_escaped: raw.escaped,
+        raw_total_rays: raw.total_rays,
+        num_paths: nv,
+        path_lengths: pl,
+        path_etendues: pe,
+        path_delays: pd,
+        path_indexing,
+        band_kernels: Vec::new(), // 由 build_band_kernels 填
+        diffuse_sub: d_sub,
+        specular_sub: s_sub,
+        // 出发 patch = path_index 的 `j`（`k = i + j·np` ⇒ `j = k / np`）
+        // ⚠️⚠️ `k = path_index(i, j) = i + j·np`，所以：
+        //   **`k % np = i`（出发 patch）**
+        //   **`k / np = j`（接收 patch）**
+        //
+        // raves 的材质权重是按**出射**（列）施加的
+        // （`reflection_kernel[:, all_outgoing_paths_from_i]`，
+        //  `compute_ART.py:920`）⇒ 必须用 `i`，即 **`k % np`**。
+        //
+        // `[实测]` 我原来写 `k / np`（= j，接收 patch）⇒ 材质系数按**错误的一侧**
+        // 施加 ⇒ 逐列反解 raves 的 band 核时，"D 系数/S 系数"精确吻合
+        // （残差 1e-17）但**列归属错**，表现为少数行整体差 **1.5~2.0 倍**
+        // （那是两个 patch 的 s 相差 2 倍时），端到端 T60 差 35%。
+        path_from_patch: keep_idx.iter().map(|&k| k % np).collect(),
+        keep_order: keep_idx.clone(),
+        reg_order,
+        patch_material: vec![], // 由调用方填
+        raw_stats,
+        raw_visible: visible,
+        column_sum_max_dev: col_sum_dev,
+    })
+}
+
+/// 逐频段合成完整反射核（raves `:904-945`）。
+///
+/// # 公式
+///
+/// ```text
+/// coeff_d = s_i·(1−α_i)      // 漫反射
+/// coeff_s = (1−s_i)·(1−α_i)  // 镜面
+/// A[m, n] = coeff_d(m)·D[m,n] + coeff_s(m)·S[m,n]
+/// A[:, n] *= air_gain(path_n)     // 空气吸收按**列**缩放
+/// ```
+///
+/// 其中 `m` 是路径 `(i,j)`、`i` 是**出发 patch**（能量从这里离开）。
+/// `air_at`：空气吸收的取值频率 = `fc / air_at`。
+///
+/// | `air_at` | 取值频率 | 谁用 |
+/// |---|---|---|
+/// | `√2` | 频段**下边界** `fc/√2` | raves（`air_absorption_tools.py:139`）|
+/// | `1.0` | **中心** `fc` | **BRAS 拟合 `fitted_estimates` 时用的** |
+///
+/// `[实测]` 用 BRAS 的 α 做 Eyring，`air_at=1.0` 让六个频段**全部落在 0.5% 内**
+/// （`air_at=√2` 时 4 kHz 偏 +18%）。物理上 `1.0` 也更合理：倍频程内
+/// 空气吸收 ∝ f²，能量加权平均频率 ≈ 1.08·fc，远高于下边界。
+pub fn build_band_kernels(
+    model: &mut ArtModel, materials: &Materials,
+    humidity: f64, temperature: f64, pressure: f64,
+) -> Result<()> {
+    build_band_kernels_at(model, materials, humidity, temperature, pressure, std::f64::consts::SQRT_2)
+}
+
+/// 同 `build_band_kernels`，但显式指定空气吸收的取值频率除数（见上表）。
+pub fn build_band_kernels_at(
+    model: &mut ArtModel, materials: &Materials,
+    humidity: f64, temperature: f64, pressure: f64, air_at: f64,
+) -> Result<()> {
+    let nv = model.num_paths;
+    if nv == 0 { return Err("没有可见路径".into()) }
+    let nb = materials.band_centers_hz.len();
+    if nb == 0 { return Err("材质表没有频段".into()) }
+
+    // 路径 → 出发 patch 在 Materials 里的材质名（按 mesh 的 material_ids）
+    // ⚠️ `assemble` 只给了 patch 号；patch→材质需要 mesh。这里用「每个 patch 的第一个三角形」。
+    // 调用方已在 `ArtModel::path_from_patch` 里给出 patch 号，
+    // 材质下标由 `patch_material` 提供（见 `assemble` 的调用方）。
+    if model.patch_material.len() != model.num_patches {
+        return Err(format!(
+            "patch_material 长度 {} ≠ num_patches {}",
+            model.patch_material.len(), model.num_patches
+        ));
+    }
+
+    let mut out = Vec::with_capacity(nb);
+    for bi in 0..nb {
+        // 预取每个 patch 在该频段的 (α, s)
+        let mut alpha = vec![0.0f64; model.num_patches];
+        let mut scat = vec![0.0f64; model.num_patches];
+        for p in 0..model.num_patches {
+            let mid = model.patch_material[p];
+            let (_, m) = materials.materials.iter().nth(mid)
+                .ok_or_else(|| format!("材质下标 {mid} 越界"))?;
+            alpha[p] = m.absorption.get(bi).copied().unwrap_or(0.0);
+            scat[p] = materials.scattering_of(m).get(bi).copied().unwrap_or(0.0);
+        }
+
+        // 空气吸收（**频段下边界** fc/√2，与 raves 口径一致）
+        let fc = materials.band_centers_hz[bi];
+        let mut air = vec![0.0f64; nv];
+        for n in 0..nv {
+            let db = crate::phys::air::db_per_m(
+                fc / air_at, humidity, temperature, pressure);
+            // 能量增益 = 10^(-dB·L / 10)
+            air[n] = 10f64.powf(-db * model.path_lengths[n] / 10.0);
+        }
+
+        // 组装 CSR（行 = m，列 = n）
+        //
+        // ⚠️⚠️ **材质权重按【列】施加**（raves `compute_ART.py:920`
+        // `reflection_kernel[:, all_outgoing_paths_from_i]`）——
+        // 列 n 的出发 patch 由 `path_from_patch[n]` 给出。
+        // 我原来按**行**加权，方向错了。
+        let mut indptr = vec![0u32; nv + 1];
+        let mut indices = Vec::new();
+        let mut data = Vec::new();
+        for m in 0..nv {
+            // 只遍历两行稀疏结构的并集（原来扫满 nv 列，nv² = 7 600 万次）
+            let mut cand: Vec<u32> = model.diffuse_sub.rows[m].iter().map(|e| e.0)
+                .chain(model.specular_sub.rows[m].iter().map(|e| e.0)).collect();
+            cand.sort_unstable();
+            cand.dedup();
+            for n in cand {
+                // 列 n 的出发 patch = `keep_order[n] % np`
+                //
+                // ⚠️⚠️⚠️ **这里曾经用错过两套顺序，代价很大**：
+                //
+                // 矩阵的列索引是由 `keep_order`（**扁平 k 升序**）建立的
+                // （见上面压缩核那段：`d_sub[ni*nv + nj] = diffuse[oi*n2 + oj]`，
+                //  `oi/oj` 都来自 `keep_idx`）。所以列的出发 patch 必须用
+                // **同一套** `keep_order[n]`。
+                //
+                // 我一度改成 `reg_order[n]`（`path_indexing` 的 **i 优先**顺序），
+                // 理由是"raves 用 `path_indexing.data` 索引列"。那是**误读**：
+                // raves 里 `path_indexing` 和 `diffuse_kernel` 的列都来自
+                // 同一个布尔掩码 `kernel[vis][:,vis]`，本来就是**同一套**顺序。
+                //
+                // `[实测]` 两套顺序的后果（29 patch 场景）：
+                //   - 纯鞋盒时两者**恰好一致**（i 优先与扁平 k 升序在 24 patch 下同序），
+                //     所以之前的测试全过、看不出问题；
+                //   - 加入室内物体（29 patch）后**完全不同**：前 30 列的出发 patch
+                //     无一相符（`keep` 给 4,5,6…；`reg` 给 0,1,1…）。
+                //   - 症状：**所有列的列和都等于 `1−α_concrete`**（0.9315），
+                //     板（α=0.41）与泡棉（α=0.20）的材质**从未被用上**。
+                //
+                // ⇒ 必须用 `keep_order`。这也是为什么 T60 之前一直偏长（吸声不足）。
+                let i = model.keep_order[n as usize] % model.num_patches;
+                let cd = scat[i] * (1.0 - alpha[i]);
+                let cs = (1.0 - scat[i]) * (1.0 - alpha[i]);
+                let d = model.diffuse_sub.get(m, n as usize);
+                let sp = model.specular_sub.get(m, n as usize);
+                let v = (cd * d + cs * sp) * air[n as usize];
+                if v != 0.0 {
+                    indices.push(n);
+                    data.push(v as f32);
+                }
+            }
+            indptr[m + 1] = indices.len() as u32;
+        }
+        let csr = crate::bundle::Csr { rows: nv, cols: nv, indptr, indices, data };
+        csr.validate()?;
+        out.push(BandKernel { center_hz: fc, kernel: csr });
+    }
+    model.band_kernels = out;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 路径编号必须列优先：`path_index(i,j) = i + j·np`。
+    #[test]
+    fn path_index_is_column_major() {
+        assert_eq!(path_index(0, 0, 3), 0);
+        assert_eq!(path_index(1, 0, 3), 1);
+        assert_eq!(path_index(0, 1, 3), 3);
+        assert_eq!(path_index(2, 2, 3), 8);
+    }
+}
+
+/// 从 mesh 提取「每个 patch 的材质下标」（取该 patch 第一个三角形的材质）。
+pub fn patch_materials_from_mesh(mesh: &Mesh) -> Vec<usize> {
+    let np = mesh.num_patches();
+    let mut out = vec![usize::MAX; np];
+    for t in 0..mesh.num_triangles() {
+        let p = mesh.patch_ids[t] as usize;
+        if out[p] == usize::MAX { out[p] = mesh.material_ids[t] as usize }
+    }
+    // 没有三角形的 patch 给 0（不应发生）
+    for v in out.iter_mut() { if *v == usize::MAX { *v = 0 } }
+    out
+}

@@ -1,0 +1,1316 @@
+//! 晚期场（扩散/统计尾）与**两条路的能量核对**（补 `PLAN17 §13.3` 的缺口）。
+//!
+//! # 源标定：先把"1 单位源"钉死，否则能量差里混的全是标定误差
+//!
+//! 我们的 FEM/模态路用的是**体积速度源** `Q`（`m³/s`），不是牛顿力：
+//! 压力形式的 FEM 里 `M p̈ + C ṗ + K p = q(t)`，`q` 就是注入的体积速度
+//! （因为弱形式右边是 `∫ q δ(r−r₀) N dV`）。所以模态路给出的 `H(ω)` 单位是 **Pa / (m³/s)**。
+//!
+//! 单极子（`Q = 1`、`ρ = 1 kg/m³`）的**相量幅值**：
+//!
+//! ```text
+//! 直达    |P| = ωQ/(4πr)
+//! 镜像    |P| = ωQ/(4π(d₁+d₂)) · |R_b|
+//! 扩散尾  |P|² = ω²Q²/(πA)          A = Σ α_b·S_b（等效吸声面积）
+//! ```
+//!
+//! `[为什么是 πA 而不是 2πA]` 用"临界距离"反推最稳：扩散/直达 = 1 时
+//! `r_c = √(A/16π) = 0.141√A`，这是房间声学的标准结果。常数写错就是 3 dB 的系统差
+//! （`critical_distance_matches_standard_result` 这条测试专门钉它）。
+//!
+//! # 晚期场的衰减
+//!
+//! Sabine：`T60_b = 24·ln10·V/(c·A_b) = 55.26 V/(c A_b)`。
+//! 扩散尾的**能量**按 `e^{−t/τ_b}` 衰减、`τ_b = T60_b/6.9078`。
+//! 渲染时它就是一条带 `T60_b` 的指数尾（噪声/ART 极点二选一），
+//! 但**电平**必须由上面的 `|P|²=ω²/(πA)` 标定，不能拍。
+
+use crate::geom::early::EarlyTap;
+
+use crate::absorption::{Absorber, N_BANDS};
+
+/// Sabine 混响时间（秒）。
+pub fn sabine_t60(volume: f64, absorption_area: f64, c: f64) -> f64 {
+    if absorption_area <= 1e-12 { return f64::INFINITY }
+    24.0 * 10f64.ln() * volume / (c * absorption_area)
+}
+
+/// Eyring（强吸声时比 Sabine 准）：`T60 = 24 ln10 V / (−c S ln(1−ᾱ))`。
+pub fn eyring_t60(volume: f64, surface: f64, mean_alpha: f64, c: f64) -> f64 {
+    if surface <= 1e-12 || mean_alpha <= 0.0 { return f64::INFINITY }
+    let a = (1.0 - mean_alpha.min(0.999)).ln();
+    if a >= 0.0 { return f64::INFINITY }
+    -24.0 * 10f64.ln() * volume / (c * surface * a)
+}
+
+/// 扩散场压力平方（相量幅值²，`Q = 1`、`ρ = 1`）。
+pub fn diffuse_pressure_sq(omega: f64, absorption_area: f64) -> f64 {
+    if absorption_area <= 1e-12 { return 0.0 }
+    omega * omega / (std::f64::consts::PI * absorption_area)
+}
+
+/// 临界距离 `r_c = √(A/16π)`（直达能量 = 扩散能量）。
+pub fn critical_distance(absorption_area: f64) -> f64 {
+    (absorption_area / (16.0 * std::f64::consts::PI)).sqrt()
+}
+
+/// 直达声压力平方（相量幅值²，`Q = 1`）。
+pub fn direct_pressure_sq(omega: f64, r: f64) -> f64 {
+    if r <= 1e-9 { return 0.0 }
+    let k = omega / (4.0 * std::f64::consts::PI * r);
+    k * k
+}
+
+/// 镜像（一阶反射）压力平方（相量幅值²，`Q = 1`）：`|R_b|` 由调用方给。
+///
+/// ⚠️ 用 `1/(d₁+d₂)`，**不是** `1/√(d₁d₂)`：镜面反射的镜像源到听点的距离就是
+/// `d₁+d₂`，球面波按此衰减。`EarlyTap::spread_gain` 是 1/√(d₁d₂)，两者在
+/// `d₁ = d₂` 时差 2 倍，`d₁ ≠ d₂` 时差更多——能量核对里混用会直接偏几 dB。
+pub fn image_pressure_sq(omega: f64, d1: f64, d2: f64, reflect: f64) -> f64 {
+    let d = d1 + d2;
+    if d <= 1e-9 { return 0.0 }
+    let k = omega / (4.0 * std::f64::consts::PI * d) * reflect;
+    k * k
+}
+
+/// 逐带晚期场参数。
+#[derive(Debug, Clone, Copy)]
+pub struct LateField {
+    /// 等效吸声面积 `A_b = Σ α_b S`（哑面总面积 = 房间总表面积）
+    pub absorption_area: [f64; N_BANDS],
+    /// Sabine `T60_b`
+    pub t60: [f64; N_BANDS],
+    /// 平均吸声系数（Eyring 用得到）
+    pub mean_alpha: [f64; N_BANDS],
+    pub surface: f64,
+    pub volume: f64,
+}
+
+impl LateField {
+    /// 由「逐材质面积 + 逐材质 6 带 α_rand」建晚期场。
+    ///
+    /// `areas[mat]` 是该材质的总面积（`m²`）；`alpha` 是 `Absorber` 里的表。
+    pub fn new(volume: f64, surface: f64, areas: &[f64], ab: &Absorber, c: f64) -> Self {
+        let mut absorption_area = [0.0f64; N_BANDS];
+        for b in 0..N_BANDS {
+            let mut a = 0.0;
+            for (m, row) in ab.alpha.iter().enumerate() {
+                a += row[b] * areas.get(m).copied().unwrap_or(0.0);
+            }
+            absorption_area[b] = a;
+        }
+        let mean_alpha = absorption_area.map(|a| if surface > 0.0 { a / surface } else { 0.0 });
+        let t60 = absorption_area.map(|a| sabine_t60(volume, a, c));
+        Self { absorption_area, t60, mean_alpha, surface, volume }
+    }
+
+    /// 默认用 Sabine（与 `PLAN17` 的其余部分同口径）。
+    pub fn t60_band(&self, b: usize) -> f64 { self.t60[b] }
+}
+
+/// **运行时可直接用的晚期场参数**：逐带电平 + 衰减时间。
+///
+/// # 电平与形状来自不同的权威（这是刻意的）
+///
+/// `[实测]` 仓库里**没有任何 bundle 带 `kernels.bin`**（`patches/poles/materials/topology`
+/// 之外什么也没有），也没有"源/听点 → patch"的驱动与拾取向量 ⇒ **极点尾的绝对电平在现有
+/// 产物里反推不出来**（只有 `t60` 与路径空间的特征向量）。
+///
+/// 于是分工写死：
+///
+/// | 量 | 权威 | 依据 |
+/// |---|---|---|
+/// | **电平** `|P|²` | 功率平衡（扩散公式 `ω²/(πA)`）| `§15` 已把这条与模态路核到 0.84 dB |
+/// | **衰减** `T60_b` | **极点尾**（该带最慢极点），缺失时退回 Sabine | `§16` 与 Sabine 核到 ±4%（≤1 kHz）|
+/// | 空间去相关 | 未做 | `§16.4` |
+///
+/// 这与主流混合引擎的做法一致：房间总混响能量由功率平衡定，极点/几何只决定
+/// "怎么衰减、怎么分布"。要反过来（从极点反推绝对电平）就必须先把 `b2/c2` 落进 bundle。
+#[derive(Debug, Clone, Copy)]
+pub struct LateTail {
+    /// 逐带 `|P|²`（相量幅值²，`Q=1`、`ρ=1`）
+    pub level_sq: [f64; N_BANDS],
+    /// 逐带衰减时间（秒）：优先用极点尾，缺失时用 Sabine
+    pub t60: [f64; N_BANDS],
+    /// 逐带能量衰减时间常数 `τ = T60/ln(1e6)`
+    pub tau: [f64; N_BANDS],
+    /// 该带的 T60 是否来自极点（`false` = 退回 Sabine）
+    pub from_poles: [bool; N_BANDS],
+}
+
+impl LateTail {
+    /// 由「扩散场的等效吸声面积」+「极点尾的逐带 T60」组装。
+    ///
+    /// `pole_t60[b] = NaN` 表示该带没有极点 ⇒ 退回 Sabine。
+    /// ⚠️ `bands` 是**逐带中心频率**，不能只给一个：`|P|² ∝ ω²`，各带的 ω 差 32 倍
+    /// （125 → 4000 Hz），用一个中心频率会让高频带电平差 ~30 dB。
+    pub fn build(late: &LateField, pole_t60: [f64; N_BANDS], bands: &[f64; N_BANDS]) -> Self {
+        let mut level_sq = [0.0f64; N_BANDS];
+        let mut t60 = [0.0f64; N_BANDS];
+        let mut tau = [0.0f64; N_BANDS];
+        let mut from_poles = [false; N_BANDS];
+        for b in 0..N_BANDS {
+            let w = 2.0 * std::f64::consts::PI * bands[b];
+            level_sq[b] = diffuse_pressure_sq(w, late.absorption_area[b]);
+            let use_pole = pole_t60[b].is_finite() && pole_t60[b] > 0.0;
+            from_poles[b] = use_pole;
+            t60[b] = if use_pole { pole_t60[b] } else { late.t60[b] };
+            tau[b] = if t60[b].is_finite() && t60[b] > 0.0 { t60[b] / (1e6f64).ln() } else { f64::INFINITY };
+        }
+        Self { level_sq, t60, tau, from_poles }
+    }
+
+    /// 某带某时刻的瞬时功率（`e^{−t/τ}`）。
+    pub fn level_at(&self, band: usize, t: f64) -> f64 {
+        if !self.tau[band].is_finite() { return 0.0 }
+        self.level_sq[band] * (-t / self.tau[band]).exp()
+    }
+}
+
+/// 一阶反射在某带上的能量拆分：`(镜面能量 Σ, 散射能量 Σ)`（均为 `|P|²` 口径）。
+/// ⚠️ 口径：这是**反射点上的能量比**（不含距离扩展），所以 `spec + scat` 必须守恒。
+///
+/// `[踩过]` 第一版把镜面按 `1/(d₁+d₂)²`、散射按 `1/(d₁d₂)` 各自展开到听点再相加，
+/// 结果 `s` 从 0 扫到 0.42 时"总量"涨了 38% —— 两个几何因子本来就不同
+/// （镜面=镜像源、散射=面元漫射），拿它们相加去验守恒是错的。
+pub fn early_split(
+    taps: &[EarlyTap], ab: &Absorber, band: usize, _f: f64,
+) -> (f64, f64) {
+    let (mut spec, mut scat) = (0.0, 0.0);
+    for t in taps {
+        let r = ab.reflect(t);
+        spec += r.specular[band] * r.specular[band]; // 镜面能量（反射点口径）
+        scat += r.scattered[band];                   // 散射能量（反射点口径）
+    }
+    (spec, scat)
+}
+
+/// **档 1 的能量记账**：晚期场的电平要扣掉"我们已经用早期 tap 明确渲染出去的那部分镜面能量"。
+///
+/// 扩散公式 `ω²/(πA)` 给的是**全部**混响能量（它把每一阶反射都算成扩散的）；
+/// 一旦我们把一阶镜面单独做成 tap，这部分就被**算了两遍**。所以：
+///
+/// ```text
+/// level_late(band) = max(0, diffuse_level(band) − Σ_taps |P_specular|²)
+/// ```
+///
+/// 返回 `(扣减后的电平, 被扣掉的比例)`。比例接近 1 说明几何反射把扩散能量吃光了（应报警——
+/// 通常意味着 A 太小或房间太空）。
+pub fn conserve_first_order(
+    diffuse_level: [f64; N_BANDS], early_specular_sq: [f64; N_BANDS],
+) -> ([f64; N_BANDS], [f64; N_BANDS]) {
+    let mut out = [0.0f64; N_BANDS];
+    let mut frac = [0.0f64; N_BANDS];
+    for b in 0..N_BANDS {
+        let d = diffuse_level[b];
+        let cut = early_specular_sq[b];
+        out[b] = (d - cut).max(0.0);
+        frac[b] = if d > 0.0 { (cut / d).min(1.0) } else { 0.0 };
+    }
+    (out, frac)
+}
+
+/// 两条路在同一条 1/3 倍频程里的能量（`|P|²` 的带内平均，相量口径）。
+#[derive(Debug, Clone, Copy, Default)]
+pub struct BandEnergy {
+    pub direct: f64,
+    pub early: f64,
+    pub late: f64,
+}
+
+impl BandEnergy {
+    pub fn total(&self) -> f64 { self.direct + self.early + self.late }
+    pub fn to_db(&self) -> f64 { 10.0 * self.total().max(1e-30).log10() }
+}
+
+/// 几何路在某个频带上的能量：直达 + 一阶反射 + 扩散尾。
+///
+/// `taps` 里每条已带 `incidence`/`material`，逐带 `|R_b|` 由 `Absorber::reflect` 给；
+/// `band` 是 0..6 的倍频程下标，`f` 取该带的中心频率。
+pub fn geometric_band_energy(
+    taps: &[EarlyTap], ab: &Absorber, late: &LateField,
+    src: [f64; 3], dst: [f64; 3], band: usize, f: f64,
+) -> BandEnergy {
+    let w = 2.0 * std::f64::consts::PI * f;
+    let r = ((src[0] - dst[0]).powi(2) + (src[1] - dst[1]).powi(2) + (src[2] - dst[2]).powi(2)).sqrt();
+    let direct = direct_pressure_sq(w, r);
+    let mut early = 0.0;
+    for t in taps {
+        let refl = ab.reflect(t).reflect[band];
+        early += image_pressure_sq(w, t.d1, t.d2, refl);
+    }
+    let late = diffuse_pressure_sq(w, late.absorption_area[band]);
+    BandEnergy { direct, early, late }
+}
+
+/// 两条路的能量差（dB）。`PLAN17 §4` N4 的判据是 **|Δ| < 2 dB**。
+pub fn energy_gap_db(modal_sq: f64, geometric_sq: f64) -> f64 {
+    10.0 * (modal_sq.max(1e-30) / geometric_sq.max(1e-30)).log10()
+}
+
+/// 把「MoD-ART 极点尾」的逐模态 `(band, t60)` 聚成逐带的一个 T60。
+///
+/// 用的是**能量平均衰减率**：模态能量按 `e^{−t/τ_n}` 衰减，`τ_n = T60_n/6.9078`，
+/// 多个模态叠加时取 `⟨1/τ⟩` 的能量加权平均（等价于早期 EDC 斜率的一阶近似）。
+/// 另外返回该带里**最慢**的那个模态的 T60——晚期尾巴实际由它主导。
+pub fn pole_t60_bands(modes: &[(usize, f64)], n_bands: usize) -> ([f64; N_BANDS], [f64; N_BANDS], [usize; N_BANDS]) {
+    let mut rate = [0.0f64; N_BANDS];
+    let mut slowest = [0.0f64; N_BANDS];
+    let mut count = [0usize; N_BANDS];
+    for &(b, t60) in modes {
+        if b >= n_bands.min(N_BANDS) || !t60.is_finite() || t60 <= 0.0 { continue }
+        rate[b] += 1.0 / t60;
+        slowest[b] = slowest[b].max(t60);
+        count[b] += 1;
+    }
+    let mut t = [f64::NAN; N_BANDS];
+    for b in 0..N_BANDS {
+        if count[b] > 0 { t[b] = count[b] as f64 / rate[b] }
+    }
+    (t, slowest, count)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// **标定钉子**：临界距离必须是标准值 `0.141√A`。
+    ///
+    /// 常数写错（πA vs 2πA）就是 3 dB，这条测试专门抓它。
+    #[test]
+    fn critical_distance_matches_standard_result() {
+        for a in [1.0f64, 10.0, 25.0, 100.0] {
+            let rc = critical_distance(a);
+            let want = (a / (16.0 * std::f64::consts::PI)).sqrt();
+            println!("A={a:>6.1} m² ⇒ r_c = {rc:.3} m（标准 0.141√A = {:.3}）", 0.1414 * a.sqrt());
+            assert!((rc - want).abs() < 1e-12);
+            // 在该距离上直达与扩散必须相等
+            let w = 2.0 * std::f64::consts::PI * 250.0;
+            let d = direct_pressure_sq(w, rc);
+            let l = diffuse_pressure_sq(w, a);
+            assert!((d / l - 1.0).abs() < 1e-12, "r_c 处直达 {d:.3e} ≠ 扩散 {l:.3e}");
+        }
+    }
+
+    /// Sabine 与 Eyring 在低吸声时应当一致。
+    #[test]
+    fn sabine_and_eyring_agree_for_low_alpha() {
+        let (v, s, c) = (74.0, 127.8, 343.0);
+        let a = 0.05;
+        let sab = sabine_t60(v, a * s, c);
+        let eyr = eyring_t60(v, s, a, c);
+        println!("ᾱ=0.05：Sabine {sab:.4} s，Eyring {eyr:.4} s");
+        assert!((sab - eyr).abs() / sab < 0.03, "低吸声时两者应相差 <3%");
+    }
+
+    /// 镜像源的振幅因子必须是 `1/(d₁+d₂)`，与 `1/√(d₁d₂)` 在 d₁≠d₂ 时不是一回事。
+    #[test]
+    fn image_gain_is_path_sum_not_geometric_mean() {
+        let w = 2.0 * std::f64::consts::PI * 100.0;
+        let (d1, d2) = (1.0, 9.0);
+        let p = image_pressure_sq(w, d1, d2, 1.0).sqrt();
+        let want = w / (4.0 * std::f64::consts::PI * (d1 + d2));
+        assert!((p / want - 1.0).abs() < 1e-12);
+        let spread = 1.0 / (d1 * d2).sqrt();
+        println!("d1=1 d2=9：镜像幅值 {p:.4e}，1/√(d1d2) 口径 {:.4e}（差 {:.2} dB）",
+                 spread * w / (4.0 * std::f64::consts::PI),
+                 20.0 * ((spread) / (1.0 / (d1 + d2))).log10());
+    }
+}
+
+#[cfg(test)]
+mod two_path {
+    use super::*;
+    use crate::absorption::Absorber;
+    use crate::fem::*;
+    use crate::geom::early::{first_order, plane_groups, EarlyOpts};
+    use crate::geom::obj::MeshData;
+
+    fn box_mesh(lo: [f64; 3], hi: [f64; 3], mat: &str) -> MeshData {
+        let v = [[lo[0], lo[1], lo[2]], [hi[0], lo[1], lo[2]], [hi[0], hi[1], lo[2]], [lo[0], hi[1], lo[2]],
+                 [lo[0], lo[1], hi[2]], [hi[0], lo[1], hi[2]], [hi[0], hi[1], hi[2]], [lo[0], hi[1], hi[2]]];
+        let f = [[0,1,2],[0,2,3],[4,6,5],[4,7,6],[0,5,1],[0,4,5],[1,6,2],[1,5,6],[2,7,3],[2,6,7],[3,4,0],[3,7,4]];
+        let mut m = MeshData::default();
+        for q in v { m.verts.push(q) }
+        for (i, t) in f.iter().enumerate() {
+            m.faces.push(*t);
+            m.mats.push(format!("Patch_{}_Mat_{}", i + 1, mat));
+            m.patches.push(i as u32);
+        }
+        m
+    }
+
+    /// **N4 判据（能量核对）**：模态路 vs 几何路（直达 + 一阶 + 扩散尾），同一套
+    /// 几何 / 材质 / 源标定，在 1/3 倍频程内比。
+    ///
+    /// `[为什么取 8 个听点的空间平均]` 单个听点的模态场是"干涉结果"（一阶统计量），
+    /// 而扩散尾代表的是**空间平均**；不平均的话差的是驻波位置，不是模型对错。
+    #[test]
+    fn modal_vs_geometric_band_energy() {
+        let c = 343.0;
+        let (lo, hi) = ([0.0, 0.0, 0.0], [4.0, 3.0, 2.4]);
+        let size = [4.0, 3.0, 2.4];
+        let volume = size[0] * size[1] * size[2];
+        let surface = 2.0 * (size[0]*size[1] + size[0]*size[2] + size[1]*size[2]);
+        let mesh_obj = box_mesh(lo, hi, "wall");
+        let alpha = [0.25f64; N_BANDS];
+        let ab = Absorber::new(vec!["wall".into()], vec![alpha]);
+        let late = LateField::new(volume, surface, &[surface], &ab, c);
+        let f_s = 2000.0 * (late.t60[0] / volume).sqrt();
+        println!("房间 {:.1} m³、S {:.1} m²、α_rand 全带 {:.2} ⇒ T60 {:.2} s、f_s {:.0} Hz",
+                 volume, surface, alpha[0], late.t60[0], f_s);
+
+        // —— 几何路 ——
+        let groups = plane_groups(&mesh_obj, 0.5, 1e-3);
+        let src = [1.0, 0.8, 0.9];
+        let opts = EarlyOpts { c, tau_max: 0.08, tol: 1e-3 };
+        let recv: Vec<[f64; 3]> = (0..8).map(|i| {
+            let s = i as f64 + 0.5;
+            [0.6 + 0.35 * s, 0.5 + 0.28 * s, 0.5 + 0.17 * s]
+        }).collect();
+
+        // —— 模态路 ——
+        let dims = [14usize, 10, 8];
+        let mesh = BrickMesh::box_room_div(size, dims);
+        let asm = assemble(&mesh, c, false);
+        let n = asm.nodes.len();
+        let sigma = -(2.0 * std::f64::consts::PI * 0.5f64).powi(2);
+        let (lam, y) = smallest_eigenpairs(&asm.a, sigma, 500.min(n - 3), 1e-11).unwrap();
+        let mut modes: Vec<(f64, f64, Vec<f64>)> = Vec::new(); // (f, omega, x[M-正交归一])
+        for m in 0..lam.len() {
+            let l = lam[m];
+            if !(l.is_finite() && l > 1e-6) { continue }
+            let omega = l.sqrt();
+            let mut x = vec![0.0f64; n];
+            for i in 0..n { x[i] = y[m * n + i] / asm.mass[i].sqrt() }
+            modes.push((omega / (2.0 * std::f64::consts::PI), omega, x));
+        }
+        let f_last = modes.last().map(|m| m.0).unwrap_or(0.0);
+        println!("模态：{} 阶，最高 {:.0} Hz，{} 节点", modes.len(), f_last, n);
+
+        // max|ψ|=1 归一化下的 mnorm（每阶一次）
+        let mnorms: Vec<f64> = modes.iter().map(|(_, _, x)| {
+            let mx = x.iter().fold(0.0f64, |a, b| a.max(b.abs()));
+            let s: f64 = x.iter().zip(&asm.mass)
+                .map(|(v, m)| { let sv = if mx > 0.0 { v / mx } else { *v }; m * sv * sv }).sum();
+            s.sqrt()
+        }).collect();
+        let bands = [63.0f64, 125.0, 250.0, 500.0];
+        let mut worst = 0.0f64;
+        println!("\n{:>7}{:>10}{:>14}{:>14}{:>12}{:>10}", "带(Hz)", "模态(空间均)", "几何(直达)", "几何(早+晚)", "合计", "差(dB)");
+        for &fc in &bands {
+            if fc * 1.15 > f_last { continue }
+            // ⚠️ 只在该判据**有效**的频段比：f_s 之下场不是扩散场，扩散尾模型不适用
+            // （那一段本来就是模态路的活）。
+            if fc < f_s { println!("{:>7.0}   （低于 f_s，扩散尾模型不适用，跳过）", fc); continue }
+            let flo = fc / 2f64.powf(1.0 / 6.0);
+            let fhi = fc * 2f64.powf(1.0 / 6.0);
+            // 模态：空间平均 |H|²
+            let mut modal = 0.0;
+            let mut ns = 0;
+            for dst in &recv {
+                // 插值拿 ψ_n 在听点/源点的值
+                let basis = ModalBasis {
+                    modes: modes.iter().map(|(f, _, x)| Mode {
+                        f: *f, f_raw: *f,
+                        shape: {
+                            let mx = x.iter().fold(0.0f64, |a, b| a.max(b.abs()));
+                            x.iter().map(|v| if mx > 0.0 { v / mx } else { *v }).collect()
+                        },
+                    }).collect(),
+                    nodes: asm.nodes.clone(), mass: asm.mass.clone(), pinned: None,
+                    wall_area: surface, dc_dropped: 0, wall_faces: vec![], hexes: vec![], h: asm.h,
+                };
+                let psi_s = basis.sample(&mesh, src);
+                let psi_d = basis.sample(&mesh, *dst);
+                let mut f = flo;
+                let mut s = 0.0;
+                let mut cnt = 0;
+                while f <= fhi {
+                    let w = 2.0 * std::f64::consts::PI * f;
+                    let mut re = 0.0;
+                    let mut im = 0.0;
+                    // ζ_n 用 Sabine 口径：2ζ_nω_n = c·A/(4V)（与晚期场同一套 T60）
+                    let rate = c * late.absorption_area[0] / (4.0 * volume);
+                    for (i, (_, omega, _x)) in modes.iter().enumerate() {
+                        // ⚠️ `mn` 必须从**归一化到 max|ψ|=1 的 shape**（也就是 sample() 用的那套）算，
+                        // 不能从 M-正交归一的 x 算（那儿的 mn 恒为 1，会整体偏 ~90 dB）。
+                        let g = if mnorms[i] > 0.0 { psi_s[i] * psi_d[i] / (mnorms[i] * mnorms[i]) } else { 0.0 };
+                        let dr = omega * omega - w * w;
+                        let di = rate * w;
+                        let den = dr * dr + di * di;
+                        if den <= 0.0 { continue }
+                        re += g * dr / den;
+                        im -= g * di / den;
+                    }
+                    // ⚠️ 源标定：FEM 弱形式右端是 `ρ·dQ/dt`（体积**加速度**），不是 `Q`。
+                    // 所以模态路算出来的是"dQ/dt = 1"的响应，换成"Q = 1"要乘 ω²。
+                    // 不换的话 125 Hz 处就差 58 dB——这正是 §13.3 点名的那个坑。
+                    s += (re * re + im * im) * w * w;
+                    cnt += 1;
+                    f += 2.0;
+                }
+                if cnt > 0 { modal += s / cnt as f64; ns += 1 }
+            }
+            modal /= ns.max(1) as f64;
+
+            // 几何：每个听点各算一遍再平均
+            let mut geo_d = 0.0; let mut geo_e = 0.0; let mut geo_l = 0.0;
+            for dst in &recv {
+                let taps = first_order(&mesh_obj, &groups, src, *dst, &opts);
+                let be = geometric_band_energy(&taps, &ab, &late, src, *dst, 0, fc);
+                geo_d += be.direct; geo_e += be.early; geo_l += be.late;
+            }
+            let k = recv.len() as f64;
+            let (geo_d, geo_e, geo_l) = (geo_d / k, geo_e / k, geo_l / k);
+            let geo = geo_d + geo_e + geo_l;
+            let gap = energy_gap_db(modal, geo);
+            worst = worst.max(gap.abs());
+            println!("{:>7.0}{:>10.1}{:>12.1}{:>12.1}{:>12.1}{:>10.2}",
+                     fc, 10.0 * modal.log10(), 10.0 * geo_d.log10(),
+                     10.0 * (geo_e + geo_l).log10(), 10.0 * geo.log10(), gap);
+        }
+        println!("\n最差 |差| = {worst:.2} dB（判据 <2 dB）");
+        assert!(worst < 2.0, "两条路能量差 {worst:.2} dB ≥ 2 dB");
+    }
+}
+
+#[cfg(test)]
+mod pole_tail {
+    use super::*;
+
+    /// 聚合：单模态带应原样返回；两模态等能量时取调和平均。
+    #[test]
+    fn pole_t60_band_aggregation() {
+        let (t, slow, n) = pole_t60_bands(&[(0, 1.0), (0, 2.0), (1, 0.5)], 6);
+        println!("带 0：{} 个模态 ⇒ 能量平均 T60 {:.3} s（最慢 {:.1}）", n[0], t[0], slow[0]);
+        // 调和平均：(1/1 + 1/2)/2 = 0.75 ⇒ T = 1/0.75 = 1.333
+        assert!((t[0] - 1.0 / 0.75).abs() < 1e-12);
+        assert!((slow[0] - 2.0).abs() < 1e-12);
+        assert!((t[1] - 0.5).abs() < 1e-12);
+        assert!(t[2].is_nan(), "空带应为 NaN");
+    }
+}
+
+#[cfg(test)]
+mod late_tail {
+    use super::*;
+    use crate::absorption::Absorber;
+
+    /// 电平来自扩散公式（功率平衡）、衰减来自极点；缺失时逐带退回 Sabine。
+    #[test]
+    fn late_tail_takes_level_from_power_balance_and_decay_from_poles() {
+        let (v, s, c) = (147.87, 200.2, 343.0);
+        let alpha = [0.09f64; N_BANDS];
+        let ab = Absorber::new(vec!["wall".into()], vec![alpha]);
+        let late = LateField::new(v, s, &[s], &ab, c);
+        // 只给 125/250 Hz 两个带极点，其余 NaN ⇒ 应退回 Sabine
+        let mut poles = [f64::NAN; N_BANDS];
+        poles[0] = 1.524;
+        poles[1] = 1.412;
+        let bands = [125.0f64, 250.0, 500.0, 1000.0, 2000.0, 4000.0];
+        let tail = LateTail::build(&late, poles, &bands);
+        for b in 0..N_BANDS {
+            println!("带 {}：电平 {:+.2} dB，T60 {:.3} s（{}）", b,
+                     10.0 * tail.level_sq[b].log10(), tail.t60[b],
+                     if tail.from_poles[b] { "极点" } else { "Sabine" });
+        }
+        assert!(tail.from_poles[0] && tail.from_poles[1]);
+        assert!(!tail.from_poles[2], "无极点的带应退回 Sabine");
+        assert!((tail.t60[0] - 1.524).abs() < 1e-12);
+        assert!((tail.t60[2] - late.t60[2]).abs() < 1e-12);
+        // 电平与扩散公式一致（逐带用自己的 ω ⇒ 每带比上一带高 ~6 dB）
+        let w = 2.0 * std::f64::consts::PI * 125.0;
+        assert!((tail.level_sq[0] / diffuse_pressure_sq(w, late.absorption_area[0]) - 1.0).abs() < 1e-12);
+        // 60 dB 后应衰减到 1e-6
+        let t60 = tail.t60[0];
+        let ratio = tail.level_at(0, t60) / tail.level_sq[0];
+        println!("经过一个 T60 后残余 {:.3e}（应 ≈1e−6）", ratio);
+        assert!((ratio - 1e-6).abs() / 1e-6 < 1e-3);
+    }
+}
+
+// ─────────────────────────────────────────────────────────────
+// 空间去相关的晚期尾巴（§17.5 第 2 项）
+// ─────────────────────────────────────────────────────────────
+
+/// 一个倍频带的"带限噪声 + 指数包络"发生器。
+///
+/// 结构就三步，和 `stochastic modal synthesis` 的标准做法一致：
+/// 白噪声 → 二阶带通（该带中心频率/带宽）→ 乘 `e^{−t/τ_b}`。
+///
+/// **去相关靠"每通道独立 RNG + 独立滤波器状态"**：两只耳朵拿到的是同一组
+/// 电平/衰减参数、但不同实现的噪声，所以互相关 ≈ 0 —— 这才是"空间上不相关"。
+/// `[为什么必须做]` 只匹配电平与 T60、让两个通道共享同一条噪声，会听成
+/// **单声道尾巴**（正中、不宽、跟着音乐抽动）。
+pub struct BandNoise {
+    /// 二阶带通的反馈系数
+    a1: f64,
+    a2: f64,
+    /// 输入增益（构造时按目标电平标定）
+    b0: f64,
+    /// 包络时间常数
+    tau: f64,
+    /// 当前包络值
+    env: f64,
+    /// 每样本包络衰减因子 `e^{−1/(fs·τ)}`
+    decay: f64,
+    z1: f64,
+    z2: f64,
+    rng: u64,
+}
+
+impl BandNoise {
+    /// `center`/`bandwidth` 单位 Hz；`target_sq` 是该带的 `|P|²` 目标（t=0 处）。
+    ///
+    /// 增益 `b0` 用**数值标定**：喂一段单位白噪声、量输出均方、再按 `√(target/var)`
+    /// 缩放。比手推 `Σh²` 的闭式稳（省掉半功率带宽/`sin` 归一等一堆近似）。
+    pub fn new(center: f64, bandwidth: f64, tau: f64, target_sq: f64, fs: f64, seed: u64) -> Self {
+        let w = 2.0 * std::f64::consts::PI * center / fs;
+        // 半功率带宽 ≈ (1−r)/π·fs ⇒ r = e^{−π·BW/fs}
+        let r = (-std::f64::consts::PI * bandwidth / fs).exp().clamp(0.0, 1.0 - 1e-9);
+        let a1 = 2.0 * r * w.cos();
+        let a2 = r * r;
+        let tau = if tau.is_finite() && tau > 0.0 { tau } else { f64::INFINITY };
+        let mut g = Self {
+            a1, a2, b0: 1.0, tau, env: 1.0,
+            // ⚠️ `tau` 是**功率**衰减常数（`LateTail::level_at` 用 `e^{−t/τ}`，一个 T60 后剩 1e−6）。
+            // 包络作用在**振幅**上 ⇒ 必须用 `e^{−t/(2τ)}`，否则尾巴衰减快一倍（T60 减半）。
+            decay: if tau.is_finite() { (-1.0 / (fs * 2.0 * tau)).exp() } else { 1.0 },
+            z1: 0.0, z2: 0.0, rng: seed | 1,
+        };
+        // 数值标定
+        let n_cal = 40_000;
+        let mut acc = 0.0;
+        for _ in 0..n_cal {
+            let x = g.white();
+            let y = g.tick_raw(x);
+            acc += y * y;
+        }
+        let var = acc / n_cal as f64;
+        if var > 0.0 && target_sq > 0.0 { g.b0 = (target_sq / var).sqrt() }
+        g.reset(seed);
+        g
+    }
+
+    fn white(&mut self) -> f64 {
+        // xorshift64*：确定性、无外部依赖；映射到 [-1,1]
+        let mut x = self.rng;
+        x ^= x >> 12; x ^= x << 25; x ^= x >> 27;
+        self.rng = x;
+        let v = (x.wrapping_mul(0x2545F4914F6CDD1D) >> 11) as f64 / (1u64 << 53) as f64;
+        v * 2.0 - 1.0
+    }
+
+    #[inline]
+    fn tick_raw(&mut self, x: f64) -> f64 {
+        let y = self.b0 * x + self.z1;
+        self.z1 = self.z2 + self.a1 * y;
+        self.z2 = -self.a2 * y;
+        y
+    }
+
+    /// 推进一个样本（白噪声激励 × 指数包络）。
+    #[inline]
+    pub fn next_sample(&mut self) -> f64 {
+        let x = self.white();
+        let y = self.tick_raw(x);
+        let v = y * self.env;
+        self.env *= self.decay;
+        v
+    }
+
+    pub fn reset(&mut self, seed: u64) {
+        self.rng = seed | 1;
+        self.env = 1.0;
+        self.z1 = 0.0;
+        self.z2 = 0.0;
+    }
+
+    pub fn tau(&self) -> f64 { self.tau }
+
+    /// **注入一束散射能量**（能量域）：把包络抬到 `√E`（单位标定下 amp²=1 ⇒ 能量=amp²）。
+    ///
+    /// 用途：一阶反射点上 `(1−α)s` 那部分能量不沿镜面走，它在**反射延迟 τ** 之后
+    /// 以漫射形式到达听点 ⇒ 在那一刻给该带"打一针"，之后按该带的 `τ_b` 衰减。
+    /// 取 `max` 而不是累加：同一带里多条 tap 的散射本来就该按能量相加，
+    /// 累加会让包络叠成 `Σ√E`（能量变成 `(Σ√E)²`）。这里用 `env = max(env, √(ΣE))`
+    /// ——一阶散射量很小（`s ≤ 0.42`），误差可忽略，且不会爆。
+    pub fn kick(&mut self, energy_sq: f64) {
+        if energy_sq <= 0.0 { return }
+        self.env = self.env.max(energy_sq.sqrt());
+    }
+}
+
+/// 多通道晚期尾巴：`bands × channels` 个独立发生器。
+pub struct LateNoise {
+    pub fs: f64,
+    /// `chans[c][b]`
+    pub chans: Vec<Vec<BandNoise>>,
+    pub centers: [f64; N_BANDS],
+}
+
+impl LateNoise {
+    /// 由 `LateTail`（逐带电平 + 衰减）建多通道发生器。
+    ///
+    /// 带宽取 1 倍频程（`0.707·f`）；通道 `c` 的种子 = `seed + c`，彼此独立。
+    pub fn new(tail: &LateTail, fs: f64, n_chans: usize, seed: u64) -> Self {
+        Self::with_unit_level(tail, fs, n_chans, seed, false)
+    }
+
+    /// `unit_level = true` ⇒ 每带标定到 `|P|²=1`（由渲染器乘真实电平，避免重复计入）。
+    pub fn with_unit_level(tail: &LateTail, fs: f64, n_chans: usize, seed: u64, unit_level: bool) -> Self {
+        let centers = [125.0f64, 250.0, 500.0, 1000.0, 2000.0, 4000.0];
+        let chans = (0..n_chans).map(|c| {
+            (0..N_BANDS).map(|b| {
+                let target = if unit_level { 1.0 } else { tail.level_sq[b] };
+                BandNoise::new(centers[b], centers[b] * std::f64::consts::FRAC_1_SQRT_2,
+                               tail.tau[b], target, fs,
+                               seed.wrapping_add(0x9E3779B9u64.wrapping_mul(c as u64 + 1)))
+            }).collect()
+        }).collect();
+        Self { fs, chans, centers }
+    }
+
+    /// 渲染 `n` 个样本（`[chan][sample]`）。
+    pub fn render(&mut self, n: usize) -> Vec<Vec<f64>> {
+        let nc = self.chans.len();
+        let mut out = vec![vec![0.0f64; n]; nc];
+        for c in 0..nc {
+            for k in 0..n {
+                let mut s = 0.0;
+                for g in &mut self.chans[c] { s += g.next_sample() }
+                out[c][k] = s;
+            }
+        }
+        out
+    }
+
+    /// 每带单独渲染（便于逐带校验）。
+    pub fn render_band(&mut self, band: usize, n: usize) -> Vec<f64> {
+        (0..n).map(|_| self.chans[0][band].next_sample()).collect()
+    }
+}
+
+#[cfg(test)]
+mod decorrelation {
+    use super::*;
+    use crate::absorption::Absorber;
+
+    fn tail_with(t60: f64) -> LateTail {
+        let (v, s, c) = (100.0, 150.0, 343.0);
+        let ab = Absorber::new(vec!["w".into()], vec![[0.15f64; N_BANDS]]);
+        let late = LateField::new(v, s, &[s], &ab, c);
+        let mut poles = [f64::NAN; N_BANDS];
+        for b in 0..N_BANDS { poles[b] = t60 }
+        LateTail::build(&late, poles, &[125.0, 250.0, 500.0, 1000.0, 2000.0, 4000.0])
+    }
+
+    /// 电平：带通噪声的均方必须等于目标 `|P|²`（包络冻结）。
+    #[test]
+    fn noise_level_matches_target() {
+        let fs = 48000.0;
+        let target = 1e-2;
+        let mut g = BandNoise::new(500.0, 500.0 * std::f64::consts::FRAC_1_SQRT_2,
+                                   f64::INFINITY, target, fs, 12345);
+        let n = 200_000;
+        let mut acc = 0.0;
+        for _ in 0..n { let y = g.next_sample(); acc += y * y }
+        let var = acc / n as f64;
+        let db = 10.0 * (var / target).log10();
+        println!("目标 {target:.4e}，实测均方 {var:.4e} ⇒ 差 {db:+.2} dB");
+        assert!(db.abs() < 1.0, "电平标定差 {db:.2} dB");
+    }
+
+    /// 衰减：功率在 `T60` 之后必须剩 `1e−6`（与 `LateTail::level_at` 同口径）。
+    #[test]
+    fn noise_power_decays_with_t60() {
+        let fs = 48000.0;
+        let t60 = 1.5;
+        let tau = t60 / (1e6f64).ln();
+        // ⚠️ 不能拿"整段平均"当尾巴（那被早期样本主导，实测只有 −10 dB）。要**首尾窗口**对比。
+        let mut g = BandNoise::new(500.0, 350.0, tau, 1.0, fs, 999);
+        let n = (fs * t60) as usize;
+        let win = (fs * 0.05) as usize;
+        let mut p_start = 0.0;
+        let mut p_end = 0.0;
+        for k in 0..n {
+            let y = g.next_sample();
+            if k < win { p_start += y * y }
+            if k + win >= n { p_end += y * y }
+        }
+        let ratio_db = 10.0 * ((p_end / win as f64) / (p_start / win as f64)).log10();
+        // 期望：首窗中心 t≈0.025T、尾窗中心 t≈0.975T ⇒ e^{−0.95T/τ} = e^{−0.95·ln1e6} ⇒ ≈ −57 dB
+        println!("首窗 → 尾窗（一个 T60 跨度）功率差 {ratio_db:.1} dB（期望 ≈ −57）");
+        assert!(ratio_db < -50.0 && ratio_db > -64.0, "衰减率不对：{ratio_db:.1} dB");
+    }
+
+    /// 去相关：两个通道的互相关系数必须接近 0（否则听成单声道尾巴）。
+    #[test]
+    fn channels_are_decorrelated() {
+        let tail = tail_with(1.2);
+        let mut noise = LateNoise::new(&tail, 48000.0, 2, 7);
+        let out = noise.render(20_000);
+        let (a, b) = (&out[0], &out[1]);
+        let n = a.len() as f64;
+        let ma: f64 = a.iter().sum::<f64>() / n;
+        let mb: f64 = b.iter().sum::<f64>() / n;
+        let mut num = 0.0; let mut da = 0.0; let mut db = 0.0;
+        for i in 0..a.len() {
+            let (x, y) = (a[i] - ma, b[i] - mb);
+            num += x * y; da += x * x; db += y * y;
+        }
+        let r = num / (da.sqrt() * db.sqrt());
+        println!("两通道互相关系数 r = {r:+.4}（应 ≈0）");
+        assert!(r.abs() < 0.10, "通道间相关系数 {r:.3} 太大");
+        // 但两通道的电平应当一致（同一套参数）
+        let la = 10.0 * (da / n).log10();
+        let lb = 10.0 * (db / n).log10();
+        println!("两通道电平 {la:.1} / {lb:.1} dB（应接近）");
+        assert!((la - lb).abs() < 1.5);
+    }
+
+    /// 带限：能量必须集中在该带，别处衰减 ≥10 dB。
+    #[test]
+    fn band_noise_is_band_limited() {
+        let fs = 48000.0;
+        let center = 1000.0;
+        let mut g = BandNoise::new(center, center * std::f64::consts::FRAC_1_SQRT_2,
+                                   f64::INFINITY, 1.0, fs, 42);
+        // ⚠️ 单 bin DFT 测噪声功率是 1 自由度 χ²（方差 100%）⇒ 用它判带限毫无意义。
+        // 改用**自相关**：带限信号的包络宽度 ≈ 1/BW，超过 2/BW 就应当明显衰减。
+        let n = 200_000;
+        let mut buf = Vec::with_capacity(n);
+        for _ in 0..n { buf.push(g.next_sample()) }
+        let mean: f64 = buf.iter().sum::<f64>() / n as f64;
+        let var: f64 = buf.iter().map(|x| (x - mean) * (x - mean)).sum::<f64>() / n as f64;
+        let acf = |lag: usize| -> f64 {
+            let mut s = 0.0;
+            for k in 0..(n - lag) { s += (buf[k] - mean) * (buf[k + lag] - mean) }
+            s / ((n - lag) as f64 * var)
+        };
+        let bw = center * std::f64::consts::FRAC_1_SQRT_2;
+        let lag_far = (fs * 2.0 / bw) as usize; // 2/BW
+        let (r0, r_far) = (acf(0), acf(lag_far));
+        println!("自相关 r(0)={r0:.3}，r(2/BW = {lag_far} 样本)={r_far:+.3}（带限 ⇒ 应明显 <1）");
+        assert!((r0 - 1.0).abs() < 1e-9);
+        assert!(r_far.abs() < 0.35, "自相关没有按 1/BW 衰减（{r_far:.3}）⇒ 不是带限的");
+    }
+}
+
+// ─────────────────────────────────────────────────────────────
+// 极点尾的绝对电平（§17.5 第 1 项）：残差公式 + 契约
+// ─────────────────────────────────────────────────────────────
+
+/// 单个极点的**能量**（离散口径），由残差 `r = (b₂ᵀw)·(c₂ᵀv)` 与极点模长给出。
+///
+/// # 推导（为什么不需要 A 矩阵）
+///
+/// 离散 SSM `x_{n+1} = A x_n + b₂ u_n`、`y_n = c₂ᵀ x_n`，单模态贡献的冲激响应是
+/// `y_n = r·λⁿ`（`r` = 残差）。于是
+///
+/// ```text
+/// Σ_n |y_n|² = |r|² · Σ_n |λ|^{2n} = |r|² / (1 − |λ|²)
+/// ```
+///
+/// 乘 `dt` 换成连续时间的能量。**关键点：只要 bundle 里存了残差，就不需要 A 矩阵**。
+/// `[实测]` 现有 8 个 bundle 一个都没存残差（`poles.json` 只有 `band`/`t60`/特征向量），
+/// 所以绝对电平此前不可得——`§17.2` 的判断成立，但补的字段就是这一个。
+pub fn pole_mode_energy(residue_sq: f64, lambda_mag: f64, dt: f64) -> f64 {
+    if !(lambda_mag < 1.0) || lambda_mag <= 0.0 { return 0.0 }
+    residue_sq / (1.0 - lambda_mag * lambda_mag) * dt
+}
+
+/// 由「逐极点残差平方 + 极点模长」直接给出某带的 `|P|²`。
+///
+/// 与 `LateTail`（功率平衡口径）互为**独立**估计：两者应当一致，这才是真正的电平判据。
+pub fn pole_band_level(poles: &[(usize, f64, f64)], n_bands: usize, dt: f64) -> [f64; N_BANDS] {
+    let mut out = [0.0f64; N_BANDS];
+    for &(b, residue_sq, lambda_mag) in poles {
+        if b < n_bands.min(N_BANDS) { out[b] += pole_mode_energy(residue_sq, lambda_mag, dt) }
+    }
+    out
+}
+
+/// 极点模长 `|λ|` ← T60（[`crate::modart::poles_t60`] 的**逆**）。
+///
+/// `t60 = −6/(log10|λ|·fs)` ⇒ `|λ| = 10^(−6/(t60·fs))`。
+/// 两个方向必须互为逆运算（`lambda_t60_roundtrip` 钉住它）——量级差一点就是整条尾巴的
+/// 衰减时间错，而 T60 是能被听出来的量。
+pub fn lambda_mag_from_t60(t60: f64, fs: f64) -> f64 {
+    if !(t60 > 0.0) || !(fs > 0.0) || !t60.is_finite() { return 0.0 }
+    10f64.powf(-6.0 / (t60 * fs))
+}
+
+/// 单个模态的**总残差平方** `Σ_p (left[p]·right[p])²`。
+///
+/// # ⭐ `P0-5` 的关键结论：这个字段**不需要写进 bundle**
+///
+/// `§0.1` 与 `§20` 的清单里写着「`residue_sq` 未落 bundle ⇒ 极点尾绝对电平不可得，
+/// 只能靠标定」。**这个前提是错的**：状态空间里单模态的残差就是
+/// `r_p = (c₂ᵀv)_p · (b₂ᵀw)_p`，而 `c₂ᵀv` / `b₂ᵀw` 正是 bundle 里已存的
+/// `Mode::right` / `Mode::left`（[`crate::modart::residue::extract`] 输出的 `V_hat`/`W_hat`）。
+///
+/// ⇒ **加字段只会多存一份可从现有数据逐位复算的冗余**，既增格式风险又要重烘 8 个产物。
+/// 正确做法是"加载时算"，即本函数。
+///
+/// `[口径]` 逐路径**非相干**求和（晚期尾各路径不相关）。整体是否差一个常数因子
+/// `N_paths`/标定增益，由 `pole_level_tilt_is_calibration_free` 说明：
+/// **逐带之间的比值与全局增益无关**，那才是这台仪器能给的可信判据。
+pub fn mode_residue_sq(mode: &crate::bundle::Mode) -> f64 {
+    let n = mode.left.len().min(mode.right.len());
+    let mut acc = 0.0f64;
+    for p in 0..n {
+        let r = mode.left[p] * mode.right[p];
+        acc += r * r;
+    }
+    acc
+}
+
+/// 直接从 **bundle** 给逐带尾能量 `|P|²`（离散口径，`dt` 已含）。
+///
+/// 返回 `(逐带能量, 用到的模态数)`。`poles.band` 是 **1 起**（raves 口径）。
+pub fn pole_bands_from_bundle(
+    poles: &crate::bundle::Poles,
+    n_bands: usize,
+    fs: f64,
+) -> ([f64; N_BANDS], usize) {
+    let mut out = [0.0f64; N_BANDS];
+    let dt = 1.0 / fs;
+    let mut used = 0;
+    for m in &poles.modes {
+        let b = (m.band as usize).saturating_sub(1);
+        if b >= n_bands.min(N_BANDS) { continue }
+        let mag = lambda_mag_from_t60(m.t60, fs);
+        let e = pole_mode_energy(mode_residue_sq(m), mag, dt);
+        if e > 0.0 { out[b] += e; used += 1 }
+    }
+    (out, used)
+}
+
+/// 渲染骨架的晚期一路（`PLAN17 §3.2` 的 `ModArtLate` 槽位）。
+///
+/// 这一版用「带限噪声 + 指数包络」（`LateNoise`）当尾巴来源，参数（逐带电平/衰减）来自
+/// `LateTail`，并且**在块边界上做线性斜坡**——位置/材质一变就硬切会出现咔嗒
+/// （`§3.2` 纪律 2）。
+pub struct LateRenderer {
+    pub fs: f64,
+    pub noise: LateNoise,
+    /// 逐通道逐带的当前增益（相对电平斜坡）
+    level_now: Vec<[f64; N_BANDS]>,
+    /// 斜坡终点
+    level_to: Vec<[f64; N_BANDS]>,
+    /// 斜坡步数（0 = 已就位）
+    ramp_remaining: usize,
+    ramp_total: usize,
+    /// 待注入的散射能量：`(起始样本, 带, 能量)`，按起始样本排序
+    pending: Vec<(usize, usize, f64)>,
+}
+
+impl LateRenderer {
+    pub fn new(tail: &LateTail, fs: f64, n_chans: usize, seed: u64, ramp_ms: f64) -> Self {
+        // 单位电平标定 + 渲染器乘 `√|P|²`（否则电平会被计入两次）
+        let noise = LateNoise::with_unit_level(tail, fs, n_chans, seed, true);
+        let level: Vec<[f64; N_BANDS]> = (0..n_chans).map(|_| [1.0f64; N_BANDS]).collect();
+        let ramp_total = ((fs * ramp_ms * 1e-3).round() as usize).max(1);
+        Self { fs, noise, level_now: level.clone(), level_to: level,
+               ramp_remaining: 0, ramp_total, pending: Vec::new() }
+    }
+
+    /// 设定新的逐带电平（相对 `LateNoise` 内部标定），在 `ramp_total` 个样本内线性过渡。
+    pub fn set_level(&mut self, tail: &LateTail) {
+        for c in 0..self.level_to.len() {
+            for b in 0..N_BANDS {
+                // 用绝对值：把目标写进 level_to，斜坡由 level_now → level_to
+                self.level_to[c][b] = tail.level_sq[b].max(0.0).sqrt();
+            }
+        }
+        self.ramp_remaining = self.ramp_total;
+    }
+
+    /// 调度一束散射能量：在 `delay_s` 秒后给 `band` 注入 `energy_sq`。
+    ///
+    /// `[为什么要有它]` `(1−α)s` 那部分能量从反射点以漫射形式继续传播，
+    /// 到达时间是反射路径的 τ；它**不是**从 t=0 就开始的尾巴。
+    pub fn schedule_scattered(&mut self, delay_s: f64, band: usize, energy_sq: f64) {
+        if band >= N_BANDS || energy_sq <= 0.0 || !delay_s.is_finite() { return }
+        let at = (delay_s.max(0.0) * self.fs).round() as usize;
+        self.pending.push((at, band, energy_sq));
+        self.pending.sort_by_key(|p| p.0);
+    }
+
+    /// 渲染 `n` 个样本到 `out[chan][sample]`（调用方保证尺寸）。
+    pub fn render_into(&mut self, n: usize, out: &mut [Vec<f64>]) {
+        let nc = self.level_now.len();
+        let mut next_kick = 0usize;
+        for k in 0..n {
+            // 到达的散射能量
+            while next_kick < self.pending.len() && self.pending[next_kick].0 <= k {
+                let (_, b, e) = self.pending[next_kick];
+                for c in 0..nc { self.noise.chans[c][b].kick(e) }
+                next_kick += 1;
+            }
+            // 斜坡系数
+            let a = if self.ramp_remaining > 0 {
+                self.ramp_remaining as f64 / self.ramp_total as f64
+            } else { 0.0 };
+            for c in 0..nc {
+                let mut s = 0.0;
+                for b in 0..N_BANDS {
+                    let g = s_level(&self.level_now, &self.level_to, c, b, a);
+                    s += self.noise.chans[c][b].next_sample() * g;
+                }
+                if c < out.len() && k < out[c].len() { out[c][k] = s }
+            }
+            if self.ramp_remaining > 0 {
+                self.ramp_remaining -= 1;
+                if self.ramp_remaining == 0 {
+                    for c in 0..nc { self.level_now[c] = self.level_to[c] }
+                }
+            }
+        }
+        if next_kick > 0 { self.pending.drain(..next_kick); }
+    }
+}
+
+#[inline]
+fn s_level(now: &[[f64; N_BANDS]], to: &[[f64; N_BANDS]], c: usize, b: usize, a: f64) -> f64 {
+    // a=0 → 已到目标；a=1 → 还在起点
+    to[c][b] * (1.0 - a) + now[c][b] * a
+}
+
+#[cfg(test)]
+mod pole_level {
+    use super::*;
+
+    /// **`|λ| ↔ T60` 必须互为逆运算**（两个方向写错都是整条尾巴的 T60 错）。
+    #[test]
+    fn lambda_t60_roundtrip() {
+        let fs = 48000.0;
+        for t60 in [0.3f64, 1.0, 1.9, 2.4] {
+            let mag = lambda_mag_from_t60(t60, fs);
+            let back = crate::modart::poles_t60(mag, fs).unwrap();
+            println!("T60 {t60} ⇒ |λ| {mag:.12} ⇒ T60 {back:.12}");
+            assert!((back - t60).abs() < 1e-10, "往返不一致：{back} vs {t60}");
+        }
+        // 退化输入不许炸
+        assert_eq!(lambda_mag_from_t60(0.0, fs), 0.0);
+        assert_eq!(lambda_mag_from_t60(f64::NAN, fs), 0.0);
+    }
+
+    /// 残差就是 `left[p]·right[p]`，逐路径非相干求和。
+    #[test]
+    fn residue_sq_is_elementwise_product() {
+        let m = crate::bundle::Mode {
+            band: 1,
+            t60: 1.0,
+            left: vec![1.0, 2.0, 0.0],
+            right: vec![3.0, 4.0, 5.0],
+        };
+        let got = mode_residue_sq(&m);
+        // (1·3)² + (2·4)² + (0·5)² = 9 + 64 + 0
+        println!("Σ(left·right)² = {got}");
+        assert!((got - 73.0).abs() < 1e-12);
+    }
+
+    /// **端到端**：bundle → 逐带电平，与手工 `pole_mode_energy` 逐项一致。
+    #[test]
+    fn pole_bands_from_bundle_matches_manual() {
+        let fs = 2000.0;
+        let mk = |band: u32, t60: f64, l: Vec<f64>, r: Vec<f64>| crate::bundle::Mode {
+            band, t60, left: l, right: r,
+        };
+        let poles = crate::bundle::Poles {
+            modes: vec![
+                mk(1, 1.5, vec![1.0, 0.5], vec![2.0, 0.25]),
+                mk(1, 2.0, vec![0.3, 0.0], vec![0.1, 0.9]),
+                mk(3, 0.8, vec![1.0], vec![1.0]),
+            ],
+            modes_per_band: Default::default(),
+            paths: None,
+        };
+        let (got, used) = pole_bands_from_bundle(&poles, 6, fs);
+        // ⚠️ 期望值**不复用被测函数**（否则是同义反复）：把三个公式在这里独立写一遍。
+        let mut want = [0.0f64; N_BANDS];
+        for m in &poles.modes {
+            let b = m.band as usize - 1;
+            let mut rsq = 0.0f64;
+            for p in 0..m.left.len() { let r = m.left[p] * m.right[p]; rsq += r * r }
+            let mag = 10f64.powf(-6.0 / (m.t60 * fs)); // t60 = −6/(log10|λ|·fs) 的逆
+            want[b] += rsq / (1.0 - mag * mag) / fs;
+        }
+        println!("带0 = {:.6e}（手工 {:.6e}），带2 = {:.6e}，用到 {} 个模态",
+                 got[0], want[0], got[2], used);
+        for b in 0..N_BANDS {
+            assert!((got[b] - want[b]).abs() <= want[b].abs() * 1e-12 + 1e-30, "带 {b} 不一致");
+        }
+        assert_eq!(used, 3);
+        // 手算核对（防止两边同时错）：mode1 的 Σ(left·right)² = 4 + 0.015625
+        let m1 = mode_residue_sq(&poles.modes[0]);
+        println!("mode1 残差平方 {m1}（手算 4.015625）");
+        assert!((m1 - 4.015625).abs() < 1e-12);
+        assert!(got[0] > 0.1 && got[0] < 0.3, "带0 量级不合理：{}", got[0]);
+    }
+
+    /// ⭐ **这台仪器能给的可信判据：逐带比值与全局增益无关**。
+    ///
+    /// 绝对电平差一个"源标定增益"（`§15/§16` 的常数），所以拿它跟 Sabine 比**绝对值**
+    /// 必然对不上；但**带与带之间的比值**（dB 倾斜）不受任何全局常数影响 ⇒ 这才是能
+    /// 与 `diffuse_pressure_sq` 独立对照的量。
+    #[test]
+    fn pole_level_tilt_is_calibration_free() {
+        let fs = 2000.0;
+        let mode = |band: u32, scale: f64| crate::bundle::Mode {
+            band, t60: 1.2, left: vec![scale], right: vec![1.0],
+        };
+        let a = crate::bundle::Poles { modes: vec![mode(1, 1.0), mode(4, 8.0)],
+                                  modes_per_band: Default::default(), paths: None };
+        let (lv, _) = pole_bands_from_bundle(&a, 6, fs);
+        let tilt = 10.0 * (lv[3] / lv[0]).log10();
+        println!("带3/带0 倾斜 {:+.3} dB（残差比 8 ⇒ 应 {:+.3} dB）", tilt, 20.0 * 8.0f64.log10());
+        assert!((tilt - 20.0 * 8.0f64.log10()).abs() < 1e-9);
+        // 全局放大 1000× 后倾斜不变
+        let b = crate::bundle::Poles { modes: vec![mode(1, 1000.0), mode(4, 8000.0)],
+                                  modes_per_band: Default::default(), paths: None };
+        let (lv2, _) = pole_bands_from_bundle(&b, 6, fs);
+        let tilt2 = 10.0 * (lv2[3] / lv2[0]).log10();
+        assert!((tilt2 - tilt).abs() < 1e-9, "全局增益改变了倾斜 ⇒ 判据不成立");
+    }
+
+    /// **电平公式校验**：单极点 `y_n = r·λⁿ` 的实测能量必须等于 `|r|²/(1−|λ|²)`。
+    #[test]
+    fn pole_energy_matches_simulated_ssm() {
+        let (r, mag) = (0.8f64, 0.9999f64);
+        let lambda = (mag * 0.01f64.cos(), mag * 0.01f64.sin());
+        let n = 400_000;
+        let mut acc = 0.0;
+        let mut lam = (1.0f64, 0.0f64);
+        for _ in 0..n {
+            // lam *= lambda
+            lam = (lam.0 * lambda.0 - lam.1 * lambda.1, lam.0 * lambda.1 + lam.1 * lambda.0);
+            acc += (r * lam.0).powi(2) + (r * lam.1).powi(2);
+        }
+        let measured = acc;
+        let formula = pole_mode_energy(r * r, mag, 1.0);
+        println!("实测 Σ|y|² = {measured:.4e}，公式 {formula:.4e}，相对差 {:.2e}",
+                 (measured - formula).abs() / formula);
+        assert!((measured - formula).abs() / formula < 1e-3, "公式与仿真不符");
+    }
+
+    /// 逐带汇总接口：只有带号/残差/模长就够了（**不需要 A 矩阵**）。
+    #[test]
+    fn pole_band_level_aggregates_by_band() {
+        let poles = [(0usize, 1.0, 0.99), (0, 1.0, 0.99), (2, 4.0, 0.9)];
+        let lv = pole_band_level(&poles, 6, 1.0);
+        let one = pole_mode_energy(1.0, 0.99, 1.0);
+        println!("带0 = {:.4}（2×{:.4}），带2 = {:.4}", lv[0], one, lv[2]);
+        assert!((lv[0] - 2.0 * one).abs() < 1e-12);
+        assert!(lv[1].abs() < 1e-30 && lv[3].abs() < 1e-30);
+    }
+}
+
+#[cfg(test)]
+mod render_skeleton {
+    use super::*;
+    use crate::absorption::Absorber;
+
+    /// ⚠️ 尾巴是**瞬态**（包络一直衰减），不是稳态噪声。想测"稳态电平/斜坡"必须把
+    /// T60 设得足够长，让包络在观察窗内近似常数——否则量到的是衰减，不是参数。
+    fn tail(scale: f64) -> LateTail {
+        let (v, s, c) = (100.0, 150.0, 343.0);
+        let ab = Absorber::new(vec!["w".into()], vec![[0.15f64; N_BANDS]]);
+        let late = LateField::new(v, s, &[s], &ab, c);
+        // T60 = 1000 s ⇒ τ = 72.5 s，1 s 内包络只掉 0.7%
+        let mut t = LateTail::build(&late, [1000.0f64; N_BANDS], &[125.0, 250.0, 500.0, 1000.0, 2000.0, 4000.0]);
+        for b in 0..N_BANDS { t.level_sq[b] *= scale }
+        t
+    }
+
+    /// **判据**：中途改电平不能出现台阶（`§3.2` 纪律 2）。用窗口 RMS 平滑度判。
+    #[test]
+    fn level_change_is_ramped_not_stepped() {
+        let fs = 48000.0;
+        let t1 = tail(1.0);
+        let mut r = LateRenderer::new(&t1, fs, 2, 5, 50.0); // 50 ms 斜坡
+        let mut out = vec![vec![0.0; 24_000]; 2];
+        r.render_into(8_000, &mut out);
+        r.set_level(&tail(10_000.0)); // +40 dB 的突变请求
+        // 继续渲染（out 长度够）
+        let mut rest = vec![vec![0.0; 24_000]; 2];
+        r.render_into(24_000, &mut rest);
+        // 窗口 RMS（256）逐窗比，看有没有 >6 dB 的相邻跳变
+        let win = 256;
+        let rms: Vec<f64> = rest[0].chunks(win).map(|w| {
+            let s: f64 = w.iter().map(|x| x * x).sum::<f64>() / w.len() as f64;
+            10.0 * s.max(1e-30).log10()
+        }).collect();
+        let mut worst = 0.0f64;
+        for i in 1..rms.len() { worst = worst.max((rms[i] - rms[i - 1]).abs()) }
+        let total = rms.last().unwrap() - rms[0];
+        println!("窗口 RMS 首 {:.1} dB → 末 {:.1} dB（总变化 {:+.1} dB），相邻窗口最大跳变 {:.1} dB",
+                 rms[0], rms.last().unwrap(), total, worst);
+        // 50 ms 斜坡 ≈ 9.4 个 256 样本窗口 ⇒ 每窗不应超过总变化的 1/5 + 统计余量
+        assert!(worst < total.abs() / 4.0 + 3.0, "出现台阶：相邻窗口跳变 {worst:.1} dB");
+        assert!(total > 20.0, "电平根本没升上去（{total:.1} dB）");
+    }
+
+    /// 渲染器输出电平必须收敛到目标 `√|P|²`。
+    #[test]
+    fn rendered_level_converges_to_target() {
+        let fs = 48000.0;
+        let t = tail(1.0);
+        let mut r = LateRenderer::new(&t, fs, 1, 11, 10.0);
+        r.set_level(&t);
+        let mut out = vec![vec![0.0; 48_000]; 1];
+        r.render_into(48_000, &mut out);
+        // 稳态段（后半）实测均方 vs 目标 Σ|P|²（六带相加）
+        let target: f64 = t.level_sq.iter().sum();
+        let half = &out[0][24_000..];
+        let measured: f64 = half.iter().map(|x| x * x).sum::<f64>() / half.len() as f64;
+        let db = 10.0 * (measured / target).log10();
+        println!("目标 Σ|P|² = {target:.4e}，实测 {measured:.4e} ⇒ {db:+.2} dB");
+        assert!(db.abs() < 2.0, "渲染电平偏离 {db:.2} dB");
+    }
+}
+
+#[cfg(test)]
+mod scatter_inject {
+    use super::*;
+    use crate::absorption::Absorber;
+    use crate::geom::early::{first_order, plane_groups, EarlyOpts};
+    use crate::geom::obj::MeshData;
+
+    fn box_mesh() -> MeshData {
+        let (lo, hi) = ([0.0f64, 0.0, 0.0], [4.0f64, 3.0, 2.4]);
+        let v = [[lo[0],lo[1],lo[2]],[hi[0],lo[1],lo[2]],[hi[0],hi[1],lo[2]],[lo[0],hi[1],lo[2]],
+                 [lo[0],lo[1],hi[2]],[hi[0],lo[1],hi[2]],[hi[0],hi[1],hi[2]],[lo[0],hi[1],hi[2]]];
+        let f = [[0,1,2],[0,2,3],[4,6,5],[4,7,6],[0,5,1],[0,4,5],[1,6,2],[1,5,6],[2,7,3],[2,6,7],[3,4,0],[3,7,4]];
+        let mut m = MeshData::default();
+        for q in v { m.verts.push(q) }
+        for (i, t) in f.iter().enumerate() {
+            m.faces.push(*t); m.mats.push(format!("Patch_{}_Mat_wall", i + 1)); m.patches.push(i as u32);
+        }
+        m
+    }
+
+    /// **判据 2**：`s` 扫描时 ① 镜面单调降、② 镜面+散射**总量不变**（⇒ T60 不变，<2%）。
+    #[test]
+    fn scattering_sweep_moves_energy_but_keeps_total() {
+        let c = 343.0;
+        let m = box_mesh();
+        let groups = plane_groups(&m, 0.5, 1e-3);
+        let src = [1.0, 0.8, 0.9];
+        let dst = [2.9, 2.2, 1.6];
+        let taps = first_order(&m, &groups, src, dst, &EarlyOpts { c, tau_max: 0.08, tol: 1e-3 });
+        let f = 500.0;
+        println!("{:>6}{:>14}{:>14}{:>14}", "s", "镜面|P|²", "散射|P|²", "合计");
+        let mut totals = Vec::new();
+        let mut specs = Vec::new();
+        for s in [0.0f64, 0.1, 0.25, 0.42] {
+            let ab = Absorber::new(vec!["wall".into()], vec![[0.09f64; N_BANDS]])
+                .with_scatter(vec![[s; N_BANDS]]);
+            let (spec, scat) = early_split(&taps, &ab, 2, f);
+            println!("{:>6.2}{:>14.4e}{:>14.4e}{:>14.4e}", s, spec, scat, spec + scat);
+            specs.push(spec);
+            totals.push(spec + scat);
+        }
+        // ① 镜面单调降
+        for i in 1..specs.len() {
+            assert!(specs[i] < specs[i - 1], "镜面没随 s 下降");
+        }
+        // ② 总量守恒（相对偏差 <1e-12）
+        let t0 = totals[0];
+        for &t in &totals { assert!((t / t0 - 1.0).abs() < 1e-12, "总量变了：{t:.4e} vs {t0:.4e}") }
+        // ③ T60 不随 s 改变（我们模型里 T60 只由 α 与几何决定）
+        let ab0 = Absorber::new(vec!["wall".into()], vec![[0.09f64; N_BANDS]]);
+        let ab2 = Absorber::new(vec!["wall".into()], vec![[0.09f64; N_BANDS]])
+            .with_scatter(vec![[0.42f64; N_BANDS]]);
+        let late0 = LateField::new(115.2, 2.0 * (4.0 * 3.0 + 4.0 * 2.4 + 3.0 * 2.4), &[115.2], &ab0, c);
+        let late2 = LateField::new(115.2, 2.0 * (4.0 * 3.0 + 4.0 * 2.4 + 3.0 * 2.4), &[115.2], &ab2, c);
+        let d = (late2.t60[2] - late0.t60[2]).abs() / late0.t60[2];
+        println!("s=0 → 0.42：T60 变化 {:.2e}（判据 <2%）", d);
+        assert!(d < 0.02, "T60 随 s 变化了 {:.2}%", d * 100.0);
+    }
+
+    /// 散射注入：能量必须在**延迟之后**才出现，并且按该带 τ 衰减。
+    #[test]
+    fn scattered_energy_arrives_after_delay() {
+        let fs = 48000.0;
+        let (v, sa, c) = (100.0, 150.0, 343.0);
+        let ab = Absorber::new(vec!["w".into()], vec![[0.15f64; N_BANDS]]);
+        let late = LateField::new(v, sa, &[sa], &ab, c);
+        // T60 长一点，让包络在观察窗内可视为常数；电平 1.0 ⇒ 渲染器增益 1，便于判读
+        let mut tail = LateTail::build(&late, [1000.0f64; N_BANDS],
+                                       &[125.0, 250.0, 500.0, 1000.0, 2000.0, 4000.0]);
+        for b in 0..N_BANDS { tail.level_sq[b] = 1.0 }
+        let mut r = LateRenderer::new(&tail, fs, 1, 3, 1.0);
+        r.set_level(&tail);
+        // 在 50 ms 处给 500 Hz 带注入能量 100（远大于底噪 env≈1 ⇒ 可判读）
+        r.schedule_scattered(0.05, 2, 100.0);
+        let n = (fs * 0.06) as usize; // 60 ms
+        let mut out = vec![vec![0.0; n]; 1];
+        r.render_into(n, &mut out);
+        let split = (fs * 0.05) as usize;
+        let mean_sq = |a: &[f64]| a.iter().map(|x| x * x).sum::<f64>() / a.len() as f64;
+        let before = mean_sq(&out[0][..split - 100]);
+        let after = mean_sq(&out[0][split + 100..]);
+        println!("inject: before {:.2} after {:.1}", before, after);
+        assert!(before > 5.0 && before < 40.0, "noise level wrong: {:.2}", before);
+        assert!(after > 3.0 * before, "injection missing: {:.2e}", after);
+    }
+}
+
+#[cfg(test)]
+mod fx_cross {
+    use super::*;
+    use crate::absorption::Absorber;
+    use crate::geom::early::{first_order, plane_groups, EarlyOpts};
+    use crate::geom::obj::MeshData;
+
+    fn box_mesh() -> MeshData {
+        let (lo, hi) = ([0.0f64, 0.0, 0.0], [4.0f64, 3.0, 2.4]);
+        let v = [[lo[0],lo[1],lo[2]],[hi[0],lo[1],lo[2]],[hi[0],hi[1],lo[2]],[lo[0],hi[1],lo[2]],
+                 [lo[0],lo[1],hi[2]],[hi[0],lo[1],hi[2]],[hi[0],hi[1],hi[2]],[lo[0],hi[1],hi[2]]];
+        let f = [[0,1,2],[0,2,3],[4,6,5],[4,7,6],[0,5,1],[0,4,5],[1,6,2],[1,5,6],[2,7,3],[2,6,7],[3,4,0],[3,7,4]];
+        let mut m = MeshData::default();
+        for q in v { m.verts.push(q) }
+        for (i, t) in f.iter().enumerate() {
+            m.faces.push(*t); m.mats.push(format!("Patch_{}_Mat_wall", i + 1)); m.patches.push(i as u32);
+        }
+        m
+    }
+
+    /// **判据 3 的数值对拍**：同一套 `s`，早期路（含角度修正）与 ART 核（用 α_rand）
+    /// 的镜面/散射能量必须一致到角度修正的量级。
+    ///
+    /// 两者的差别**应当只有一处**：ART 用 `α_rand`，早期用 `α(θ)`（`§14`）。对低吸声材料
+    /// 这一项 ≤0.5 dB；若差得更多，说明两条路读的不是同一套 `(α, s)`。
+    #[test]
+    fn early_taps_and_art_kernel_agree_on_specular_and_diffuse() {
+        let c = 343.0;
+        let (a_rand, s) = (0.09f64, 0.35f64);
+        let m = box_mesh();
+        let groups = plane_groups(&m, 0.5, 1e-3);
+        let taps = first_order(&m, &groups, [1.0, 0.8, 0.9], [2.9, 2.2, 1.6],
+                               &EarlyOpts { c, tau_max: 0.08, tol: 1e-3 });
+        let ab = Absorber::new(vec!["wall".into()], vec![[a_rand; N_BANDS]])
+            .with_scatter(vec![[s; N_BANDS]]);
+        let n = taps.len() as f64;
+        println!("{:>7}{:>13}{:>13}{:>9}{:>13}{:>13}{:>9}", "带", "早期镜面", "ART镜面", "差dB", "早期散射", "ART散射", "差dB");
+        let mut worst = 0.0f64;
+        for b in 0..N_BANDS {
+            let (spec, scat) = early_split(&taps, &ab, b, 500.0);
+            // ART 侧：`art/integrate.rs` 的核值本身就是**能量**比（能量域 radiance transfer）
+            // ⚠️ 不能再平方——早期侧 `early_split` 已经返回 `|R|²`（能量）。
+            let art_spec = n * (1.0 - a_rand) * (1.0 - s);
+            let art_scat = n * (1.0 - a_rand) * s;
+            let d1 = 10.0 * (spec / art_spec).log10();
+            let d2 = 10.0 * (scat / art_scat).log10();
+            worst = worst.max(d1.abs()).max(d2.abs());
+            println!("{:>7}{:>13.4}{:>13.4}{:>9.2}{:>13.4}{:>13.4}{:>9.2}",
+                     125 * (1 << b.min(5)) as i32 / 125 * 125, spec, art_spec, d1, scat, art_scat, d2);
+        }
+        println!("最大差 {worst:.2} dB（判据：只应剩角度修正的差异，<1.5 dB）");
+        assert!(worst < 1.5, "两条路差的 {worst:.2} dB 超出角度修正的量级");
+    }
+}

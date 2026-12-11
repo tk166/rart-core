@@ -1,0 +1,373 @@
+//! **衍射几何层**（`PLAN18 §17` N10b）：边提取 → 楔形分类 → 遮挡判定 → 衍射点搜索。
+//!
+//! # 三条与 UTD 系数（`sacore::diffraction`）的接口约定
+//!
+//! 1. **只在影区算**：直达路径没被挡 ⇒ 不生成任何衍射路径（RAC `Models.cpp:142` 的门）。
+//! 2. **楔形参数 `n`**：`n = 2 − β/π`，`β` 是**材料侧**二面角。
+//!    - 凸边（盒子棱，材料 90°）⇒ `β = π − ∠(n₁,n₂)` ⇒ **`n = 1.5`**；
+//!    - 凹边（房间内角，材料 270°）⇒ `β = π + ∠(n₁,n₂)` ⇒ **`n = 0.5`**；
+//!    - **薄屏/边界边**（只有 1 个相邻面）⇒ **`n = 2`**（自由空间 2π）。
+//! 3. **衍射点 `Q`** 取"使 `|P_s−Q| + |Q−P_r|` 最小"的那个点（Fermat 原理；沿直边是凸函数 ⇒ 三分搜索）。
+//!
+//! # 没做的（`§17.4` 的剪枝决定）
+//!
+//! 多次衍射（边→边）、曲面衍射、反射路径中间的衍射 —— 都不做。
+
+use crate::geom::obj::MeshData;
+
+pub type V3 = [f64; 3];
+
+#[inline]
+fn sub(a: V3, b: V3) -> V3 { [a[0] - b[0], a[1] - b[1], a[2] - b[2]] }
+#[inline]
+fn add(a: V3, b: V3) -> V3 { [a[0] + b[0], a[1] + b[1], a[2] + b[2]] }
+#[inline]
+fn mul(a: V3, s: f64) -> V3 { [a[0] * s, a[1] * s, a[2] * s] }
+#[inline]
+fn dot(a: V3, b: V3) -> f64 { a[0] * b[0] + a[1] * b[1] + a[2] * b[2] }
+#[inline]
+fn cross(a: V3, b: V3) -> V3 {
+    [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]]
+}
+fn norm(a: V3) -> f64 { dot(a, a).sqrt() }
+fn unit(a: V3) -> V3 {
+    let n = norm(a);
+    if n < 1e-15 { [0.0, 0.0, 1.0] } else { mul(a, 1.0 / n) }
+}
+
+/// 一条**可衍射**的边。
+#[derive(Debug, Clone)]
+pub struct Edge {
+    pub a: V3,
+    pub b: V3,
+    /// 单位方向（`a → b`）
+    pub dir: V3,
+    pub length: f64,
+    /// 相邻面法向（边界边时 `n2 = n1`）
+    pub n1: V3,
+    pub n2: V3,
+    /// UTD 的楔形参数 `n`（材料侧二面角 `β = n·π` 的补）
+    pub wedge_n: f64,
+    /// 二面角（弧度，**材料侧**）；边界边记为 0
+    pub dihedral: f64,
+    /// 凸边 = true；凹边 / 薄屏 = false
+    pub convex: bool,
+    /// 只有 1 个相邻面 ⇒ 薄屏（`n = 2`）
+    pub boundary: bool,
+    /// 相邻三角形索引（边界边时 `t2 = usize::MAX`）
+    pub t1: usize,
+    pub t2: usize,
+}
+
+/// 提取"能衍射"的边：**边界边**（薄屏边缘）与**有折角的流形边**。
+///
+/// `min_dihedral_deg` 以下的共面边被丢掉（共面不是楔，`n` 无定义且没意义）。
+pub fn extract_edges(mesh: &MeshData, min_dihedral_deg: f64) -> Vec<Edge> {
+    use std::collections::HashMap;
+    // 顶点对 → 相邻三角形
+    let mut map: HashMap<(u32, u32), Vec<usize>> = HashMap::new();
+    for (t, f) in mesh.faces.iter().enumerate() {
+        for i in 0..3 {
+            let (p, q) = (f[i], f[(i + 1) % 3]);
+            let key = if p < q { (p, q) } else { (q, p) };
+            map.entry(key).or_default().push(t);
+        }
+    }
+    let tri = |t: usize| mesh.tri(t);
+    // ⚠️ `[踩过]` 相邻面法向必须**统一朝外**，否则"凸/凹"判反（实测盒子 12 条边里有几条被判成凹）。
+    // 做法：用网格质心定向（`dot(n, c_tri − centroid) > 0` ⇒ 朝外）。
+    // 前提：**闭合且关于质心星形**（盒子/房间/我们所有场景都满足）；开放网格（薄屏）不走这条。
+    let mc = {
+        let mut acc = [0.0f64; 3];
+        for v in &mesh.verts { acc = add(acc, *v) }
+        mul(acc, 1.0 / mesh.verts.len().max(1) as f64)
+    };
+    let normal = |t: usize| -> V3 {
+        let [a, b, c] = tri(t);
+        let n = unit(cross(sub(b, a), sub(c, a)));
+        let cen = mul(add(add(a, b), c), 1.0 / 3.0);
+        if dot(n, sub(cen, mc)) < 0.0 { mul(n, -1.0) } else { n }
+    };
+    let centroid = |t: usize| -> V3 {
+        let [a, b, c] = tri(t);
+        mul(add(add(a, b), c), 1.0 / 3.0)
+    };
+    let cos_min = min_dihedral_deg.to_radians().cos();
+    let mut out = Vec::new();
+    let mut keys: Vec<_> = map.iter().collect();
+    keys.sort_by_key(|(k, _)| **k); // 结果确定
+    for (&(p, q), ts) in keys {
+        let (va, vb) = (mesh.verts[p as usize], mesh.verts[q as usize]);
+        let dir = unit(sub(vb, va));
+        let len = norm(sub(vb, va));
+        if len < 1e-12 || ts.len() > 2 { continue }
+        if ts.len() == 1 {
+            // 边界边 = 薄屏边缘
+            let n1 = normal(ts[0]);
+            out.push(Edge {
+                a: va, b: vb, dir, length: len, n1, n2: n1,
+                wedge_n: 2.0, dihedral: 0.0, convex: false, boundary: true,
+                t1: ts[0], t2: usize::MAX,
+            });
+            continue;
+        }
+        let (t1, t2) = (ts[0], ts[1]);
+        let (n1, n2) = (normal(t1), normal(t2));
+        let c = dot(n1, n2).clamp(-1.0, 1.0);
+        if c > cos_min { continue } // 共面 ⇒ 不是楔
+        let angle = c.acos();
+        // 凸/凹：相邻面重心是否在面 1 的平面**背后**
+        let convex = dot(n1, sub(centroid(t2), va)) < 0.0;
+        // 材料侧二面角：凸边 = π − angle；凹边 = π + angle
+        let beta = if convex { std::f64::consts::PI - angle } else { std::f64::consts::PI + angle };
+        let wedge_n = 2.0 - beta / std::f64::consts::PI;
+        out.push(Edge {
+            a: va, b: vb, dir, length: len, n1, n2,
+            wedge_n: wedge_n.clamp(0.05, 2.0), dihedral: beta, convex, boundary: false,
+            t1, t2,
+        });
+    }
+    out
+}
+
+/// Möller–Trumbore（与 `early.rs` 同一实现，`tmin` 用来避免自交）。
+fn ray_tri(o: V3, d: V3, tri: [V3; 3], tmin: f64) -> Option<f64> {
+    let e1 = sub(tri[1], tri[0]);
+    let e2 = sub(tri[2], tri[0]);
+    let pv = cross(d, e2);
+    let det = dot(e1, pv);
+    if det.abs() < 1e-12 { return None }
+    let inv = 1.0 / det;
+    let tv = sub(o, tri[0]);
+    let u = dot(tv, pv) * inv;
+    if !(-1e-9..=1.0 + 1e-9).contains(&u) { return None }
+    let qv = cross(tv, e1);
+    let v = dot(d, qv) * inv;
+    if v < -1e-9 || u + v > 1.0 + 1e-9 { return None }
+    let t = dot(e2, qv) * inv;
+    if t > tmin { Some(t) } else { None }
+}
+
+/// 线段 `p → q` 是否被网格挡住（不跳过相邻三角形；调用方用 `skip` 排除）。
+pub fn blocked(mesh: &MeshData, p: V3, q: V3, skip: Option<(usize, usize)>) -> bool {
+    let d = sub(q, p);
+    let len = norm(d);
+    if len < 1e-12 { return false }
+    let dn = mul(d, 1.0 / len);
+    for t in 0..mesh.num_triangles() {
+        if let Some((a, b)) = skip {
+            if t == a || t == b { continue }
+        }
+        if let Some(hit) = ray_tri(p, dn, mesh.tri(t), 1e-6) {
+            if hit < len - 1e-6 { return true }
+        }
+    }
+    false
+}
+
+/// 一条衍射路径。
+#[derive(Debug, Clone)]
+pub struct DiffPath {
+    pub edge: usize,
+    /// 衍射点（边上）
+    pub point: V3,
+    /// 源→边距离 `s`
+    pub s: f64,
+    /// 边→接收距离 `r`
+    pub r: f64,
+    /// 总路程 `s + r`
+    pub length: f64,
+    /// 相对直达的额外路程 `(s+r) − |P_s−P_r|`
+    pub excess: f64,
+    /// 楔形参数（来自边）
+    pub wedge_n: f64,
+    /// 源/接收在垂直边平面内的方位角（弧度，`0..2π`，从 `t1` 起算）
+    pub phi_s: f64,
+    pub phi_r: f64,
+}
+
+/// 在边上找 Fermat 点（`|P_s−Q| + |Q−P_r|` 最小）。沿直边该函数是凸的 ⇒ 三分搜索。
+fn fermat_point(e: &Edge, ps: V3, pr: V3) -> V3 {
+    let f = |t: f64| -> f64 {
+        let q = add(e.a, mul(e.dir, t));
+        norm(sub(ps, q)) + norm(sub(pr, q))
+    };
+    let (mut lo, mut hi) = (0.0f64, e.length);
+    for _ in 0..80 {
+        let m1 = lo + (hi - lo) / 3.0;
+        let m2 = hi - (hi - lo) / 3.0;
+        if f(m1) < f(m2) { hi = m2 } else { lo = m1 }
+    }
+    add(e.a, mul(e.dir, 0.5 * (lo + hi)))
+}
+
+/// 搜索源→接收的一阶衍射路径（**只在影区**：直达未被挡则返回空）。
+///
+/// ⚠️ 这个入口每次都会**重建 BVH**——只适合一次性调用/测试。循环里请用
+/// [`diffraction_paths_with`]（建一次 `Occluder`、查多次）。
+pub fn diffraction_paths(
+    mesh: &MeshData, edges: &[Edge], ps: V3, pr: V3, min_excess: f64,
+) -> Vec<DiffPath> {
+    let occ = crate::geom::bvh::Occluder::new(mesh);
+    diffraction_paths_with(&occ, edges, ps, pr, min_excess)
+}
+
+/// 用**已有** BVH 的版本（`PLAN18 §20` P0-3）。
+///
+/// `[为什么这条要紧]` 每条边要做 3 次可见性检查（直达 + 两段），
+/// 线性扫描下总代价 O(边数 × 三角形数)；BVH 把它压到 O(边数 × log N)。
+pub fn diffraction_paths_with(
+    occ: &crate::geom::bvh::Occluder<'_>, edges: &[Edge], ps: V3, pr: V3, min_excess: f64,
+) -> Vec<DiffPath> {
+    let mesh = occ.mesh;
+    let direct = norm(sub(pr, ps));
+    if !occ.blocked(ps, pr, None) {
+        return Vec::new(); // 受照区 ⇒ 不算衍射（RAC 的门）
+    }
+    let mut out = Vec::new();
+    for (i, e) in edges.iter().enumerate() {
+        let q = fermat_point(e, ps, pr);
+        let s = norm(sub(ps, q));
+        let r = norm(sub(q, pr));
+        if s < 1e-9 || r < 1e-9 { continue }
+        let excess = s + r - direct;
+        if excess < min_excess { continue }
+        // 两段都要通（跳过这条边自己的两个面：它们与 Q 共面，必然"自交"）
+        let skip = if e.boundary { Some((e.t1, e.t1)) } else { Some((e.t1, e.t2)) };
+        if occ.blocked(ps, q, skip) || occ.blocked(q, pr, skip) { continue }
+        // 垂直边平面内的方位角：以 `t1 = normalize(cross(n1, dir))` 为 0
+        let t1 = unit(cross(e.n1, e.dir));
+        let t2 = cross(e.dir, t1);
+        let ang = |v: V3| -> f64 {
+            let proj = sub(v, mul(e.dir, dot(v, e.dir)));
+            let a = dot(proj, t2).atan2(dot(proj, t1));
+            if a < 0.0 { a + 2.0 * std::f64::consts::PI } else { a }
+        };
+        out.push(DiffPath {
+            edge: i, point: q, s, r, length: s + r, excess,
+            wedge_n: e.wedge_n, phi_s: ang(sub(ps, q)), phi_r: ang(sub(pr, q)),
+        });
+    }
+    out.sort_by(|a, b| a.excess.partial_cmp(&b.excess).unwrap());
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn box_mesh(lo: V3, hi: V3) -> MeshData {
+        let v = [
+            [lo[0], lo[1], lo[2]], [hi[0], lo[1], lo[2]], [hi[0], hi[1], lo[2]], [lo[0], hi[1], lo[2]],
+            [lo[0], lo[1], hi[2]], [hi[0], lo[1], hi[2]], [hi[0], hi[1], hi[2]], [lo[0], hi[1], hi[2]],
+        ];
+        let f = [[0,1,2],[0,2,3],[4,6,5],[4,7,6],[0,5,1],[0,4,5],[1,6,2],[1,5,6],[2,7,3],[2,6,7],[3,4,0],[3,7,4]];
+        let mut m = MeshData::default();
+        for q in v { m.verts.push(q) }
+        for (i, t) in f.iter().enumerate() {
+            m.faces.push(*t); m.mats.push("w".into()); m.patches.push(i as u32);
+        }
+        m
+    }
+
+    /// 一块立着的薄屏：在 `y = 0` 平面上、`x ≥ 0` 的半平面（两个共面三角形）。
+    fn screen_mesh() -> MeshData {
+        let mut m = MeshData::default();
+        // 四个顶点：屏沿 +x 伸展，位于 z 方向
+        m.verts.push([0.0, 0.0, -1.0]);
+        m.verts.push([2.0, 0.0, -1.0]);
+        m.verts.push([2.0, 0.0, 1.0]);
+        m.verts.push([0.0, 0.0, 1.0]);
+        m.faces.push([0, 1, 2]);
+        m.faces.push([0, 2, 3]);
+        m.mats.push("s".into());
+        m.mats.push("s".into());
+        m.patches.push(0);
+        m.patches.push(0);
+        m
+    }
+
+    /// **判据 1**：盒子 ⇒ 12 条凸边、`n = 1.5`；共面（对角线）边被丢掉。
+    #[test]
+    fn box_edges_are_convex_wedges() {
+        let m = box_mesh([0.0, 0.0, 0.0], [4.0, 3.0, 2.5]);
+        let e = extract_edges(&m, 1.0);
+        println!("盒子：{} 条边（期望 12），全部凸 = {}", e.len(), e.iter().all(|x| x.convex));
+        for x in e.iter().take(3) {
+            println!("  长度 {:.3}、二面角 {:.1}°、n = {:.3}、boundary={}",
+                     x.length, x.dihedral.to_degrees(), x.wedge_n, x.boundary);
+        }
+        assert_eq!(e.len(), 12, "盒子的可衍射边应为 12 条（对角线共面被丢）");
+        assert!(e.iter().all(|x| x.convex && !x.boundary));
+        assert!(e.iter().all(|x| (x.wedge_n - 1.5).abs() < 1e-9), "凸 90° 边的 n 应为 1.5");
+    }
+
+    /// **判据 2**：薄屏 ⇒ 4 条边界边、`n = 2`（自由空间 2π）。
+    #[test]
+    fn screen_edges_are_knife_edges() {
+        let m = screen_mesh();
+        let e = extract_edges(&m, 1.0);
+        println!("薄屏：{} 条边（期望 4，对角线共面被丢）", e.len());
+        for x in &e { println!("  长度 {:.3}、boundary={}、n = {:.3}", x.length, x.boundary, x.wedge_n) }
+        assert_eq!(e.len(), 4);
+        assert!(e.iter().all(|x| x.boundary && (x.wedge_n - 2.0).abs() < 1e-12));
+    }
+
+    /// **判据 3（核心）**：屏后的接收点必须得到衍射路径，且**路程 = 经边上某点**、
+    /// 额外路程 ≥ 0；屏前的接收点必须**一条都没有**（影区门）。
+    #[test]
+    fn only_shadow_zone_produces_paths() {
+        let m = screen_mesh();
+        let e = extract_edges(&m, 1.0);
+        let c = 343.0;
+        // 源在 y<0，接收在 y>0（被屏挡：屏在 y=0、x≥0 半平面）
+        // 源/接收必须在屏的 x 范围内（x∈[0,2]）才会被挡——第一版写在 x=−1，压根没被挡。
+        let ps = [1.0, -2.0, 0.0];
+        let pr = [1.0, 2.0, 0.0];
+        println!("直达是否被挡：{}", blocked(&m, ps, pr, None));
+        let paths = diffraction_paths(&m, &e, ps, pr, 0.0);
+        println!("影区：{} 条路径", paths.len());
+        for p in paths.iter() {
+            println!("  边 {}：Q={:?}、s={:.3}、r={:.3}、额外={:.4} m ⇒ 延迟 {:.3} ms、n={:.2}",
+                     p.edge, p.point.map(|v| (v * 1e3).round() / 1e3), p.s, p.r, p.excess,
+                     p.length / c * 1e3, p.wedge_n);
+        }
+        assert!(!paths.is_empty(), "屏后应有衍射路径");
+        // ⚠️ `[踩过]` 这块屏的四条边**关于这条路径对称** ⇒ 四条路径长度完全相同，
+        // 排序是任意的。所以"最近的路径 Q 落在 x≈0"这个断言是错的（`paths[0]` 是 z=−1 那条边）。
+        // 改成盯**解析值**：绕 x=0/z=0 边缘走 ⇒ 2·√5 = 4.4721 m。
+        assert_eq!(paths.len(), 4, "薄屏 4 条边各一条路径");
+        let want = 2.0 * 5f64.sqrt();
+        for p in &paths {
+            assert!((p.length - want).abs() < 1e-6, "路程应为 2√5={want:.4}：{:.6}", p.length);
+            assert!(p.excess > 0.0, "额外路程必须为正（衍射总是更长）");
+        }
+        let direct = (4.0f64 * 4.0).sqrt(); // 源→接收 = 4 m
+        println!("直达 {direct:.4} m ⇒ 衍射额外 {:.4} m（绕过 z=±1 或 x=0/2 的边缘）", paths[0].excess);
+        assert!((paths[0].excess - (want - direct)).abs() < 1e-6);
+
+        // 受照侧：源与接收都在 y<0 ⇒ 直达通畅 ⇒ 无衍射路径
+        let pr2 = [1.0, -1.5, 0.0];
+        assert!(!blocked(&m, ps, pr2, None));
+        let p2 = diffraction_paths(&m, &e, ps, pr2, 0.0);
+        println!("受照区：{} 条路径（应为 0）", p2.len());
+        assert!(p2.is_empty(), "受照区不该产生衍射路径");
+    }
+
+    /// **判据 4**：互易性——源与接收互换，路径集合（路程、额外路程）必须一致。
+    #[test]
+    fn diffraction_paths_are_reciprocal() {
+        let m = screen_mesh();
+        let e = extract_edges(&m, 1.0);
+        let (ps, pr) = ([1.0, -2.0, 0.0], [1.0, 2.0, 0.3]);
+        let a = diffraction_paths(&m, &e, ps, pr, 0.0);
+        let b = diffraction_paths(&m, &e, pr, ps, 0.0);
+        println!("互易：{} vs {} 条", a.len(), b.len());
+        assert_eq!(a.len(), b.len());
+        for (x, y) in a.iter().zip(b.iter()) {
+            println!("  长度 {:.6} vs {:.6}（差 {:.2e}）", x.length, y.length, (x.length - y.length).abs());
+            assert!((x.length - y.length).abs() < 1e-9);
+            assert!((x.excess - y.excess).abs() < 1e-9);
+        }
+    }
+}

@@ -1,0 +1,332 @@
+//! 角度相关的吸声：把「随机入射 α」反解成实阻抗比 `ζ`，再按入射角取反射系数。
+//!
+//! # 为什么必须做这一步
+//!
+//! 我们手里只有 **扩散场（随机入射）** 的 α 表（BRAS 口径）。一阶反射是**镜面**路径，
+//! 入射角是已知的、且通常是**掠入射**（听者在房间中间，侧墙的早期反射都很浅）。
+//!
+//! `[实测]` 用实阻抗比反解后（局部反应表面，`R(θ) = (ζcosθ−1)/(ζcosθ+1)`）：
+//!
+//! | α_rand | 拟合 ζ | α(0°) | α(60°) | α(75°) | 直接用 α_rand 的误差 @0° / @60° / @75° |
+//! |---|---|---|---|---|---|
+//! | 0.05 | 150 | 0.026 | 0.052 | 0.098 | +0.21 / −0.02 / −0.45 dB |
+//! | 0.20 | 33 | 0.116 | 0.218 | 0.379 | +0.87 / −0.20 / −2.2 dB |
+//! | 0.33 | 18 | 0.205 | 0.369 | 0.593 | +1.49 / −0.52 / −4.3 dB |
+//! | 0.52 | 8.8 | 0.36 | 0.60 | 0.84 | +2.6 / −1.5 / **−10 dB** |
+//!
+//! 即：正入射偏过度吸声、掠入射偏欠吸声（反射太强），而早期反射正撞在掠入射那一格。
+//!
+//! # 三条硬规则
+//!
+//! 1. **不要用 `α(θ) = α_rand·cosθ` 这种捷径**：60° 处真值 0.369 而 cosθ 只给 0.165。
+//! 2. **α_rand > 0.78 时不做角度修正**（实阻抗模型在硬支上最多到 0.939，且两解歧义）
+//!    ⇒ 退回 α_rand 并标记；将来有复阻抗/流阻率数据再换。
+//! 3. **θ 夹到 80°**：局部反应模型在严格掠射给出 `α→0`，多孔材料实际不会（那是模型假象）。
+//!
+//! # 与晚期场的一致性
+//!
+//! 晚期/扩散场**继续用 α_rand**（那是它自己的定义）。所以早期 tap 在掠射处的能量会
+//! **系统性高于**扩散近似——这是有意的物理差异，写判据时要知道。
+//!
+//! # 已知局限
+//!
+//! 实 `ζ` 只给**幅值**，不给反射相移。要相位就得复阻抗（需要流阻率），本仓库暂无数据。
+
+use crate::geom::early::EarlyTap;
+
+/// 倍频程带数（与 `PLAN17` 的 6 带口径一致：125 … 4000 Hz）
+pub const N_BANDS: usize = 6;
+
+/// 实阻抗模型能拟合的上界（硬支单调区间内留余量；超过就退回 α_rand）。
+pub const MAX_FITTABLE_ALPHA: f64 = 0.78;
+
+/// 入射角上限（弧度）：避免局部反应模型在严格掠射处给出 `α→0` 的假象。
+pub const MAX_INCIDENCE: f64 = 80.0 * std::f64::consts::PI / 180.0;
+
+/// 一条对齐到倍频带的反射（几何量来自 `crate::geom::early::EarlyTap`）。
+#[derive(Debug, Clone, Copy)]
+pub struct BandReflection {
+    /// 逐带**压力反射系数幅值** `|R_b| = √(1 − α_b(θ))`
+    ///
+    /// ⚠️ `α` 是**能量**系数 ⇒ `|R|² = 1−α`，振幅必须开方。
+    /// `[踩过]` 写成 `1−α` 相当于把吸收算了两遍（`α=0.45` 时振幅差 −2.6 dB；
+    /// 而 `late.rs` 里再平方一次就是 `(1−α)²`，整条早期路偏暗）。
+    pub reflect: [f64; N_BANDS],
+    /// **镜面**压力反射幅值 `|R_spec| = √((1−s)(1−α(θ)))`
+    ///
+    /// 早期 tap 用这个（`§20.4` 档 1）。`[为什么必须乘 √(1−s)]` 散射掉的那部分能量
+    /// 不再沿镜面方向到达听点；不扣就会把早期反射留得太亮（`s` 最大 0.418 ⇒ 最多多算 4.7 dB）。
+    pub specular: [f64; N_BANDS],
+    /// **散射**能量占**入射**能量的比例 `= (1−α(θ))·s`（能量域，**不要再开方**）
+    ///
+    /// 这部分要注入晚期场（按 τ 延迟），否则能量凭空消失。
+    pub scattered: [f64; N_BANDS],
+    /// 会计入扩散扩散的标记：`true` = 该带用了 α_rand 兜底（没有做角度修正）
+    pub fallback: [bool; N_BANDS],
+}
+
+/// 单个材质 × 频段的阻抗反解结果。
+#[derive(Debug, Clone, Copy)]
+pub struct BandImpedance {
+    /// `Some(ζ)` ⇒ 可做角度修正；`None` ⇒ 退回 α_rand
+    pub zeta: Option<f64>,
+    pub alpha_rand: f64,
+}
+
+/// 材质吸声表 + 反解出的阻抗。
+#[derive(Debug, Clone, Default)]
+pub struct Absorber {
+    /// 材质名（与 `EarlyTap::material` 对应）
+    pub names: Vec<String>,
+    /// `alpha[mat][band]`：随机入射 α
+    pub alpha: Vec<[f64; N_BANDS]>,
+    /// `zeta[mat][band]`
+    pub zeta: Vec<[BandImpedance; N_BANDS]>,
+    /// `scatter[mat][band]`：散射系数 `s`（ISO 17497，定义"被漫反射的**反射**能量比例"）。
+    /// 缺省全 0（= 纯镜面，与档 1 之前行为一致）。
+    pub scatter: Vec<[f64; N_BANDS]>,
+}
+
+/// 局部反应表面的单角度吸收：`R(θ) = (ζcosθ − 1)/(ζcosθ + 1)`。
+pub fn alpha_at_angle(zeta: f64, theta: f64) -> f64 {
+    let c = theta.cos();
+    if c <= 1e-12 { return 0.0 }
+    let r = (zeta * c - 1.0) / (zeta * c + 1.0);
+    (1.0 - r * r).clamp(0.0, 1.0)
+}
+
+/// 同上的反射系数幅值。
+pub fn reflect_at_angle(zeta: f64, theta: f64) -> f64 {
+    let c = theta.cos();
+    if c <= 1e-12 { return 1.0 }
+    ((zeta * c - 1.0) / (zeta * c + 1.0)).abs()
+}
+
+/// 扩散场（随机入射）吸收：`α_rand = 2∫₀^{π/2} α(θ) cosθ sinθ dθ`。
+///
+/// `n` 是求积点数；反解与校验用**不同的 n** 可以验证求积是否收敛。
+pub fn alpha_random(zeta: f64, n: usize) -> f64 {
+    let h = std::f64::consts::FRAC_PI_2 / n as f64;
+    let mut s = 0.0;
+    for i in 0..n {
+        let th = (i as f64 + 0.5) * h;
+        s += alpha_at_angle(zeta, th) * th.cos() * th.sin() * h;
+    }
+    s / 0.5
+}
+
+/// 由 `α_rand` 反解实阻抗比 `ζ`（**硬支** `ζ ≥ 2` 上二分；该支上 `α_rand(ζ)` 单调递减）。
+///
+/// 返回 `None`：目标 α 超过硬支可表达范围（≈0.939）或超过 `MAX_FITTABLE_ALPHA`。
+pub fn fit_zeta(alpha_rand: f64) -> Option<f64> {
+    if !(alpha_rand > 0.0) || alpha_rand > MAX_FITTABLE_ALPHA { return None }
+    let (mut lo, mut hi) = (2.0f64, 1.0e6f64);
+    if alpha_random(lo, 2000) < alpha_rand { return None } // 目标比硬支上界还大
+    for _ in 0..200 {
+        let mid = 0.5 * (lo + hi);
+        if alpha_random(mid, 2000) > alpha_rand { lo = mid } else { hi = mid }
+    }
+    Some(0.5 * (lo + hi))
+}
+
+impl Absorber {
+    /// 从「材质名 + 6 个倍频程 α_rand」建表，并逐格反解 ζ。
+    pub fn new(names: Vec<String>, alpha: Vec<[f64; N_BANDS]>) -> Self {
+        let zeta = alpha.iter().map(|row| {
+            row.map(|a| BandImpedance { zeta: fit_zeta(a), alpha_rand: a })
+        }).collect();
+        let scatter = vec![[0.0f64; N_BANDS]; names.len()];
+        Self { names, alpha, zeta, scatter }
+    }
+
+    /// 带散射系数（与 `names` 等长；缺的按 0 处理）。
+    pub fn with_scatter(mut self, scatter: Vec<[f64; N_BANDS]>) -> Self {
+        for (i, row) in scatter.into_iter().enumerate() {
+            if i < self.scatter.len() {
+                self.scatter[i] = row.map(|v| v.clamp(0.0, 1.0));
+            }
+        }
+        self
+    }
+
+    /// 某材质某带的散射系数（未匹配材质 ⇒ 0）。
+    pub fn scatter_band(&self, mat: Option<usize>, band: usize) -> f64 {
+        mat.and_then(|m| self.scatter.get(m)).map(|r| r[band]).unwrap_or(0.0)
+    }
+
+    pub fn index_of(&self, material: &str) -> Option<usize> {
+        let m = material.rsplit("_Mat_").next().unwrap_or(material).trim();
+        self.names.iter().position(|n| n == m)
+    }
+
+    /// 某材质在某频段、某入射角下的吸收系数。
+    ///
+    /// 未匹配材质 ⇒ 返回 `α_rand = 0`（全反射）；超上界 ⇒ 退回 `α_rand`。
+    pub fn alpha_banded(&self, mat: Option<usize>, band: usize, incidence: f64) -> f64 {
+        let Some(mi) = mat else { return 0.0 };
+        let bi = &self.zeta[mi][band];
+        let th = incidence.clamp(0.0, MAX_INCIDENCE);
+        match bi.zeta {
+            Some(z) => alpha_at_angle(z, th),
+            None => bi.alpha_rand,
+        }
+    }
+
+    /// 把一条几何 tap 变成逐带反射幅值（`1 − α_b(θ)`）。
+    pub fn reflect(&self, tap: &EarlyTap) -> BandReflection {
+        let mi = self.index_of(&tap.material);
+        let mut reflect = [1.0f64; N_BANDS];
+        let mut fallback = [false; N_BANDS];
+        let mut specular = [0.0f64; N_BANDS];
+        let mut scattered = [0.0f64; N_BANDS];
+        for b in 0..N_BANDS {
+            let a = self.alpha_banded(mi, b, tap.incidence);
+            let sv = self.scatter_band(mi, b);
+            // 能量口径：吸收 α；反射 (1−α) 里 s 份散射、(1−s) 份镜面
+            let reflected = (1.0 - a).clamp(0.0, 1.0);
+            reflect[b] = reflected.sqrt();                       // √(1−α)  ← 只含吸收
+            specular[b] = (reflected * (1.0 - sv)).max(0.0).sqrt(); // √((1−s)(1−α))
+            scattered[b] = reflected * sv;                        // (1−α)·s（能量）
+            fallback[b] = match mi { Some(m) => self.zeta[m][b].zeta.is_none(), None => true };
+        }
+        BandReflection { reflect, specular, scattered, fallback }
+    }
+
+    /// 该材质表里有没有"做不了角度修正"的格子（烘焙时该报警）。
+    pub fn unfittable(&self) -> Vec<(String, usize, f64)> {
+        let mut out = Vec::new();
+        for (m, row) in self.zeta.iter().enumerate() {
+            for (b, bi) in row.iter().enumerate() {
+                if bi.zeta.is_none() {
+                    out.push((self.names[m].clone(), b, bi.alpha_rand));
+                }
+            }
+        }
+        out
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// **自洽性判据**：反解出的 ζ 必须能复现输入的 α_rand（用不同的求积点数校验）。
+    #[test]
+    fn zeta_reproduces_random_incidence_alpha() {
+        let mut worst = 0.0f64;
+        for a in [0.02f64, 0.05, 0.10, 0.20, 0.33, 0.45, 0.52, 0.65, 0.75] {
+            let z = fit_zeta(a).unwrap_or_else(|| panic!("α_rand={a} 反解失败"));
+            let back = alpha_random(z, 20_000); // 与反解用的 2000 点不同
+            let e = (back - a).abs();
+            worst = worst.max(e);
+            println!("α_rand {a:.2} → ζ {z:8.2} → 回代 {back:.5}（差 {:.1e}）", e);
+            assert!(e < 2e-3, "α_rand={a} 回代 {back} 差 {e:.2e}");
+        }
+    }
+
+    /// 超过上界必须**明确失效**，不能静默给个错数。
+    #[test]
+    fn unfittable_alpha_is_reported_not_silently_wrong() {
+        assert!(fit_zeta(0.85).is_none(), "0.85 应判为不可拟合");
+        let ab = Absorber::new(vec!["pad".into()], vec![[0.85; N_BANDS]]);
+        let bad = ab.unfittable();
+        assert_eq!(bad.len(), N_BANDS, "应报 6 个不可拟合格子");
+        // 此时退回 α_rand（不做角度修正）
+        assert!((ab.alpha_banded(Some(0), 0, 1.2) - 0.85).abs() < 1e-12);
+    }
+
+    /// 角度趋势：α 随入射角增大而增大（到 ~80° 之后模型才开始回落）。
+    #[test]
+    fn absorption_grows_with_incidence() {
+        for a in [0.05f64, 0.2, 0.33, 0.52] {
+            let z = fit_zeta(a).unwrap();
+            let (a0, a60, a75) = (
+                alpha_at_angle(z, 0.0),
+                alpha_at_angle(z, 60f64.to_radians()),
+                alpha_at_angle(z, 75f64.to_radians()),
+            );
+            println!("α_rand {a:.2}：α(0)={a0:.3} α(60)={a60:.3} α(75)={a75:.3}");
+            assert!(a0 < a, "正入射应比随机入射小（{a0} vs {a}）");
+            assert!(a60 > a, "60° 应比随机入射大");
+            assert!(a75 > a60, "75° 应比 60° 更大");
+        }
+    }
+
+    /// `reflect()` 把 tap 的入射角与材质接上去：掠入射的反射必须比正入射弱。
+    #[test]
+    fn banded_reflection_uses_incidence_and_material() {
+        let ab = Absorber::new(
+            vec!["concrete".into(), "absorber".into()],
+            vec![[0.06; N_BANDS], [0.45; N_BANDS]],
+        );
+        let mk = |material: &str, incidence: f64| EarlyTap {
+            delay: 0.005, direction: [1.0, 0.0, 0.0], spread_gain: 0.5, image_gain: 0.5,
+            d1: 1.0, d2: 1.0, point: [0.0; 3], group: 0,
+            incidence, material: material.to_string(),
+        };
+        let normal = ab.reflect(&mk("Patch_3_Mat_absorber", 0.0));
+        let grazing = ab.reflect(&mk("absorber", 75f64.to_radians()));
+        println!("absorber：正入射 R {:.3}，掠射 R {:.3}", normal.reflect[0], grazing.reflect[0]);
+        assert!(grazing.reflect[0] < normal.reflect[0], "掠入射应吸得更多（R 更小）");
+        // 材质名带 `Patch_x_Mat_` 前缀也要能认出来
+        assert!(!normal.fallback[0]);
+        // 未匹配材质 ⇒ 全反射，并标 fallback
+        let unknown = ab.reflect(&mk("marble", 0.0));
+        assert!((unknown.reflect[0] - 1.0).abs() < 1e-12 && unknown.fallback[0]);
+    }
+}
+
+#[cfg(test)]
+mod energy_split {
+    use super::*;
+
+    /// **判据 1（能量守恒）**：每带每角度 `α + specular² + scattered = 1`。
+    ///
+    /// 这是档 1 的全部意义：拆分不能凭空吃掉或造出能量。
+    #[test]
+    fn first_order_energy_is_conserved() {
+        let names = vec!["a".into(), "b".into(), "c".into()];
+        let alphas = vec![[0.06f64; N_BANDS], [0.45; N_BANDS], [0.85; N_BANDS]];
+        let scatters = vec![[0.0f64; N_BANDS], [0.25; N_BANDS], [0.42; N_BANDS]];
+        let ab = Absorber::new(names, alphas).with_scatter(scatters);
+        let mut worst = 0.0f64;
+        for m in 0..3 {
+            for b in 0..N_BANDS {
+                for deg in [0.0f64, 30.0, 60.0, 80.0] {
+                    let tap = EarlyTap {
+                        delay: 0.01, direction: [1.0, 0.0, 0.0], spread_gain: 1.0, image_gain: 1.0,
+                        d1: 1.0, d2: 1.0, point: [0.0; 3], group: 0,
+                        incidence: deg.to_radians(),
+                        material: ab.names[m].clone(),
+                    };
+                    let r = ab.reflect(&tap);
+                    let a = ab.alpha_banded(Some(m), b, tap.incidence);
+                    let total = a + r.specular[b] * r.specular[b] + r.scattered[b];
+                    worst = worst.max((total - 1.0).abs());
+                }
+            }
+        }
+        println!("最大能量守恒误差 = {:.2e}（判据 <1%）", worst);
+        assert!(worst < 0.01, "能量不守恒：{worst:.3e}");
+    }
+
+    /// 散射能量与镜面幅值的量纲关系：`specular² + scattered = (1−α)`
+    #[test]
+    fn specular_and_scattered_add_up_to_reflected() {
+        let ab = Absorber::new(vec!["x".into()], vec![[0.30f64; N_BANDS]])
+            .with_scatter(vec![[0.40f64; N_BANDS]]);
+        let r = ab.reflect(&EarlyTap {
+            delay: 0.0, direction: [1.0, 0.0, 0.0], spread_gain: 1.0, image_gain: 1.0,
+            d1: 1.0, d2: 1.0, point: [0.0; 3], group: 0, incidence: 0.0,
+            material: "x".into(),
+        });
+        // ⚠️ 不能拿 α_rand=0.30 当入射 0° 的 α：角度修正后 α(0°) = 0.205（那才是代码用的值）。
+        let a0 = ab.alpha_banded(Some(0), 0, 0.0);
+        let reflected = 1.0 - a0;
+        println!("α(0°)={a0:.4} ⇒ 反射 {reflected:.4}；镜面² = {:.4}，散射 = {:.4}，合计 {:.4}",
+                 r.specular[0].powi(2), r.scattered[0], r.specular[0].powi(2) + r.scattered[0]);
+        assert!((r.specular[0].powi(2) + r.scattered[0] - reflected).abs() < 1e-12);
+        // 没乘 √(1−s) 的话镜面² 会是 0.70（多算 (1/(1-0.4)) = +2.2 dB）
+        assert!((r.specular[0] - (reflected * 0.6).sqrt()).abs() < 1e-12);
+    }
+}

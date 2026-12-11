@@ -1,0 +1,111 @@
+//! OBJ 读写（只支持我们用到的那一小撮语法）。
+//!
+//! 命名约定与烘焙链路一致：`usemtl Patch_<k>_Mat_<材质名>`。
+//! `Patch_` 给出 patch 号（1 起），`_Mat_` 之后是材质名。
+
+use std::collections::BTreeMap;
+use std::path::Path;
+
+#[derive(Debug, Clone, Default)]
+pub struct MeshData {
+    pub verts: Vec<[f64; 3]>,
+    /// 每个三角形的三个顶点索引（0 起）
+    pub faces: Vec<[u32; 3]>,
+    /// 每个三角形的材质名
+    pub mats: Vec<String>,
+    /// 每个三角形的 patch 号（0 起；没有 `Patch_` 前缀时按出现顺序编号）
+    pub patches: Vec<u32>,
+}
+
+impl MeshData {
+    pub fn area(&self, t: usize) -> f64 {
+        let [a, b, c] = self.tri(t);
+        let e1 = [b[0] - a[0], b[1] - a[1], b[2] - a[2]];
+        let e2 = [c[0] - a[0], c[1] - a[1], c[2] - a[2]];
+        let n = cross(e1, e2);
+        0.5 * norm(n)
+    }
+    pub fn tri(&self, t: usize) -> [[f64; 3]; 3] {
+        let f = self.faces[t];
+        [self.verts[f[0] as usize], self.verts[f[1] as usize], self.verts[f[2] as usize]]
+    }
+    pub fn num_triangles(&self) -> usize { self.faces.len() }
+}
+
+pub fn cross(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
+    [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]]
+}
+pub fn norm(a: [f64; 3]) -> f64 { (a[0] * a[0] + a[1] * a[1] + a[2] * a[2]).sqrt() }
+
+/// 读 OBJ。`usemtl` 里解析 `Patch_<k>_Mat_<name>`。
+pub fn load_obj(path: &Path) -> Result<MeshData, String> {
+    let txt = std::fs::read_to_string(path)
+        .map_err(|e| format!("读 {} 失败: {e}", path.display()))?;
+    let mut m = MeshData::default();
+    let mut cur_patch: u32 = 0;
+    let mut cur_mat = String::from("unknown");
+    // patch 名 → 编号（保持首次出现顺序，与 Python 的 set/字典序无关，便于对拍）
+    let mut patch_ids: BTreeMap<String, u32> = BTreeMap::new();
+
+    for line in txt.lines() {
+        let l = line.split('#').next().unwrap_or("").trim();
+        if l.is_empty() { continue }
+        let mut it = l.split_whitespace();
+        match it.next() {
+            Some("v") => {
+                let mut c = [0.0f64; 3];
+                for k in 0..3 {
+                    c[k] = it.next().ok_or("顶点坐标不足")?
+                        .parse().map_err(|e| format!("顶点解析失败: {e}"))?;
+                }
+                m.verts.push(c);
+            }
+            Some("usemtl") => {
+                let raw = it.next().unwrap_or("default");
+                // Patch_<k>_Mat_<mat>
+                if let Some(rest) = raw.strip_prefix("Patch_") {
+                    if let Some((k, tail)) = rest.split_once("_Mat_") {
+                        cur_patch = k.parse::<u32>().unwrap_or(1).saturating_sub(1);
+                        cur_mat = tail.to_string();
+                    } else {
+                        cur_mat = rest.to_string();
+                    }
+                } else if let Some((_, tail)) = raw.split_once("_Mat_") {
+                    cur_mat = tail.to_string();
+                } else {
+                    cur_mat = raw.to_string();
+                }
+                let next = patch_ids.len() as u32;
+                patch_ids.entry(raw.to_string()).or_insert(next);
+            }
+            Some("f") => {
+                let idx: Vec<u32> = it.filter_map(|t| t.split('/').next())
+                    .filter_map(|s| s.parse::<u32>().ok())
+                    .map(|i| i.saturating_sub(1)).collect();
+                // 多边形按扇形拆三角（与管线里的 OBJ 一致：只有三角）
+                for k in 1..idx.len().saturating_sub(1) {
+                    m.faces.push([idx[0], idx[k], idx[k + 1]]);
+                    m.mats.push(cur_mat.clone());
+                    m.patches.push(cur_patch);
+                }
+            }
+            _ => {}
+        }
+    }
+    let _ = patch_ids;
+    Ok(m)
+}
+
+/// 写 OBJ：每个三角一行 `usemtl Patch_<k+1>_Mat_<材质>`。
+pub fn write_obj(path: &Path, m: &MeshData) {
+    let mut out = String::with_capacity(m.verts.len() * 40 + m.faces.len() * 40);
+    for v in &m.verts {
+        out.push_str(&format!("v {:.6} {:.6} {:.6}\n", v[0], v[1], v[2]));
+    }
+    for t in 0..m.faces.len() {
+        let f = m.faces[t];
+        out.push_str(&format!("usemtl Patch_{}_Mat_{}\n", m.patches[t] + 1, m.mats[t]));
+        out.push_str(&format!("f {} {} {}\n", f[0] + 1, f[1] + 1, f[2] + 1));
+    }
+    std::fs::write(path, out).ok();
+}
