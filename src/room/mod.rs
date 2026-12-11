@@ -9,4 +9,3 @@ pub mod fem;
 pub mod modart;
 pub mod phys;
 pub mod prep;
-pub mod split;

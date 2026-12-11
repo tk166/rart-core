@@ -1,3 +1,4 @@
+#![cfg(feature = "room")]
 //! `DenseSolver`（LAPACK `dgeev_`）的正确性。
 //!
 //! 判据必须能证伪：用**解析已知**特征值的矩阵，而不是「能跑就算过」。

@@ -622,7 +622,7 @@ pub struct EngineConfig {
 /// 按带并行的合成骨架（离线整段处理）。
 pub struct Engine {
     /// 分带器：LR-4（零块延迟，默认）或 FFT（精确重构，离线基准）
-    pub split: crate::split::Splitter,
+    pub split: crate::render::split::Splitter,
     pub cfg: EngineConfig,
     late: Option<LateRenderer>,
     modal: Option<ModalPath>,
@@ -632,18 +632,18 @@ pub struct Engine {
 impl Engine {
     /// 默认用 **LR-4**（零块延迟，可流式）。
     pub fn new(fs: f64, n: usize, cfg: EngineConfig) -> Self {
-        Self::with_split(fs, n, cfg, crate::split::SplitMode::Lr4)
+        Self::with_split(fs, n, cfg, crate::render::split::SplitMode::Lr4)
     }
 
     /// 指定分带实现（`Fft` 用于精度基准与对拍）。
-    pub fn with_split(fs: f64, n: usize, cfg: EngineConfig, mode: crate::split::SplitMode) -> Self {
+    pub fn with_split(fs: f64, n: usize, cfg: EngineConfig, mode: crate::render::split::SplitMode) -> Self {
         let centers = [125.0, 250.0, 500.0, 1000.0, 2000.0, 4000.0];
         let split = match mode {
-            crate::split::SplitMode::Fft => {
-                crate::split::Splitter::Fft(BandSplit::new(fs, n, centers))
+            crate::render::split::SplitMode::Fft => {
+                crate::render::split::Splitter::Fft(BandSplit::new(fs, n, centers))
             }
-            crate::split::SplitMode::Lr4 => {
-                crate::split::Splitter::Lr4(crate::split::Lr4Split::new(fs, centers))
+            crate::render::split::SplitMode::Lr4 => {
+                crate::render::split::Splitter::Lr4(crate::render::split::Lr4Split::new(fs, centers))
             }
         };
         // ⚠️ `[踩过]` 必须**显式**把 `tail.level_sq` 灌进渲染器：
@@ -787,7 +787,7 @@ mod engine_tests {
         let delay = 0.0025; // 120 样本
         // 本判据的主体是**分数延迟线**（不是分带）⇒ 用 FFT 分带（精确重构，峰位不被 IIR 群延迟扭曲）。
         // LR-4 的群延迟另有实测（`split::tests::lr4_group_delay_is_measured`）。
-        let mut eng = Engine::with_split(fs, 4096, cfg_one_tap(0.05), crate::split::SplitMode::Fft);
+        let mut eng = Engine::with_split(fs, 4096, cfg_one_tap(0.05), crate::render::split::SplitMode::Fft);
         let mut x = vec![0.0f64; 8192];
         x[100] = 1.0;
         let y = eng.process(&x);
@@ -800,7 +800,7 @@ mod engine_tests {
         let mut c = cfg_one_tap(0.0);
         c.direct.delay_s = delay;
         c.early.clear();
-        let mut eng2 = Engine::with_split(fs, 4096, c, crate::split::SplitMode::Fft);
+        let mut eng2 = Engine::with_split(fs, 4096, c, crate::render::split::SplitMode::Fft);
         let y2 = eng2.process(&x);
         let (pk2, _) = y2.iter().enumerate().fold((0usize, 0.0f64), |a, (k, v)| if v.abs() > a.1 { (k, v.abs()) } else { a });
         let want = 100 + (delay * fs).round() as usize;
@@ -1067,7 +1067,7 @@ mod crossover_e2e {
         }
     }
 
-    fn render_with(cfg: EngineConfig, n: usize, mode: crate::split::SplitMode) -> Vec<f64> {
+    fn render_with(cfg: EngineConfig, n: usize, mode: crate::render::split::SplitMode) -> Vec<f64> {
         let mut eng = Engine::with_split(48000.0, 4096, cfg, mode);
         let mut x = vec![0.0f64; n];
         x[0] = 1.0;
@@ -1091,7 +1091,7 @@ mod crossover_e2e {
         2.0 * (re * re + im * im).sqrt() / m
     }
 
-    fn drive_tf(cfg: &EngineConfig, f: f64, mode: crate::split::SplitMode) -> f64 {
+    fn drive_tf(cfg: &EngineConfig, f: f64, mode: crate::render::split::SplitMode) -> f64 {
         let fs = 48000.0;
         let n = 48000; // 1 s
         let mut eng = Engine::with_split(fs, 4096, cfg.clone(), mode);
@@ -1101,17 +1101,17 @@ mod crossover_e2e {
     }
 
     /// 交叉的功率权重 `(|LP|², |HP|²)`，与 `Splitter::crossover` 的实现一一对应。
-    fn lp_hp_power(mode: crate::split::SplitMode, f: f64, f_x: f64) -> (f64, f64) {
+    fn lp_hp_power(mode: crate::render::split::SplitMode, f: f64, f_x: f64) -> (f64, f64) {
         match mode {
-            crate::split::SplitMode::Lr4 => {
-                let lp = crate::split::Biquad2::butterworth(48000.0, f_x, false);
-                crate::split::Biquad2::butterworth(48000.0, f_x, true);
+            crate::render::split::SplitMode::Lr4 => {
+                let lp = crate::render::split::Biquad2::butterworth(48000.0, f_x, false);
+                crate::render::split::Biquad2::butterworth(48000.0, f_x, true);
                 let (ml, _) = lp.response(f, 48000.0);
-                let hp = crate::split::Biquad2::butterworth(48000.0, f_x, true);
+                let hp = crate::render::split::Biquad2::butterworth(48000.0, f_x, true);
                 let (mh, _) = hp.response(f, 48000.0);
                 (ml * ml, mh * mh)
             }
-            crate::split::SplitMode::Fft => {
+            crate::render::split::SplitMode::Fft => {
                 let delta = 0.5 * (1.0 / 3.0) * std::f64::consts::LN_2;
                 let w = 0.5 * (1.0 - ((f / f_x).ln() / delta).tanh());
                 (w, 1.0 - w)
@@ -1127,7 +1127,7 @@ mod crossover_e2e {
     /// （`[实测]` 250→400 Hz 抬 11 dB），模态路是密集谐振峰，两者在单点上不可比；
     /// 也不能用 2 阶带通滤波器量（阻带只有 −20 dB，低频会被带外泄漏污染）。
     /// ⇒ 唯一站得住的口径：**带内若干频点的功率平均**。
-    fn band_power_db(cfg: &EngineConfig, f_c: f64, mode: crate::split::SplitMode) -> f64 {
+    fn band_power_db(cfg: &EngineConfig, f_c: f64, mode: crate::render::split::SplitMode) -> f64 {
         let offs = [-1.0 / 6.0, -1.0 / 12.0, 0.0, 1.0 / 12.0, 1.0 / 6.0];
         let mut acc = 0.0;
         for &o in &offs {
@@ -1141,7 +1141,7 @@ mod crossover_e2e {
     #[test]
     fn crossover_end_to_end() {
         let f_x = 250.0;
-        for mode in [crate::split::SplitMode::Lr4, crate::split::SplitMode::Fft] {
+        for mode in [crate::render::split::SplitMode::Lr4, crate::render::split::SplitMode::Fft] {
             println!("\n═════ 分带实现：{:?} ═════", mode);
             let p0 = parts(2.0 * f_x, 1.0);
             let e_geo = band_power_db(&geo_only(&p0), f_x, mode);
@@ -1338,7 +1338,7 @@ mod late_transition_tests {
     }
 
     fn render(cfg: EngineConfig) -> Vec<f64> {
-        let mut eng = Engine::with_split(FS, 4096, cfg, crate::split::SplitMode::Lr4);
+        let mut eng = Engine::with_split(FS, 4096, cfg, crate::render::split::SplitMode::Lr4);
         let n = (1.6 * FS) as usize;
         let mut x = vec![0.0f64; n];
         x[0] = 1.0;

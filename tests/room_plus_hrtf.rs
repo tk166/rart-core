@@ -1,3 +1,4 @@
+#![cfg(all(feature = "render", feature = "room"))]
 //! **链路测试**：六路流式引擎 → 双耳 HRTF 卷积。
 //!
 //! # 为什么放在 `sacore/tests/` 而不是 `saruntime`

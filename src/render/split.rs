@@ -310,7 +310,7 @@ pub enum SplitMode {
 /// 分带器：两种实现二选一。**接口一致** ⇒ `Engine` 不关心用的是哪个。
 pub enum Splitter {
     /// 精确重构、42.7 ms 缓冲（离线烘焙 / 精度基准）
-    Fft(crate::render::graph::BandSplit),
+    Fft(super::graph::BandSplit),
     /// 零块延迟、幅频平直（运行时）
     Lr4(Lr4Split),
 }

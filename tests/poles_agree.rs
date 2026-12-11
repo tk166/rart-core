@@ -1,3 +1,4 @@
+#![cfg(feature = "room")]
 //! `ArpackSolver` 与 `DenseSolver` 必须给出**同一批极点**。
 //!
 //! # 为什么这是必需的判据

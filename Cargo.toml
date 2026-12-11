@@ -6,9 +6,37 @@ description = "RART Core —— 空间音频核心算法库：几何 / 房间声
 readme = "README.md"
 publish = false
 
+[features]
+# ── 默认：轻量（能读写产物 + 算指标，不拉几何/房间/渲染的重依赖）──
+default = ["geom", "bundle", "metrics"]
+
+# ── 叶子模块（互相独立）──
+geom = ["dep:geo"]                          # OBJ / CSG / 体素 / 早期镜像 / 边 / BVH
+bundle = ["dep:serde", "dep:serde_json"]    # .sabundle 产物格式
+metrics = []    # ISO 3382-1 指标
+hrtf = []       # .sahrf 产物 + 方向插值 + 分数延迟
+pose = []       # 头追姿态
+verify = ["room"]  # 验证判据（要用 room 的 phys::air 与解析解对拍）
+
+# ── 组合（依赖由下向上，单向）──
+# Baker 侧：ART / MoD-ART / FEM / 吸声 / 几何预处理
+room = ["geom", "bundle"]
+# 运行时侧：6 路引擎 / 双耳 / 晚期 / 衍射 / 分带
+# ⚠️ `metrics` 只为 `graph.rs` 的测试模块需要，代价为零（metrics 无外部依赖）。
+# ⚠️ `room` 是**真实依赖**（23 处）：运行时解读反射/吸声要用 `BandReflection` 等类型
+#    ⇒ 别指望"运行时不需要烘焙侧代码"。这是实测出来的边界，不是设计愿望。
+render = ["geom", "bundle", "hrtf", "pose", "metrics", "room"]
+# 位姿队列 + 固定延迟 + IR 阈值更新（不含音频设备：那是 rart-spatial 的事）
+runtime = ["hrtf", "pose"]
+
+# ── 全量（测试用这个）──
+full = ["room", "render", "runtime", "verify"]
+
 [dependencies]
-serde = { version = "1", features = ["derive"] }
-serde_json = "1"
+# 只有 `bundle` 用 serde（`[实测]` 全仓唯一一处 `Serialize/Deserialize` 在 bundle）
+serde = { version = "1", features = ["derive"], optional = true }
+serde_json = { version = "1", optional = true }
 # ⚠️ `default-features = false` 是刻意的：默认会拉 `rayon`（并行）与 `spade`（Delaunay），
 #    我们暂时都不需要，关掉后依赖节点从 69 降到 50，且**不影响布尔运算与 earcut**。
-geo = { version = "0.34", default-features = false, features = ["earcut"] }
+# 只有 `geom` 用 geo（布尔运算 + 带洞 earcut）
+geo = { version = "0.34", default-features = false, features = ["earcut"], optional = true }

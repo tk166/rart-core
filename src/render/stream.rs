@@ -25,7 +25,7 @@
 
 use crate::late::LateRenderer;
 use crate::render::{EngineConfig, LateTransition, ModalPath};
-use crate::split::{Biquad2, Lr4, Lr4Split};
+use crate::render::split::{Biquad2, Lr4, Lr4Split};
 
 /// 流式分带器（LR-4 树的全通补偿版，带持久状态）。
 ///
@@ -411,7 +411,7 @@ mod tests {
     use crate::absorption::{Absorber, N_BANDS};
     use crate::late::{LateField, LateTail};
     use crate::render::Engine;
-    use crate::split::SplitMode;
+    use crate::render::split::SplitMode;
 
     const FS: f64 = 48000.0;
     const CENTERS: [f64; 6] = [125.0, 250.0, 500.0, 1000.0, 2000.0, 4000.0];

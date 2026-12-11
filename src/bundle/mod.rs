@@ -588,7 +588,11 @@ impl Bundle {
         geometry.validate()?;
         // 路径表与几何必须自洽（这对不上的话运行时索引会越界）
         if let Some(t) = &poles.paths {
-            let n = geometry.num_triangles();
+            // ⚠️ `[既有 bug，2026-12-11 修]` 这里原来传 `geometry.num_triangles()`，
+            // 但 `PathTable::pairs` 是 **patch × patch**（见结构体文档与 `bake` 的写入侧）。
+            // 只有"1 patch"的退化场景两者才相等 ⇒ 真实房间（patch ≪ 三角形）一读就报
+            // 「pairs 长度 36 ≠ numNodes² = 144」。`[实测]` 6 patch / 12 三角形首次触发。
+            let n = geometry.num_patches();
             t.check(&t.pairs.iter().map(|s| s.map(|v| v as i32).unwrap_or(-1)).collect::<Vec<_>>(), n)?;
             let np = poles.modes.first().map_or(0, |m| m.left.len());
             if t.num_slots != np {
@@ -660,23 +664,27 @@ impl Poles {
     /// ⚠️ `[实测]` 只要里面出现**一个** `-1`，RAC 的输出就会**恒为零**。
     /// 所以正常路径上不该产生 `-1`；需要「跳过」的语义请用
     /// [`Self::to_rac_layout_from_table`] 显式表达。
+    /// # 参数
+    ///
+    /// `num_nodes` 是 **patch 数**（不是三角形数）：RAC 的 `path_indexing` 是 patch×patch。
+    /// ⚠️ 旧签名叫 `num_triangles`，是个**会静默算错**的误名（已改）。
     pub fn to_rac_layout(
         &self,
         path_indexing: &[i32],
-        num_triangles: usize,
+        num_nodes: usize,
     ) -> Result<RacModartLayout, String> {
         let np = self.modes.first().map_or(0, |m| m.left.len());
         self.validate(np)?;
-        if path_indexing.len() != num_triangles * num_triangles {
+        if path_indexing.len() != num_nodes * num_nodes {
             return Err(format!(
-                "path_indexing 长度 {} ≠ num_triangles² = {}",
+                "path_indexing 长度 {} ≠ num_nodes²(patch 数)= {}",
                 path_indexing.len(),
-                num_triangles * num_triangles
+                num_nodes * num_nodes
             ));
         }
         let mut layout = RacModartLayout {
             num_fdns: self.modes.len(),
-            num_nodes: num_triangles,
+            num_nodes,
             num_paths: np,
             frequency_indexing: Vec::with_capacity(self.modes.len()),
             t60s: Vec::with_capacity(self.modes.len()),
@@ -697,10 +705,15 @@ impl Poles {
     ///
     /// 与 [`Self::to_rac_layout`] 的区别：不信任外部传进来的矩阵，
     /// 而是用产物里的 [`PathTable`]，并**强制**它与 `num_paths` 自洽。
+    /// # 为什么不再要调用方传节点数
+    ///
+    /// ⚠️ `[踩过·三处同源 bug]` 旧签名要传 `num_nodes`，而调用方全都传成了**三角形数**
+    /// （`sarac` 的 `render_t60` 与 `lib.rs::load_rac_layout` 都是），
+    /// 于是 `pairs`(patch²) 被拿去和 `triangles²` 比 ⇒ 真实房间必报错。
+    /// ⇒ 节点数**从 `pairs.len()` 反推**（`num_nodes² = pairs.len()`），彻底堵掉这个口子。
     pub fn to_rac_layout_from_table(
         &self,
         table: &PathTable,
-        num_triangles: usize,
     ) -> Result<RacModartLayout, String> {
         let np = self.modes.first().map_or(0, |m| m.left.len());
         self.validate(np)?;
@@ -715,7 +728,12 @@ impl Poles {
             .iter()
             .map(|s| s.map(|v| v as i32).unwrap_or(-1))
             .collect();
-        table.check(&indexing, num_triangles)?;
-        self.to_rac_layout(&indexing, num_triangles)
+        let n2 = table.pairs.len();
+        let num_nodes = (n2 as f64).sqrt().round() as usize;
+        if num_nodes.checked_mul(num_nodes) != Some(n2) {
+            return Err(format!("路径表长度 {n2} 不是完全平方数 ⇒ 不是 patch×patch 表"));
+        }
+        table.check(&indexing, num_nodes)?;
+        self.to_rac_layout(&indexing, num_nodes)
     }
 }

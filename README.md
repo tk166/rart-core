@@ -1,5 +1,9 @@
 # rart-core
 
+> 📄 **文档不放在本仓**：架构、验收标准、排查记录统一在
+> `/Users/tkalpha/prj/261204-space-audio/doc/`（demo 工程）。
+> 本仓只放干净的代码；临时产物/数据集在 `/Users/tkalpha/prj/261208-sa-temp/`。
+
 **RART Core** —— 空间音频核心算法库。RART Baker 与 RART Spatial Audio 共同引入的唯一底层库。
 
 > 架构定稿见 [`doc/PLAN21_全链路架构_RART_Core_Baker_SpatialAudio.md`](doc/PLAN21_全链路架构_RART_Core_Baker_SpatialAudio.md)。
@@ -29,13 +33,36 @@
 | `metrics` | ISO 3382-1：EDT / T20 / T30 / C50 / C80 / D50 / ts / G / IACC |
 | `verify` | 验证判据：散射指纹、与解析解对拍 |
 
-**双轨命名**：老 crate 名（`sacore` / `sageo` / `sabundle` / `sahrf` / `saheadpose` / `saruntime`）
-在 crate 根仍然可用（`pub use` 别名），第二轮统一后再删。
+**双轨命名（长期保留）**：老 crate 名（`sacore` / `sageo` / `sabundle` / `sahrf` /
+`saheadpose` / `saruntime`）与老模块名（`art` / `modart` / `absorption` / `late` / `stream` …）
+在 crate 根**永久可用**——目的是让存量代码（如 2k 行的烘焙 CLI）零成本复用。
+
+⚠️ 代价：别名让依赖边不可见（可绕过 `room::` / `render::` 全路径）。**新代码请用全路径。**
+
+## Features（按 `PLAN21 §1.2` 切分）
+
+| feature | 拉什么 | 给谁 |
+|---|---|---|
+| *(空)* | **零外部依赖**（`cargo tree --no-default-features` 只有自己）| 只需要 `Error`/`Result` |
+| `bundle` | serde + serde_json | 读写 `.sabundle` |
+| `geom` | geo（布尔运算 + earcut）| 几何前端 |
+| `metrics` | — | ISO 3382-1 |
+| `hrtf` / `pose` | — | HRTF / 头追 |
+| `room` | geom + bundle | **Baker**：ART / MoD-ART / FEM / 吸声 |
+| `render` | geom + bundle + hrtf + pose + **room** | **Spatial Audio**：6 路引擎 |
+| `runtime` | hrtf + pose | 位姿队列 + IR 阈值更新 |
+| `verify` | room | 与解析解对拍 |
+| `full` | 以上全部 | 测试 |
+| **default** | geom + bundle + metrics | 轻量（能读产物 + 算指标）|
+
+⚠️ `render` **依赖 `room`**（23 处，`BandReflection` 等类型）——运行时解读反射要用烘焙侧的吸声模型。
+这是实测出来的边界，不是设计愿望。
 
 ## 构建
 
 ```bash
-cargo test --no-fail-fast          # 273 个用例
+cargo test --all-features --no-fail-fast   # 273 个用例（默认特征只跑 33 个）
+cargo build --no-default-features          # 零依赖自检
 ```
 
 ⚠️ **macOS 专属依赖**：`build.rs` 链接 Accelerate（系统自带），并从 `tools/` 取三个自编库：

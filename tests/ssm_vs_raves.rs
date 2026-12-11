@@ -1,3 +1,4 @@
+#![cfg(feature = "room")]
 //! `build_ssm` 必须与 raves **逐元素一致**，由此得到的 T60 必须与 `MoD-ART.csv` 吻合。
 //!
 //! # 参考数据怎么来

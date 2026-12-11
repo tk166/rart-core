@@ -1,3 +1,4 @@
+#![cfg(all(feature = "render", feature = "room"))]
 //! **性能基准**（`PLAN18 §21`）：把关键模块的实时因子（RTF）量出来，跟"能不能实时"这条硬线比。
 //!
 //! ```text

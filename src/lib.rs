@@ -22,34 +22,64 @@
 //! - [`metrics`] ISO 3382-1 指标：EDT / T20 / T30 / C50 / C80 / D50 / ts / G / IACC
 //! - [`verify`] 验证判据：散射指纹、与解析解对拍
 //!
-//! # 双轨命名（迁移期）
+//! # 双轨命名（**长期保留**）
 //!
 //! 老 crate 名（`sacore` / `sageo` / `sabundle` / `sahrf` / `saheadpose` / `saruntime`）
-//! 在 crate 根**仍然可用**（见文件末尾的 `pub use`）。第二轮统一到新名字后再删。
+//! 以及老模块名（`art` / `modart` / `absorption` / `late` / `stream` / …）在 crate 根
+//! **永久可用**（见文件末尾的 `pub use`）。这是**故意**的：让存量代码零成本复用。
+//!
+//! ⚠️ 但它让依赖边不可见（可以绕过 `room::`/`render::` 全路径）⇒ **新代码用全路径**。
 //!
 //! # 置信度标记约定
 //!
 //! `[实测]` 本机跑出 · `[文献]` 原文 · `[推导]` 推理 · `[待验]` 未验
 
+#[cfg(feature = "bundle")]
 pub mod bundle;
+#[cfg(feature = "geom")]
 pub mod geom;
+#[cfg(feature = "hrtf")]
 pub mod hrtf;
+#[cfg(feature = "metrics")]
 pub mod metrics;
+#[cfg(feature = "pose")]
 pub mod pose;
+#[cfg(feature = "render")]
 pub mod render;
+#[cfg(feature = "room")]
 pub mod room;
+#[cfg(feature = "runtime")]
 pub mod runtime;
+#[cfg(feature = "verify")]
 pub mod verify;
 
-// ── 迁移期别名：老 crate 名 → 新模块（双轨期结束后删除）──
+// ── **长期**兼容层：老 crate 名 → 新模块 ──
+//
+// `[决策]` 这些别名**不删**（用户 2026-12-11 定）：目的是复用已有工作——
+// 老代码（`sabake` 的 2k 行 CLI、散落的 `crate::art::…`）不需要为改名付出迁移成本，
+// 且两个 app 可以自由选择用新名还是老名。
+//
+// ⚠️ 代价（必须记住）：别名把子模块提到了 crate 根 ⇒ 可以用 `crate::absorption::…`
+// 绕过 `crate::room::absorption::…`，让**依赖边变得不可见**（feature 切分时就漏了
+// `render → room` 的 23 处引用）。⇒ 新增代码请用**全路径**；别名是给存量代码的。
+//
+// 与 feature 同名，所以直接用同名 feature 门控。
+#[cfg(feature = "bundle")]
 pub use bundle as sabundle;
+#[cfg(feature = "geom")]
 pub use geom as sageo;
+#[cfg(feature = "hrtf")]
 pub use hrtf as sahrf;
+#[cfg(feature = "pose")]
 pub use pose as saheadpose;
-pub use room::{absorption, art, crossover, fem, modart, phys, prep, split};
-pub use render::{diffraction, graph, late, spatial, stream};
+#[cfg(feature = "runtime")]
 pub use runtime as saruntime;
+#[cfg(feature = "room")]
+pub use room::{absorption, art, crossover, fem, modart, phys, prep};
+#[cfg(feature = "render")]
+pub use render::{diffraction, graph, late, spatial, split, stream};
 
+#[cfg(feature = "room")]
 pub use room::prep::{Grid, Mesh};
 
 /// 统一错误类型。
@@ -63,14 +93,16 @@ pub type Result<T> = std::result::Result<T, Error>;
 /// 从 `.sabundle` 目录读出 RAC 需要的一维布局。
 ///
 /// 这是「烘焙」与「运行时」之间的唯一衔接点。
+#[cfg(feature = "bundle")]
 pub fn load_rac_layout(dir: impl AsRef<std::path::Path>) -> Result<bundle::RacModartLayout> {
     let b = bundle::Bundle::read(dir)?;
-    let n_tri = b.geometry.num_triangles();
+    // ⚠️ 节点数是 **patch 数**（RAC 的 path_indexing 是 patch×patch），不是三角形数
+    let n_nodes = b.geometry.num_patches();
     // `bundle` 的 poles 里没有 path_indexing（它属于 kernels 的一部分），
     // 这里从 topology 的 recipe 反推：patches 数 = num_patches
     // ⚠️ 暂时用「全填满」的索引（与真实路径数一致），
     //    真正的 path_indexing 要在 kernels 里存 —— 见 TODO
     let np = b.poles.modes.first().map_or(0, |m| m.left.len());
-    let idx: Vec<i32> = (0..n_tri * n_tri).map(|i| (i % np.max(1)) as i32).collect();
-    b.poles.to_rac_layout(&idx, n_tri)
+    let idx: Vec<i32> = (0..n_nodes * n_nodes).map(|i| (i % np.max(1)) as i32).collect();
+    b.poles.to_rac_layout(&idx, n_nodes)
 }

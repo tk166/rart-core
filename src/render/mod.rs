@@ -6,6 +6,7 @@ pub mod diffraction;
 pub mod graph;
 pub mod late;
 pub mod spatial;
+pub mod split;
 pub mod stream;
 
 /// 让 `crate::render::<旧 sacore::render 的公开项>` 继续可用。

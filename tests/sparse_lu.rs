@@ -1,3 +1,4 @@
+#![cfg(feature = "room")]
 //! 稀疏 LU（Apple Sparse）的正确性。
 //!
 //! # 判据（实现无关）

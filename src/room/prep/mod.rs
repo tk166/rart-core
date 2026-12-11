@@ -102,6 +102,26 @@ impl Mesh {
     }
 
     /// 表面积总和。
+    /// **体积**（散度定理：`V = 1/6 Σ v₀·(v₁×v₂)`）。
+    ///
+    /// 取**绝对值**：法向朝内时（房间的正确约定）有符号体积是负的。
+    /// ⚠️ `[缺口 2026-12-11]` 这个函数以前不存在，`sabake bake` 直接把 `volume_m3` 写成 `0.0`
+    /// ⇒ 产物没有体积，下游一切"逐带 T60 / Sabine/Eyring 对拍 / 保密级 SPL"都只能算 0，
+    /// **而且不报错**（0 是合法数字）。这类"沉默的缺字段"比崩溃危险。
+    pub fn volume(&self) -> f64 {
+        let v = |i: usize| -> [f64; 3] {
+            let o = i * 3;
+            [self.vertices[o] as f64, self.vertices[o + 1] as f64, self.vertices[o + 2] as f64]
+        };
+        let mut six_v = 0.0f64;
+        for t in self.triangles.chunks_exact(3) {
+            let (a, b, c) = (v(t[0] as usize), v(t[1] as usize), v(t[2] as usize));
+            let cr = [b[1] * c[2] - b[2] * c[1], b[2] * c[0] - b[0] * c[2], b[0] * c[1] - b[1] * c[0]];
+            six_v += a[0] * cr[0] + a[1] * cr[1] + a[2] * cr[2];
+        }
+        (six_v / 6.0).abs()
+    }
+
     pub fn surface_area(&self) -> f64 {
         (0..self.num_triangles()).map(|t| self.tri_area(t) as f64).sum()
     }

@@ -1,3 +1,4 @@
+#![cfg(feature = "room")]
 //! **完整自研链路 vs raves**：用自研 ART 产出的核求极点，与 raves 的 `MoD-ART.csv` 比。
 //!
 //! # 判据

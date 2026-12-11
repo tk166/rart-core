@@ -1,3 +1,4 @@
+#![cfg(feature = "room")]
 //! 从**真实的 ART kernel** 求极点 → T60，与 raves 的 `MoD-ART.csv` 对照量级。
 //!
 //! # 为什么只对照量级，不做逐值对拍

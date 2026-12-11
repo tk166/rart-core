@@ -1,3 +1,4 @@
+#![cfg(feature = "room")]
 //! 用**真实的 raves ART kernel** 验证极点求解，并与 raves 自己算出的 T60 对比。
 //!
 //! # 这个测试的意义

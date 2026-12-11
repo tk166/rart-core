@@ -1,3 +1,4 @@
+#![cfg(feature = "bundle")]
 //! `.sabundle` 的读写往返与完整性校验。
 
 use rart_core::sabundle::*;

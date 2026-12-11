@@ -1,3 +1,4 @@
+#![cfg(feature = "bundle")]
 //! 路径表（`PathTable`）的契约测试。
 //!
 //! 这个结构是为了修一个**实测**出来的坑：`indexing` 里出现一个 `-1`
@@ -107,4 +108,47 @@ fn legacy_without_table_still_converts() {
     let idx = vec![0, 1, 2, 3];
     let lay = p.to_rac_layout(&idx, 2).unwrap();
     assert_eq!(lay.num_paths, 4);
+}
+
+/// **回归**：真实产物里 patch 数 ≪ 三角形数，`pairs` 是 patch×patch。
+///
+/// `[既有 bug]` `Bundle::read` 曾用 `num_triangles()` 校验 ⇒ 6 patch / 12 三角形
+/// 时报「pairs 长度 36 ≠ numNodes² = 144」。只有 1 patch 的退化场景才碰不到。
+#[test]
+fn read_accepts_patch_sized_path_table() {
+    use rart_core::bundle::{
+        Bundle, Geometry, Manifest, Material, Materials, Mode, PathTable, Poles, Topology,
+        FORMAT_VERSION,
+    };
+    let (n_patch, n_tri) = (2usize, 4usize);
+    let mut materials = std::collections::BTreeMap::new();
+    materials.insert("w".to_string(), Material { absorption: vec![0.2; 6], scattering: vec![0.1; 6] });
+    // 2 个 patch ⇒ 路径表 4 项；4 个三角形 ⇒ 若按三角形校验会期望 16 项
+    let table = PathTable { pairs: vec![Some(0), None, None, Some(1)], num_slots: 2,
+                            num_valid_pairs: 2, planar_slots: 0 };
+    let b = Bundle {
+        manifest: Manifest { version: FORMAT_VERSION, created_at: "t".into(), generator: "t".into(),
+                             files: Default::default(), recipe: Default::default() },
+        geometry: Geometry {
+            vertices: vec![0.0; n_tri * 9],
+            triangles: (0..n_tri * 3).map(|i| (i % 3) as u32).collect(),
+            normals: vec![0.0; n_tri * 3],
+            patch_ids: (0..n_tri).map(|i| (i % n_patch) as u32).collect(),
+            material_ids: vec![0; n_tri],
+        },
+        materials: Materials { band_centers_hz: vec![125.0, 250.0, 500.0, 1000.0, 2000.0, 4000.0], materials },
+        poles: Poles { modes: vec![
+            Mode { band: 1, t60: 1.0, left: vec![1.0, 0.0], right: vec![1.0, 0.0] },
+            Mode { band: 2, t60: 0.8, left: vec![0.0, 1.0], right: vec![0.0, 1.0] },
+        ], modes_per_band: Default::default(), paths: Some(table) },
+        kernels: None,
+        topology: Topology { open_edges: 0, nonmanifold_edges: 0, degenerate_triangles: 0,
+                             surface_m2: 1.0, volume_m3: 1.0, normals_inward: true, mean_absorption: vec![0.2; 6] },
+    };
+    let dir = std::env::temp_dir().join("rart_patch_paths");
+    let _ = std::fs::remove_dir_all(&dir);
+    b.write(&dir).expect("写");
+    let back = Bundle::read(&dir).expect("读回：patch 数 2 ≠ 三角形数 4 时也必须通过");
+    assert_eq!(back.poles.paths.as_ref().unwrap().pairs.len(), n_patch * n_patch);
+    let _ = std::fs::remove_dir_all(&dir);
 }
