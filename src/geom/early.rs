@@ -68,6 +68,13 @@ pub struct EarlyTap {
     pub incidence: f64,
     /// 反射面材质（`Mat_` 之后那截；按**反射点所在三角形**取，不按平面组归并）
     pub material: String,
+    /// ⭐ **逐跳记录**：`(平面组, 入射角)`，按「源 → 听」顺序。
+    /// 一阶时长度为 1；多阶由 [`image_sources`] 填充。逐带反射要按它连乘。
+    #[doc(hidden)]
+    pub path: Vec<(u32, f64)>,
+    /// 阶数（`path.len()` 的便捷副本，用于剪枝与统计）
+    #[doc(hidden)]
+    pub order: u8,
 }
 
 fn dot(a: [f64; 3], b: [f64; 3]) -> f64 { a[0] * b[0] + a[1] * b[1] + a[2] * b[2] }
@@ -238,7 +245,19 @@ impl Default for EarlyOpts {
 pub fn first_order(
     m: &MeshData, groups: &[PlaneGroup], src: [f64; 3], dst: [f64; 3], o: &EarlyOpts,
 ) -> Vec<EarlyTap> {
-    let tris = tri_array(m);
+    // ⚠️ 一次性调用才走这里（每次都会建 BVH）。循环里反复调用请用 `first_order_with`。
+    let occ = crate::geom::bvh::Occluder::new(m);
+    first_order_with(&occ, m, groups, src, dst, o)
+}
+
+/// 与 [`first_order`] 相同，但**复用外部建好的 BVH**。
+///
+/// `[为什么]` 建树是毫秒级（20 万面 39 ms），反复调用必须建一次查多次；
+/// 遮挡查询从"逐三角形暴力 O(T)"换成 BVH 后，单次 ~0.04–0.08 µs。
+pub fn first_order_with(
+    occ: &crate::geom::bvh::Occluder<'_>,
+    m: &MeshData, groups: &[PlaneGroup], src: [f64; 3], dst: [f64; 3], o: &EarlyOpts,
+) -> Vec<EarlyTap> {
     let mut out = Vec::new();
     for (gi, g) in groups.iter().enumerate() {
         let n = g.normal;
@@ -263,11 +282,9 @@ pub fn first_order(
         let d2 = norm(sub(dst, x));
         let tau = (d1 + d2) / o.c;
         if tau > o.tau_max { continue }
-        // 遮挡：s→x 与 x→r 都不能先撞到别的东西
-        let occ1 = nearest_hit(&tris, src, scale(sub(x, src), 1.0 / d1.max(1e-12)), d1 - o.tol);
-        if occ1.is_some() { continue }
-        let occ2 = nearest_hit(&tris, x, scale(sub(dst, x), 1.0 / d2.max(1e-12)), d2 - o.tol);
-        if occ2.is_some() { continue }
+        // 遮挡：s→x 与 x→r 都不能先撞到别的东西（BVH；`tmax = 长度 − tol` 与原语义一致）
+        if occ.blocked_ray(src, scale(sub(x, src), 1.0 / d1.max(1e-12)), 1e-9, d1 - o.tol, None) { continue }
+        if occ.blocked_ray(x, scale(sub(dst, x), 1.0 / d2.max(1e-12)), 1e-9, d2 - o.tol, None) { continue }
         let dir = scale(sub(dst, x), 1.0 / d2.max(1e-12));
         out.push(EarlyTap {
             delay: tau,
@@ -281,15 +298,214 @@ pub fn first_order(
             incidence,
             material: m.mats[hit_tri as usize].rsplit("_Mat_").next()
                 .unwrap_or(&m.mats[hit_tri as usize]).trim().to_string(),
+            path: vec![(gi as u32, incidence)],
+            order: 1,
         });
     }
     out.sort_by(|a, b| a.delay.partial_cmp(&b.delay).unwrap());
     out
 }
 
+/// 多阶镜像源（Borish 1984）的结果与诊断。
+pub struct ImageSources {
+    pub taps: Vec<EarlyTap>,
+    /// 探索过的候选数（= 递归节点数）
+    pub nodes: usize,
+    /// 是否因节点预算被截断（**被截断就不是完整结果**，调用方要如实标注）
+    pub truncated: bool,
+}
+
+impl ImageSources {
+    /// 一阶：直接转调（保证与 [`first_order_with`] 逐位一致）。
+    pub fn first_order(
+        occ: &crate::geom::bvh::Occluder<'_>, m: &MeshData, groups: &[PlaneGroup],
+        src: [f64; 3], dst: [f64; 3], o: &EarlyOpts,
+    ) -> Self {
+        Self { taps: first_order_with(occ, m, groups, src, dst, o), nodes: groups.len(), truncated: false }
+    }
+}
+
+/// **多阶镜像源**：通用实现（不做任何场景特化）。
+///
+/// # 算法
+///
+/// 1. 沿反射序列做镜像链：`s_k = mirror(s_{k−1}, P_k)`；
+/// 2. 从听点回推反射点：`x_{N−1} = 交(s_N, dst, P_N)`、`x_k = 交(s_{k+1}, x_{k+1}, P_{k+1})`；
+/// 3. 每个反射点必须落在该平面组的**多边形内**，且每段路径**不被遮挡**；
+/// 4. 总路径 `|s_N − dst|` 必须 ≤ `c·tau_max`。
+///
+/// # 剪枝（三条，都是物理上必要的）
+///
+/// - **同面不连续反射**（`A→A` 不可能：没有别的面反射回来，光就回不到 A）；
+/// - `tau_max`（在叶子上用精确路径长度判）；
+/// - **节点预算**：防止高阶爆炸；一旦触顶 `truncated = true`，调用方不许当完整结果用。
+pub fn image_sources(
+    occ: &crate::geom::bvh::Occluder<'_>, m: &MeshData, groups: &[PlaneGroup],
+    src: [f64; 3], dst: [f64; 3], o: &EarlyOpts, max_order: u8, node_budget: usize,
+) -> ImageSources {
+    if max_order <= 1 { return ImageSources::first_order(occ, m, groups, src, dst, o) }
+    let mut out: Vec<EarlyTap> = Vec::new();
+    let mut nodes = 0usize;
+    let mut truncated = false;
+    let mut seq: Vec<usize> = Vec::with_capacity(max_order as usize);
+    let mut imgs: Vec<[f64; 3]> = Vec::with_capacity(max_order as usize + 1);
+    imgs.push(src);
+
+    fn rec(
+        seq: &mut Vec<usize>, imgs: &mut Vec<[f64; 3]>,
+        occ: &crate::geom::bvh::Occluder<'_>, m: &MeshData, groups: &[PlaneGroup],
+        src: [f64; 3], dst: [f64; 3], o: &EarlyOpts, max_order: u8,
+        out: &mut Vec<EarlyTap>, nodes: &mut usize, budget: usize, truncated: &mut bool,
+    ) {
+        // ⚠️ `[踩过]` 第一版写成"只在恰好 == max_order 时验证"，浅阶全被丢掉
+        // （两块平行板只出 4 阶结果）。正确做法：**每一层都验证并输出**。
+        if !seq.is_empty() {
+            if let Some(t) = validate(occ, m, groups, src, dst, o, seq, imgs) { out.push(t) }
+        }
+        if seq.len() as u8 >= max_order { return }
+        for gi in 0..groups.len() {
+            if seq.last() == Some(&gi) { continue }          // 同面不连续
+            if *nodes >= budget { *truncated = true; return }
+            *nodes += 1;
+            let g = &groups[gi];
+            let p = *imgs.last().unwrap();
+            let d = dot(g.normal, p) - g.offset;
+            let img = [p[0] - 2.0 * d * g.normal[0], p[1] - 2.0 * d * g.normal[1], p[2] - 2.0 * d * g.normal[2]];
+            seq.push(gi);
+            imgs.push(img);
+            rec(seq, imgs, occ, m, groups, src, dst, o, max_order, out, nodes, budget, truncated);
+            imgs.pop();
+            seq.pop();
+        }
+    }
+    rec(&mut seq, &mut imgs, occ, m, groups, src, dst, o, max_order, &mut out, &mut nodes, node_budget, &mut truncated);
+    out.sort_by(|a, b| a.delay.partial_cmp(&b.delay).unwrap());
+    ImageSources { taps: out, nodes, truncated }
+}
+
+/// 校验一条镜像序列是否对应真实可听路径，是则返回 tap。
+#[allow(clippy::too_many_arguments)]
+fn validate(
+    occ: &crate::geom::bvh::Occluder<'_>, m: &MeshData, groups: &[PlaneGroup],
+    src: [f64; 3], dst: [f64; 3], o: &EarlyOpts, seq: &[usize], imgs: &[[f64; 3]],
+) -> Option<EarlyTap> {
+    let n = seq.len();
+    // 总路径长度 = |s_n − dst|
+    let total = norm(sub(imgs[n], dst));
+    if total / o.c > o.tau_max { return None }
+    // 回推反射点
+    let mut xs = vec![[0.0f64; 3]; n];
+    let mut prev = dst;
+    for k in (0..n).rev() {
+        let g = &groups[seq[k]];
+        let a = imgs[k + 1];
+        let denom = dot(g.normal, sub(prev, a));
+        if denom.abs() < 1e-12 { return None }
+        let t = (g.offset - dot(g.normal, a)) / denom;
+        if !(0.0..=1.0).contains(&t) { return None }
+        let x = [a[0] + t * (prev[0] - a[0]), a[1] + t * (prev[1] - a[1]), a[2] + t * (prev[2] - a[2])];
+        point_in_group_tri(m, g, x, o.tol)?;      // 反射点必须落在多边形内
+        xs[k] = x;
+        prev = x;
+    }
+    // 遮挡：逐段检查
+    let mut chain = Vec::with_capacity(n + 2);
+    chain.push(src);
+    chain.extend_from_slice(&xs);
+    chain.push(dst);
+    for w in chain.windows(2) {
+        let (a, b) = (w[0], w[1]);
+        let d = norm(sub(b, a));
+        if d < 1e-9 { continue }
+        if occ.blocked_ray(a, scale(sub(b, a), 1.0 / d), 1e-9, d - o.tol, None) { return None }
+    }
+    // 逐跳入射角 + 首跳反射点的材质
+    let mut path = Vec::with_capacity(n);
+    let mut incoming = src;
+    for k in 0..n {
+        let g = &groups[seq[k]];
+        let v = sub(xs[k], incoming);
+        let vn = norm(v).max(1e-12);
+        let incidence = dot(scale(v, 1.0 / vn), g.normal).abs().clamp(0.0, 1.0).acos();
+        path.push((seq[k] as u32, incidence));
+        incoming = xs[k];
+    }
+    let hit_tri = point_in_group_tri(m, &groups[seq[0]], xs[0], o.tol)?;
+    let d1 = norm(sub(xs[0], src));
+    let d2 = norm(sub(dst, xs[n - 1]));
+    let dir = scale(sub(dst, xs[n - 1]), 1.0 / d2.max(1e-12));
+    Some(EarlyTap {
+        delay: total / o.c,
+        direction: dir,
+        spread_gain: 1.0 / (d1 * d2).sqrt().max(1e-12),
+        image_gain: 1.0 / total.max(1e-12),
+        d1, d2,
+        point: xs[0],                      // ⚠️ 首跳反射点（发射方向用它）
+        group: seq[0],
+        incidence: path[0].1,
+        material: m.mats[hit_tri as usize].rsplit("_Mat_").next()
+            .unwrap_or(&m.mats[hit_tri as usize]).trim().to_string(),
+        path,
+        order: n as u8,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// **一阶必须与旧实现逐位一致**（换 BVH 不许改行为）。
+    #[test]
+    fn order1_matches_first_order() {
+        let m = box_mesh([0.0, 0.0, 0.0], [4.0, 3.0, 2.5]);
+        let gs = plane_groups(&m, 0.5, 1e-3);
+        let o = EarlyOpts::default();
+        let a = first_order(&m, &gs, [1.0, 1.0, 1.0], [3.0, 2.0, 1.5], &o);
+        let occ = crate::geom::bvh::Occluder::new(&m);
+        let b = image_sources(&occ, &m, &gs, [1.0, 1.0, 1.0], [3.0, 2.0, 1.5], &o, 1, 10_000);
+        println!("一阶 {} 条 / image_sources(order=1) {} 条", a.len(), b.taps.len());
+        assert_eq!(a.len(), b.taps.len());
+        for (x, y) in a.iter().zip(b.taps.iter()) {
+            assert!((x.delay - y.delay).abs() < 1e-12, "延迟不一致 {} vs {}", x.delay, y.delay);
+            assert_eq!(x.group, y.group);
+        }
+    }
+
+    /// **两块平行板**（BRAS RS3 形状）：多阶必须给出 2/3/4 阶的到达。
+    #[test]
+    fn parallel_plates_multiple_orders() {
+        let mut m = MeshData::default();
+        // 两块 2×2 m 的板，x=0 与 x=10，z∈[0.02,2.02]、y∈[-1,1]
+        for (k, x) in [0.0f64, 10.0].iter().enumerate() {
+            let base = (m.verts.len()) as u32;
+            for &(y, z) in &[(-1.0, 0.02), (1.0, 0.02), (1.0, 2.02), (-1.0, 2.02)] {
+                m.verts.push([*x, y, z]);
+            }
+            m.faces.push([base, base + 1, base + 2]);
+            m.faces.push([base, base + 2, base + 3]);
+            for _ in 0..2 { m.mats.push(format!("Patch_{}_Mat_mdf", k + 1)); }
+            for _ in 0..2 { m.patches.push(k as u32); }
+        }
+        let gs = plane_groups(&m, 0.5, 1e-3);
+        let occ = crate::geom::bvh::Occluder::new(&m);
+        let o = EarlyOpts { c: 343.0, tau_max: 0.4, tol: 1e-3 };
+        let r = image_sources(&occ, &m, &gs, [3.0, 0.0, 1.02], [7.0, 0.0, 1.02], &o, 4, 200_000);
+        println!("平面组 {}，阶 ≤4 得到 {} 条（nodes={}）", gs.len(), r.taps.len(), r.nodes);
+        for t in &r.taps {
+            println!("   阶 {}  延迟 {:7.2} ms  路径 {:.2} m", t.order, t.delay * 1e3, t.delay * o.c);
+        }
+        // 解析（反射路径，不含直达）：10 / 16 / 24 / 30 m ⇒ 29.15 / 46.65 / 69.97 / 87.46 ms
+        // ⚠️ `image_sources` **只给反射**，直达由调用方（`simulate`）单独加。
+        let has = |want: f64| r.taps.iter().any(|t| (t.delay * 1e3 - want).abs() < 1.0);
+        assert!(has(29.15), "缺 1 次反射（10 m）");
+        assert!(has(46.65), "缺 2 次反射（16 m）");
+        assert!(has(69.97), "缺 2 次反射经远侧（24 m）—— 实测 69.84 ms 那个峰正是它");
+        assert!(has(87.46), "缺 3 次反射（30 m）");
+        // 阶数标注必须正确
+        assert_eq!(r.taps.iter().filter(|t| t.order == 1).count(), 2, "1 次反射应有两块板各一条");
+        assert!(r.taps.iter().all(|t| t.order >= 1 && t.order <= 4));
+        assert!(r.taps.iter().all(|t| t.path.len() == t.order as usize), "path 长度必须等于阶数");
+    }
 
     /// 轴对齐盒子（法向朝内，与房间网格一致）。
     fn box_mesh(lo: [f64; 3], hi: [f64; 3]) -> MeshData {

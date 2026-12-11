@@ -192,6 +192,26 @@ impl Absorber {
         BandReflection { reflect, specular, scattered, fallback }
     }
 
+    /// **多阶反射的逐带振幅**：把 `path` 里每一跳的 `|R_spec|` 连乘。
+    ///
+    /// 每跳用自己的（材质，入射角）：材质取自该跳的**平面组**，入射角由
+    /// [`crate::geom::early::image_sources`] 逐跳算好放在 `path` 里。
+    pub fn specular_path(
+        &self, path: &[(u32, f64)], groups: &[crate::geom::early::PlaneGroup],
+    ) -> [f64; N_BANDS] {
+        let mut out = [1.0f64; N_BANDS];
+        for &(gi, incidence) in path {
+            let mat = groups.get(gi as usize).map(|g| g.material.as_str()).unwrap_or("");
+            let mi = self.index_of(mat);
+            for b in 0..N_BANDS {
+                let a = self.alpha_banded(mi, b, incidence);
+                let sv = self.scatter_band(mi, b);
+                out[b] *= ((1.0 - a).clamp(0.0, 1.0) * (1.0 - sv)).max(0.0).sqrt();
+            }
+        }
+        out
+    }
+
     /// 该材质表里有没有"做不了角度修正"的格子（烘焙时该报警）。
     pub fn unfittable(&self) -> Vec<(String, usize, f64)> {
         let mut out = Vec::new();

@@ -180,6 +180,14 @@ impl<'a> Occluder<'a> {
     pub fn new(mesh: &'a MeshData) -> Self { Self { mesh, bvh: Bvh::build(mesh) } }
 
     /// 线段 `p → q` 是否被挡（`skip` 用于排除相邻面）。
+    /// 沿方向 `d`（单位向量）在 `(tmin, tmax)` 内是否有交点。
+    ///
+    /// 与 [`Self::blocked`] 的区别：这里显式给 `tmax`，用来**逐位复刻**
+    /// `early::first_order` 原来的 `nearest_hit(..., d1 − tol)` 语义（换 BVH 时不许改行为）。
+    pub fn blocked_ray(&self, p: V3, d: V3, tmin: f64, tmax: f64, skip: Option<(usize, usize)>) -> bool {
+        self.bvh.any_hit(self.mesh, p, d, tmin, tmax, skip)
+    }
+
     pub fn blocked(&self, p: V3, q: V3, skip: Option<(usize, usize)>) -> bool {
         let d = [q[0] - p[0], q[1] - p[1], q[2] - p[2]];
         let len = (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt();
