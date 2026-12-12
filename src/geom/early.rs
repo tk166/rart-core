@@ -136,7 +136,13 @@ pub fn plane_groups(m: &MeshData, angle_deg: f64, offset_m: f64) -> Vec<PlaneGro
         if !ok[i] { continue }
         for j in (i + 1)..n {
             if !ok[j] { continue }
-            if dot(nrm[i], nrm[j]).abs() < cos_tol { continue }
+            // ⚠️ `[2026-12-14 修]` 这里原来用 `dot(..).abs() < cos_tol` ⇒ **反向平行的两面会被当成同一平面**。
+            // 合并还要 `offset` 相等才成立，而 `offset = n·cen` 对反向法向会变号 ⇒
+            // 两块反面平行、且**平面过原点**时（`o` 与 `−o` 相等）就会合并；合并后面积加权法向 ≈ 0，
+            // 整组被丢掉。实测症状：RS2/RS3/RS4 那类**以原点为中心的薄板**（25 mm 厚）**一条反射都没有**
+            // （`sim-rs` 报“一阶反射 0 条”）；把背板删掉就正常 ⇒ 不是遮挡，是分组。
+            // 正确的物理：一面朝这面、一面朝那面是**两个不同的反射面**，不许合并。
+            if dot(nrm[i], nrm[j]) < cos_tol { continue }
             let (ri, rj) = (find(&mut parent, i), find(&mut parent, j));
             if ri == rj { continue }
             if (off[i] - off[ri]).abs() > offset_m
@@ -540,6 +546,40 @@ mod tests {
             m.patches.push(i as u32);
         }
         m
+    }
+
+    /// **薄板（有厚度）必须两面各自成组，且镜面反射只能来自朝向声源的那面。**
+    ///
+    /// `[为什么必须钉死]` 修前：以原点为中心、25 mm 厚的板（BRAS RS2/RS3/RS4 的布置）
+    /// 前后两面的 `offset = n·cen` **相等**（+0.0125 与 −(−0.0125)），于是被当成同一平面合并，
+    /// 合并后面积加权法向 ≈ 0 ⇒ 整组被丢 ⇒ `sim-rs` 对这块板给出 **0 条一阶反射**。
+    /// 症状在真场景里是“仿真里板不存在”，而时刻判据（首达＝直达）反而全都“通过”。
+    #[test]
+    fn thin_plate_reflects_from_the_lit_face() {
+        let (ht, hw, zc, hh) = (0.0125f64, 0.5f64, 1.02f64, 0.5f64);   // 1 m × 1 m × 25 mm，中心 z=1.02
+        let (x0, x1, y0, y1, z0, z1) = (-ht, ht, -hw, hw, zc - hh, zc + hh);
+        let v = [[x0, y0, z0], [x1, y0, z0], [x1, y1, z0], [x0, y1, z0],
+                 [x0, y0, z1], [x1, y0, z1], [x1, y1, z1], [x0, y1, z1]];
+        let f = [[0u32, 3, 2], [0, 2, 1], [4, 5, 6], [4, 6, 7], [0, 1, 5], [0, 5, 4],
+                 [2, 3, 7], [2, 7, 6], [1, 2, 6], [1, 6, 5], [0, 4, 7], [0, 7, 3]];
+        let mut m = MeshData::default();
+        for q in v { m.verts.push(q) }
+        for (i, t) in f.iter().enumerate() {
+            m.faces.push(*t);
+            m.mats.push("mdf".into());
+            m.patches.push(if i < 8 { 0 } else { 1 });
+        }
+        let gs = plane_groups(&m, 0.5, 1e-3);
+        let big: Vec<_> = gs.iter().filter(|g| g.area > 0.9).collect();
+        assert_eq!(big.len(), 2, "±x 两个大面应各自成组，实际 {} 个（总组数 {}）", big.len(), gs.len());
+        let o = EarlyOpts { c: 343.0, tau_max: 0.2, tol: 1e-3 };
+        let taps = first_order(&m, &gs, [3.46, 2.0, 1.02], [3.46, -2.0, 1.02], &o);
+        let spec = taps.iter().find(|t| t.point[0] > 0.0).expect("缺朝声源那一面的镜面反射");
+        assert!(spec.point[1].abs() < 1e-6, "镜面点 y={}", spec.point[1]);
+        // 解析：镜面点在**前表面** x=+0.0125 ⇒ 2·hypot(3.46−0.0125, 2) = 7.9713 m
+        let want = 2.0 * ((3.46 - 0.0125f64).powi(2) + 4.0f64).sqrt();
+        assert!((spec.delay * 343.0 - want).abs() < 2e-3, "路径 {:.4} m ≠ {:.4} m",
+                spec.delay * 343.0, want);
     }
 
     /// 盒子 6 面 ⇒ 6 个平面组，面积吻合。

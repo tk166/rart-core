@@ -534,7 +534,13 @@ pub fn append_diffraction_taps_checked(
         for b in 0..6 {
             let k = 2.0 * PI * centers[b] / c;
             let g = geom.gain_ungated(k);
-            tap.gain[b] *= g;
+            // ⚠️ `[2026-12-14 修]` `Tap::monopole*` 的增益是 **`ω/(4π·L)`**（电话/幅度约定），
+            // 而这条衍射要的是"相对自由场的衍射系数 `D` × `1/L`"。原来写的是
+            // `gain = ω/(4πL) · D` ⇒ **整条衍射多出 `ω/(4π)`**：1 kHz 多 **+54 dB**，
+            // 且频率趋势反了（越高的频越响，实测 125→4k 逐带涨 1.6~1.8 倍/倍频程）。
+            // 症状：RS2 有限板/受照区衍射电平比实测量高 **+60…+80 dB** ⇒ 电平根本无法比。
+            // 同 bug 已在 `append_one` 里修过（RS6 那条路），这里是 `--diffraction` 那条，漏了。
+            tap.gain[b] = g / p.length;
             any |= g > 0.0;
         }
         if any { cfg.early.push(tap); added += 1 }
