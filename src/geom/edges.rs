@@ -343,8 +343,27 @@ pub fn diffraction_paths_self(
             v
         };
         if occ.blocked_excluding(ps, q, skip, &vis_ex) || occ.blocked_excluding(q, pr, skip, &vis_ex) { continue }
-        // 垂直边平面内的方位角：以 `t1 = normalize(cross(n1, dir))` 为 0
-        let t1 = unit(cross(e.n1, e.dir));
+        // 垂直边平面内的方位角参考 `t1` = **指向材料一侧**的几何方向。
+        //
+        // ⚠️ `[实测 bug 2026-12-12]` 原来用 `t1 = unit(cross(n1, dir))`——它**随三角形绕序翻转**。
+        // 薄屏是双面的，物理结果必须与绕序无关；实测翻转绕序后 `|U|` 从 0.3196 变 0.2486（**2.2 dB**）。
+        // 改用「棱中点 → 相邻三角形质心」在垂直于 `dir` 平面内的投影：
+        // 质心与绕序无关 ⇒ 参考方向只由**几何**决定。
+        let t1 = {
+            let mid = mul(add(e.a, e.b), 0.5);
+            let cen = {
+                let [p0, p1, p2] = mesh.tri(e.t1);
+                mul(add(add(p0, p1), p2), 1.0 / 3.0)
+            };
+            let d = sub(cen, mid);
+            let proj = sub(d, mul(e.dir, dot(d, e.dir)));
+            let ln = norm(proj);
+            if ln > 1e-9 {
+                mul(proj, 1.0 / ln)
+            } else {
+                unit(cross(e.n1, e.dir)) // 退化（质心落在棱上）时退回旧定义
+            }
+        };
         let t2 = cross(e.dir, t1);
         let ang = |v: V3| -> f64 {
             let proj = sub(v, mul(e.dir, dot(v, e.dir)));

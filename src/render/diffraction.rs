@@ -653,6 +653,42 @@ mod n10c_tests {
     /// 判据暂定 **2.5 dB**（回归护栏，**不是"达标"**），目标 **1 dB**。
     /// 要收紧就从这两处查：① `|U(v=0)|` 是否精确等于 0.5；② `|U|` 在高 `v` 是否
     /// 精确趋于 `1/(πv)`（本文档上方自检用 `v=6 → 0.0375` 与 `1/(πv)=0.053` 对过）。
+    /// ⭐ **通用不变性判据**：双面薄屏的衍射结果**必须与三角形绕序无关**。
+    ///
+    /// `[实测 bug 2026-12-12]` 原来楔形角度参考取 `t1 = cross(n1, dir)`，它随绕序翻转 ⇒
+    /// 同一张屏、只把面片顶点顺序倒过来，`|U|` 从 0.3196 变 0.2486（**2.2 dB**）。
+    /// 已改为「棱中点 → 相邻三角形质心」的平面内方向（质心与绕序无关）。
+    ///
+    /// 这条判据**不依赖任何解析解**，对任意网格、任意角度都成立 ⇒ 属于"结构正确性"。
+    #[test]
+    fn diffraction_is_winding_invariant() {
+        let h = 0.30f64;
+        let mut out: Vec<f64> = Vec::new();
+        for flip in [false, true] {
+            let mut m = crate::geom::obj::MeshData::default();
+            for v in [[0.0, -6.0, -10.0], [0.0, 6.0, -10.0], [0.0, 6.0, h], [0.0, -6.0, h]] {
+                m.verts.push(v)
+            }
+            m.faces = if flip { vec![[0, 2, 1], [0, 3, 2]] } else { vec![[0, 1, 2], [0, 2, 3]] };
+            m.mats = vec!["s".into(); 2];
+            m.patches = vec![0, 0];
+            let e = crate::geom::edges::extract_edges(&m, 20.0);
+            let occ = crate::geom::bvh::Occluder::new(&m);
+            let ps = crate::geom::edges::diffraction_paths_checked(
+                &occ, &e, [-3.0, 0.0, 0.0], [3.0, 0.0, 0.0], 0.001, &[], true, &|_| true);
+            let b = ps.iter().min_by(|a, b| a.excess.partial_cmp(&b.excess).unwrap()).unwrap();
+            let g = WedgeGeom { n: b.wedge_n, s: b.s, r: b.r, phi_s: b.phi_s, phi_r: b.phi_r };
+            let k = 2.0 * PI * 1000.0 / 343.0;
+            let (re, im) = g.diffracted_over_free(k);
+            let u = (re * re + im * im).sqrt();
+            println!("绕序翻转={flip}: φs={:.1}° φr={:.1}° |U|={:.4} ({:+.2} dB)",
+                     b.phi_s.to_degrees(), b.phi_r.to_degrees(), u, 20.0 * u.log10());
+            out.push(u);
+        }
+        let d = 20.0 * (out[0] / out[1]).abs().log10();
+        assert!(d.abs() < 0.01, "绕序必须不影响结果，实测差 {d:.3} dB");
+    }
+
     #[test]
     fn knife_edge_matches_fresnel_oracle() {
         const D1: f64 = 3.0;
