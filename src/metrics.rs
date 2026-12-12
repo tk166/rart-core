@@ -77,6 +77,44 @@ pub fn clarity(x: &[f64], fs: f64, t: f64) -> f64 {
     10.0 * (early.max(1e-30) / late.max(1e-30)).log10()
 }
 
+/// 直达声起点的样本下标（**宽带**上测一次，所有频带共用）。
+///
+/// # 为什么必须有这一步（`[实测 2026-12-12]` 一次真实翻车）
+///
+/// ISO 3382 的 `C50`/`C80`/`D50`/`Ts` 的时间窗（50/80 ms）**从直达声到达时刻算**，
+/// 不是从 RIR 的第 0 个样本算。测量 RIR 里直达声之前有一段**传播时延**：
+///
+/// | 场景 | 直达时延 | 直接拿 t=0 当起点会怎样 |
+/// |---|---|---|
+/// | CR2 小房间（8.4×6.7×3 m）| 5–13 ms | 50 ms 窗里少算 5–13 ms ⇒ `D50` 偏小 ~4 pp，**容易忽略** |
+/// | CR4 大礼堂（33×33×14 m）| 最大 **>50 ms** | 直达直接被排除在窗外的边缘 ⇒ `D50` 掉到 **0 %**，`C80` 偏 −3 dB |
+///
+/// `[实测]` 对齐前后对官方 `Evaluation_CR4_*.txt` 的偏差（24 带均值）：
+/// `D50` **19.7 → 2.6 个百分点**、`C80` **3.23 → 0.58 dB**。
+/// ⇒ 这是**尺度相关**的 bug：小房间里它小到会被当成"模型误差"，大空间里它毁掉全部清晰度参数。
+///
+/// # 判据（简单且可复核）
+///
+/// 0.5 ms 平滑后的包络，取**前 200 ms 内的峰值**，起点 = 首次超过其 **10 %** 的样本。
+/// ⚠️ 不能逐带各测一次：各带的振铃会让起点错开，而物理上只有一个到达时刻。
+pub fn direct_onset(x: &[f64], fs: f64) -> usize {
+    if x.is_empty() || fs <= 0.0 { return 0 }
+    let w = ((0.0005 * fs) as usize).max(1);
+    let n_probe = x.len().min((0.2 * fs) as usize).max(1);
+    // 滑动均值包络（用累积和，O(n)）
+    let mut env = Vec::with_capacity(n_probe);
+    let mut acc = 0.0;
+    for i in 0..n_probe {
+        acc += x[i].abs();
+        if i >= w { acc -= x[i - w].abs() }
+        env.push(acc / (i + 1).min(w) as f64);
+    }
+    let peak = env.iter().cloned().fold(0.0f64, f64::max);
+    if peak <= 0.0 { return 0 }
+    let thr = 0.10 * peak;
+    env.iter().position(|v| *v > thr).unwrap_or(0)
+}
+
 /// `C50`（dB）。
 pub fn c50(x: &[f64], fs: f64) -> f64 { clarity(x, fs, 0.050) }
 
@@ -236,6 +274,24 @@ mod tests {
         let t = t30(&y[a..b], fs);
         assert!(t.is_finite(), "零相位滤波后 T30 应为有限值，得到 {t}");
         assert!((t - 1.0).abs() < 0.15, "T30 应 ≈1.0 s，得到 {t:.3}");
+    }
+
+    /// **判据**：`direct_onset` 必须找到人为加入的时延。
+    ///
+    /// 大空间里直达时延可达 50 ms 以上；这里用 40 ms（≈13.7 m）验证。
+    /// ⚠️ 若这一条失效，`C80`/`D50` 会在大空间上系统性偏低（实测 CR4 上 D50 偏 19.7 个百分点）。
+    #[test]
+    fn direct_onset_finds_inserted_delay() {
+        let fs = 48000.0;
+        let delay = (0.040 * fs) as usize;
+        let mut x = vec![0.0f64; delay];
+        x.extend((0..4800).map(|i| {
+            let t = i as f64 / fs;
+            (-t / 0.1).exp() * (2.0 * std::f64::consts::PI * 1000.0 * t).sin()
+        }));
+        let got = direct_onset(&x, fs);
+        let err_ms = (got as f64 - delay as f64) / fs * 1e3;
+        assert!(err_ms.abs() < 2.0, "检测到 {} ms，应约 40 ms（误差 {err_ms:.2} ms）", got as f64 / fs * 1e3);
     }
 
     /// **解析自测 3**：EDC **弯曲**时，回归法必须命中真实斜率，而"两点交点法"会偏。
