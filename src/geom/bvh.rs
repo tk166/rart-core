@@ -19,6 +19,17 @@ use crate::geom::obj::MeshData;
 
 pub type V3 = [f64; 3];
 
+/// 节点 AABB 的入点参数（只用于决定遍历顺序，返回 `INFINITY` 表示不进）。
+fn slab_dist(n: &Node, o: V3, inv: V3) -> f64 {
+    let mut t0 = f64::NEG_INFINITY;
+    for k in 0..3 {
+        let a = (n.bmin[k] - o[k]) * inv[k];
+        let b = (n.bmax[k] - o[k]) * inv[k];
+        t0 = t0.max(a.min(b));
+    }
+    t0
+}
+
 #[derive(Debug, Clone)]
 struct Node {
     bmin: V3,
@@ -131,6 +142,41 @@ impl Bvh {
             }
         }
         false
+    }
+
+    /// **最近交点**：返回 `(t, 三角索引)`，`t` 在 `(tmin, tmax]` 内；没有则 `None`。
+    ///
+    /// 与 `any_hit` 的区别：需要**距离与面号**（射线追踪要按面取材质、按路径长度计时）。
+    /// 遍历时用已找到的 `t` 收缩 `tmax`（标准 BVH 早停剪枝）。
+    pub fn nearest_hit(&self, mesh: &MeshData, o: V3, d: V3, tmin: f64, tmax: f64) -> Option<(f64, usize)> {
+        if self.nodes.is_empty() { return None }
+        let inv = [1.0 / d[0], 1.0 / d[1], 1.0 / d[2]];
+        let mut best_t = tmax;
+        let mut best: Option<usize> = None;
+        let mut stack: Vec<u32> = Vec::with_capacity(64);
+        stack.push(0);
+        while let Some(ni) = stack.pop() {
+            let nd = &self.nodes[ni as usize];
+            if !slab(nd.bmin, nd.bmax, o, inv, tmin, best_t) { continue }
+            if nd.count > 0 {
+                for i in 0..nd.count {
+                    let t = self.tris[(nd.start + i) as usize] as usize;
+                    if let Some(hit) = ray_tri(o, d, mesh.tri(t), tmin) {
+                        if hit <= best_t {
+                            best_t = hit;
+                            best = Some(t);
+                        }
+                    }
+                }
+            } else {
+                // 先压较远的子节点，后处理近的（贪心，配合 tmax 收缩）
+                let (l, r) = (nd.left, nd.right);
+                let dl = slab_dist(&self.nodes[l as usize], o, inv);
+                let dr = slab_dist(&self.nodes[r as usize], o, inv);
+                if dl <= dr { stack.push(r); stack.push(l) } else { stack.push(l); stack.push(r) }
+            }
+        }
+        best.map(|t| (best_t, t))
     }
 
     /// 射线是否**命中**区间 `(tmin, tmax]` 内的任何三角形。
