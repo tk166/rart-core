@@ -262,6 +262,36 @@ pub fn diffraction_paths_checked(
     diffraction_paths_self(occ, edges, ps, pr, min_excess, exclude, &[], require_shadow, check)
 }
 
+/// **按 patch 自动推导体自身面**的版本：每条棱的"自身面"＝与它同 patch 的所有三角形。
+///
+/// 用于厚体（一个物件由很多三角形组成）：调用方不必手工维护面表。
+/// `[实测 RS6]` 配合 `min_excess ≥ 0.01 m` 即可拿回顶边路径（6.155 m vs 实测 17.96 ms）。
+/// ⚠️ 必须同时给一个**非零** `min_excess`：否则会出现"穿墙"的假路径（excess≈0）。
+#[allow(clippy::too_many_arguments)]
+pub fn diffraction_paths_patch_self(
+    occ: &crate::geom::bvh::Occluder<'_>, edges: &[Edge], ps: V3, pr: V3,
+    min_excess: f64, exclude: &[u32], require_shadow: bool,
+    check: &dyn Fn(V3) -> bool,
+) -> Vec<DiffPath> {
+    use std::collections::HashMap;
+    let mesh = occ.mesh;
+    // patch → 三角形列表（一次构建，所有棱复用）
+    let mut by_patch: HashMap<u32, Vec<u32>> = HashMap::new();
+    for (t, &pid) in mesh.patches.iter().enumerate() {
+        by_patch.entry(pid).or_default().push(t as u32);
+    }
+    let mut out = Vec::new();
+    for e in edges.iter() {
+        let pid = mesh.patches.get(e.t1).copied().unwrap_or(u32::MAX);
+        let self_faces = by_patch.get(&pid).cloned().unwrap_or_default();
+        out.extend(diffraction_paths_self(
+            occ, std::slice::from_ref(e), ps, pr, min_excess, exclude, &self_faces,
+            require_shadow, check));
+    }
+    out.sort_by(|a, b| a.excess.partial_cmp(&b.excess).unwrap());
+    out
+}
+
 /// 与 [`diffraction_paths_checked`] 相同，但**逐棱可见性**额外排除 `self_faces`
 /// （"这个物件自己的面不该挡住它自己的棱"）。
 ///

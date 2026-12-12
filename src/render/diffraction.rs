@@ -495,6 +495,64 @@ pub fn append_diffraction_taps_checked(
     added
 }
 
+/// **厚体版**：逐棱可见性按 `patch` 排除物件自身的面（`min_excess` 必须 > 0，见 `geom::edges`）。
+///
+/// `[实测 RS6]` 用于"物件挡住视线、且物件本身有厚度"的场景：一阶 UTD 若不做自排除，
+/// 物体的两条轮廓棱都会被自己挡住 ⇒ 只剩绕行路径，首达会晚 3.5 ms。
+pub fn append_diffraction_taps_patch_self(
+    cfg: &mut crate::render::EngineConfig,
+    occ: &crate::geom::bvh::Occluder<'_>,
+    edges: &[crate::geom::edges::Edge],
+    src: [f64; 3],
+    dst: [f64; 3],
+    c: f64,
+    max_paths: usize,
+    min_excess_m: f64,
+) -> usize {
+    append_one(cfg, occ, edges, src, dst, c, max_paths, min_excess_m, true)
+}
+
+fn append_one(
+    cfg: &mut crate::render::EngineConfig,
+    occ: &crate::geom::bvh::Occluder<'_>,
+    edges: &[crate::geom::edges::Edge],
+    src: [f64; 3],
+    dst: [f64; 3],
+    c: f64,
+    max_paths: usize,
+    min_excess_m: f64,
+    patch_self: bool,
+) -> usize {
+    use crate::render::Tap;
+    let paths = if patch_self {
+        crate::geom::edges::diffraction_paths_patch_self(occ, edges, src, dst, min_excess_m, &[], true, &|_| true)
+    } else {
+        crate::geom::edges::diffraction_paths_checked(occ, edges, src, dst, min_excess_m, &[], true, &|_| true)
+    };
+    let centers = [125.0f64, 250.0, 500.0, 1000.0, 2000.0, 4000.0];
+    let mut added = 0;
+    for p in paths.iter().take(max_paths) {
+        let mut dir = [dst[0] - p.point[0], dst[1] - p.point[1], dst[2] - p.point[2]];
+        let n = (dir[0] * dir[0] + dir[1] * dir[1] + dir[2] * dir[2]).sqrt();
+        if n < 1e-12 { continue }
+        dir = [dir[0] / n, dir[1] / n, dir[2] / n];
+        let geom = WedgeGeom { n: p.wedge_n, s: p.s, r: p.r, phi_s: p.phi_s, phi_r: p.phi_r };
+        let mut tap = Tap::monopole_dir(p.length / c, p.length, [1.0; 6], dir, "diffr");
+        let mut any = false;
+        for b in 0..6 {
+            let k = 2.0 * PI * centers[b] / c;
+            let g = geom.gain_ungated(k);
+            // ⚠️ **口径**：`Tap::monopole*` 的增益是 `ω/(4π·L)`，而 `omni` 的直射/反射是 `1/L`。
+            // 这里直接写成 `D/L`（相对自由场的衍射系数 × 1/L），否则整条衍射会**多出
+            // `ω/(4π)`（1 kHz 约 +54 dB）**，而且频率趋势是反的（越高的频越"响"）。
+            tap.gain[b] = g / p.length;
+            any |= g > 0.0;
+        }
+        if any { cfg.early.push(tap); added += 1 }
+    }
+    added
+}
+
 #[cfg(test)]
 mod n10c_tests {
     use super::*;
@@ -537,6 +595,35 @@ mod n10c_tests {
     ///
     /// `[修法]` 把体自身的面放进 `exclude`（凸体不该被自己遮挡），再靠 `excess` 排序
     /// 让最短路径占优。本测试同时钉住"修前/修后"两种行为，防止回退。
+    /// **RS6 修法验证**：`patch 自排除 + min_excess ≥ 0.01 m` ⇒ 顶边路径回到 6.155 m。
+    ///
+    /// 实测首达 **17.96 ms**；这里给出 **6.155 m / 17.94 ms**（差 0.02 ms）。
+    /// `[为什么必须 min_excess>0]` 排除体自身面后会放行"穿墙"路径，它们的 excess ≈ 0.003 m
+    /// （几乎就是直线）⇒ 0 阈值时最短是 6.030 m 的假路径。
+    #[test]
+    fn thick_body_top_edge_recovered_by_patch_self() {
+        let (x0, x1, y0, y1, h) = (5.14, 5.86, 0.915, 5.055, 0.72);
+        let v = [[x0,y0,0.0],[x1,y0,0.0],[x1,y1,0.0],[x0,y1,0.0],
+                 [x0,y0,h],[x1,y0,h],[x1,y1,h],[x0,y1,h]];
+        let faces: Vec<[u32;3]> = vec![[4,5,6],[4,6,7],[0,3,2],[0,2,1],[1,2,6],[1,6,5],
+                                       [0,4,7],[0,7,3],[0,1,5],[0,5,4],[3,7,6],[3,6,2]];
+        let mut m = crate::geom::obj::MeshData::default();
+        m.verts = v.to_vec(); m.mats = vec!["w".into(); faces.len()];
+        m.patches = vec![7u32; faces.len()];      // 同一个物件 ⇒ 同一个 patch
+        m.faces = faces;
+        let e = crate::geom::edges::extract_edges(&m, 20.0);
+        let occ = crate::geom::bvh::Occluder::new(&m);
+        let (src, dst, c): ([f64;3],[f64;3],f64) = ([2.487,2.985,0.176],[8.512,2.985,0.006],343.0);
+        let p = crate::geom::edges::diffraction_paths_patch_self(
+            &occ, &e, src, dst, 0.01, &[], true, &|_| true);
+        let mn = p.iter().map(|x| x.length).fold(f64::INFINITY, f64::min);
+        println!("patch 自排除 + min_excess=0.01：{} 条，最短 {:.3} m（{:.2} ms），实测 17.96 ms",
+                 p.len(), mn, mn / c * 1e3);
+        assert!((mn - 6.16).abs() < 0.06, "最短路径应 ≈6.16 m（顶角），得到 {mn:.3} m");
+        let plain = crate::geom::edges::diffraction_paths_checked(&occ, &e, src, dst, 0.01, &[], true, &|_| true);
+        assert!(plain.is_empty(), "不排除自身时不该有顶边路径（回归保护）");
+    }
+
     #[test]
     fn thick_body_top_edge_is_a_known_gap() {
         // 墙：x∈[5.14,5.86]、y∈[0.915,5.055]、z∈[0,0.72]（与 RS6 同尺寸）
