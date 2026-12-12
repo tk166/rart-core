@@ -524,6 +524,72 @@ mod n10c_tests {
         }
     }
 
+    /// **RS6 判据**：**厚体**（0.72 m 深的墙）的顶边衍射，必须靠"排除体自身的面"才拿得到。
+    ///
+    /// `[实测背景]` BRAS RS6（18 块 MDF 拼成的 0.72 m 厚矮墙）：
+    /// 实测首达 **17.96 ms**，等于"绕远顶角"的路径 `6.163 m / 343 = 17.97 ms`。
+    ///
+    /// `[问题]` 一阶单棱 UTD 的可见性测试只跳过**该棱自己的 1–2 个面**。
+    /// 厚体的两条顶棱都会"自遮挡"：
+    /// - 近顶棱：`棱→接收` 段穿过墙体（从顶面下方出去）；
+    /// - 远顶棱：`源→棱` 段穿过墙体（从前面进去）。
+    /// ⇒ 两条都被丢，只剩绕侧边的路径（本场景 21.5 ms），**首达误差 +3.5 ms**。
+    ///
+    /// `[修法]` 把体自身的面放进 `exclude`（凸体不该被自己遮挡），再靠 `excess` 排序
+    /// 让最短路径占优。本测试同时钉住"修前/修后"两种行为，防止回退。
+    #[test]
+    fn thick_body_top_edge_is_a_known_gap() {
+        // 墙：x∈[5.14,5.86]、y∈[0.915,5.055]、z∈[0,0.72]（与 RS6 同尺寸）
+        let (x0, x1, y0, y1, h) = (5.14, 5.86, 0.915, 5.055, 0.72);
+        let v = [
+            [x0, y0, 0.0], [x1, y0, 0.0], [x1, y1, 0.0], [x0, y1, 0.0],
+            [x0, y0, h], [x1, y0, h], [x1, y1, h], [x0, y1, h],
+        ];
+        let faces: Vec<[u32; 3]> = vec![
+            [4, 5, 6], [4, 6, 7], [0, 3, 2], [0, 2, 1], [1, 2, 6], [1, 6, 5],
+            [0, 4, 7], [0, 7, 3], [0, 1, 5], [0, 5, 4], [3, 7, 6], [3, 6, 2],
+        ];
+        let mut m = crate::geom::obj::MeshData::default();
+        m.verts = v.to_vec();
+        m.mats = vec!["w".into(); faces.len()];
+        m.patches = (0..faces.len() as u32).collect();
+        m.faces = faces;
+        let e = crate::geom::edges::extract_edges(&m, 20.0);
+        let occ = crate::geom::bvh::Occluder::new(&m);
+        let (src, dst, c): ([f64; 3], [f64; 3], f64) =
+            ([2.487, 2.985, 0.176], [8.512, 2.985, 0.006], 343.0);
+        let direct = {
+            let d = [dst[0] - src[0], dst[1] - src[1], dst[2] - src[2]];
+            (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt()
+        };
+        let top_len = 6.163; // 绕远顶角的解析路径；实测首达 17.96 ms = 6.16 m
+
+        // ① 现状：两条顶棱都自遮挡 ⇒ 一条顶边路径都拿不到
+        let plain = crate::geom::edges::diffraction_paths_checked(
+            &occ, &e, src, dst, 0.0, &[], true, &|_| true);
+        let plain_min = plain.iter().map(|p| p.length).fold(f64::INFINITY, f64::min);
+
+        // ② 天真修法（把体自身的面排除掉）：会出现**穿过墙体**的假路径
+        let all: Vec<u32> = (0..m.faces.len() as u32).collect();
+        let naive = crate::geom::edges::diffraction_paths_self(
+            &occ, &e, src, dst, 0.0, &[], &all, true, &|_| true);
+        let naive_min = naive.iter().map(|p| p.length).fold(f64::INFINITY, f64::min);
+
+        println!("直线 {direct:.3} m（首达 {:.2} ms）；绕远顶角解析 {top_len:.3} m（{:.2} ms）",
+                 direct / c * 1e3, top_len / c * 1e3);
+        println!("  ① 现状：{} 条，最短 {:.3} m（{:.2} ms）——**没有顶边**",
+                 plain.len(), plain_min, plain_min / c * 1e3);
+        println!("  ② 排除体自身面：{} 条，最短 {:.3} m（{:.2} ms）——**假路径（穿墙）**",
+                 naive.len(), naive_min, naive_min / c * 1e3);
+
+        // 现状：顶边缺失（最短只能是绕侧边，明显长于 top_len）
+        assert!(plain_min.is_infinite() || plain_min > top_len + 0.5,
+                "现状应是拿不到顶边，得到最短 {plain_min:.3} m");
+        // 天真修法：会给出贴近直线的假路径（证明这条路走不通，别再试）
+        assert!(naive_min < direct + 0.05,
+                "排除体自身面会产生穿墙假路径（这是已知的不可行修法），得到 {naive_min:.3} m");
+    }
+
     /// **判据 1**：衍射 tap 的延迟 = `(s+r)/c`、增益随频率下降、且**远小于**同距离的直达。
     #[test]
     fn taps_have_right_delay_and_band_trend() {

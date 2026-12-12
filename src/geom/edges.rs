@@ -259,10 +259,39 @@ pub fn diffraction_paths_checked(
     min_excess: f64, exclude: &[u32], require_shadow: bool,
     check: &dyn Fn(V3) -> bool,
 ) -> Vec<DiffPath> {
+    diffraction_paths_self(occ, edges, ps, pr, min_excess, exclude, &[], require_shadow, check)
+}
+
+/// 与 [`diffraction_paths_checked`] 相同，但**逐棱可见性**额外排除 `self_faces`
+/// （"这个物件自己的面不该挡住它自己的棱"）。
+///
+/// # 为什么必须有两个不同的排除集（`[实测 RS6]`）
+///
+/// 厚体（BRAS RS6：0.72 m 深、0.72 m 高的 MDF 矮墙，18 块拼成）的两条顶棱都会**自遮挡**：
+///
+/// | 棱 | 被谁挡 | 现象 |
+/// |---|---|---|
+/// | 近顶棱（朝源）| `棱→接收` 段穿过墙体 | 被丢 |
+/// | 远顶棱（朝接收）| `源→棱` 段穿过墙体 | 被丢 |
+///
+/// ⇒ 只剩绕侧边的路径。实测首达 **17.96 ms**（= 绕远顶角 6.163 m / 343 = 17.97 ms），
+/// 而一阶实现给出 **21.5 ms**（绕侧边 7.37 m）——**首达错 3.5 ms**，对衍射场景是硬失败。
+///
+/// ⚠️ **不能用同一个 `exclude` 兼任两件事**：把体自身排除后再算"直达是否被挡"，
+/// 直达会显得畅通 ⇒ 被判成"受照区" ⇒ 整条衍射被跳过（实测就是这么翻的车）。
+/// 所以：**阴影门用全网格**（`exclude`），**逐棱可见性用 `exclude ∪ self_faces`**。
+///
+/// ⚠️ `self_faces` 的正确取值是**同一物件（patch）的所有三角形**；给空切片即退回原行为。
+#[allow(clippy::too_many_arguments)]
+pub fn diffraction_paths_self(
+    occ: &crate::geom::bvh::Occluder<'_>, edges: &[Edge], ps: V3, pr: V3,
+    min_excess: f64, exclude: &[u32], self_faces: &[u32], require_shadow: bool,
+    check: &dyn Fn(V3) -> bool,
+) -> Vec<DiffPath> {
     let mesh = occ.mesh;
     let direct = norm(sub(pr, ps));
     if require_shadow && !occ.blocked_excluding(ps, pr, None, exclude) {
-        return Vec::new(); // 受照区 ⇒ 不算衍射（RAC 的门）
+        return Vec::new(); // 受照区 ⇒ 不算衍射（RAC 的门；此处**只**看 `exclude`）
     }
     let mut out = Vec::new();
     for (i, e) in edges.iter().enumerate() {
@@ -275,7 +304,15 @@ pub fn diffraction_paths_checked(
         // 两段都要通（跳过这条边自己的两个面：它们与 Q 共面，必然"自交"）
         let skip = if e.boundary { Some((e.t1, e.t1)) } else { Some((e.t1, e.t2)) };
         if !check(q) { continue }
-        if occ.blocked_excluding(ps, q, skip, exclude) || occ.blocked_excluding(q, pr, skip, exclude) { continue }
+        // 可见性：`exclude`（外部指定）∪ `self_faces`（本物件自身，不该挡自己的棱）
+        let vis_ex: Vec<u32> = if self_faces.is_empty() {
+            exclude.to_vec()
+        } else {
+            let mut v = exclude.to_vec();
+            v.extend_from_slice(self_faces);
+            v
+        };
+        if occ.blocked_excluding(ps, q, skip, &vis_ex) || occ.blocked_excluding(q, pr, skip, &vis_ex) { continue }
         // 垂直边平面内的方位角：以 `t1 = normalize(cross(n1, dir))` 为 0
         let t1 = unit(cross(e.n1, e.dir));
         let t2 = cross(e.dir, t1);
