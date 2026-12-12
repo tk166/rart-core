@@ -97,6 +97,11 @@ pub struct WedgeGeom {
     pub phi_s: f64,
     /// 接收方位（rad）
     pub phi_r: f64,
+    /// `sin²β₀`：棱与射线的夹角余量（`π/2` 入射 ⇒ 1）。
+    ///
+    /// `[口径统一 2026-12-12]` UTD 的 `L = s·r/(s+r)·sin²β₀`。之前的实现漏了这一项
+    /// （等价于假设永远垂直入射）；斜入射时 `L` 偏大、`1/√L` 偏小 ⇒ 衍射偏弱。
+    pub sin2_beta0: f64,
 }
 
 fn wrap(x: f64) -> f64 {
@@ -121,7 +126,9 @@ impl WedgeGeom {
     }
 
     /// `L = s·r/(s+r)`（球面波的距离参数，垂直入射时 `sin²β₀ = 1`）。
-    pub fn l_param(&self) -> f64 { self.s * self.r / (self.s + self.r) }
+    pub fn l_param(&self) -> f64 {
+        self.s * self.r / (self.s + self.r) * self.sin2_beta0.clamp(1e-6, 1.0)
+    }
 
     /// 单项 `cot((π±β)/2n)·F(kLa±)`（复数）。
     fn term(&self, beta: f64, k: f64) -> (f64, f64) {
@@ -254,7 +261,7 @@ mod tests {
 
     /// **刀口（薄屏）几何**：`n = 2`、屏在 `φ=0` 正半轴；源在 270°（−y），接收在 90° 附近扫描。
     fn knife_edge(phi_r_deg: f64, s: f64, r: f64) -> WedgeGeom {
-        WedgeGeom { n: 2.0, s, r, phi_s: 270.0_f64.to_radians(), phi_r: phi_r_deg.to_radians() }
+        WedgeGeom { n: 2.0, s, r, phi_s: 270.0_f64.to_radians(), phi_r: phi_r_deg.to_radians(), sin2_beta0: 1.0 }
     }
 
     /// **判据 3（核心）**：影界处 |总场| = 自由场的 **0.5**，且跨影界**连续**；
@@ -327,8 +334,8 @@ mod tests {
     #[test]
     fn reciprocity() {
         let k = 2.0 * PI * 1000.0 / 343.0;
-        let a = WedgeGeom { n: 2.0, s: 2.0, r: 3.0, phi_s: 270.0_f64.to_radians(), phi_r: 60.0_f64.to_radians() };
-        let b = WedgeGeom { n: 2.0, s: 3.0, r: 2.0, phi_s: 60.0_f64.to_radians(), phi_r: 270.0_f64.to_radians() };
+        let a = WedgeGeom { n: 2.0, s: 2.0, r: 3.0, phi_s: 270.0_f64.to_radians(), phi_r: 60.0_f64.to_radians(), sin2_beta0: 1.0 };
+        let b = WedgeGeom { n: 2.0, s: 3.0, r: 2.0, phi_s: 60.0_f64.to_radians(), phi_r: 270.0_f64.to_radians(), sin2_beta0: 1.0 };
         let (ga, gb) = (a.gain(k), b.gain(k));
         println!("互易：s→r 增益 {ga:.6}，r→s 增益 {gb:.6}（差 {:.2e}）", (ga - gb).abs());
         // ⚠️ `[踩过]` 必须先确认增益**不是 0**：否则"两边都 0"会让互易性判据**假通过**
@@ -480,6 +487,7 @@ pub fn append_diffraction_taps_checked(
         if n < 1e-12 { continue }
         dir = [dir[0] / n, dir[1] / n, dir[2] / n];
         let geom = WedgeGeom {
+            sin2_beta0: p.sin2_beta0,
             n: p.wedge_n, s: p.s, r: p.r, phi_s: p.phi_s, phi_r: p.phi_r,
         };
         let mut tap = Tap::monopole_dir(p.length / c, p.length, [1.0; 6], dir, "diffr");
@@ -536,7 +544,8 @@ fn append_one(
         let n = (dir[0] * dir[0] + dir[1] * dir[1] + dir[2] * dir[2]).sqrt();
         if n < 1e-12 { continue }
         dir = [dir[0] / n, dir[1] / n, dir[2] / n];
-        let geom = WedgeGeom { n: p.wedge_n, s: p.s, r: p.r, phi_s: p.phi_s, phi_r: p.phi_r };
+        let geom = WedgeGeom { n: p.wedge_n, s: p.s, r: p.r, phi_s: p.phi_s, phi_r: p.phi_r,
+                               sin2_beta0: p.sin2_beta0 };
         let mut tap = Tap::monopole_dir(p.length / c, p.length, [1.0; 6], dir, "diffr");
         let mut any = false;
         for b in 0..6 {
@@ -653,6 +662,43 @@ mod n10c_tests {
     /// 判据暂定 **2.5 dB**（回归护栏，**不是"达标"**），目标 **1 dB**。
     /// 要收紧就从这两处查：① `|U(v=0)|` 是否精确等于 0.5；② `|U|` 在高 `v` 是否
     /// 精确趋于 `1/(πv)`（本文档上方自检用 `v=6 → 0.0375` 与 `1/(πv)=0.053` 对过）。
+    /// ⛔ **结构判据（当前 FAIL，已标 ignore）**：刀刃正好落在视线上（`h=0`、`v=0`）时，
+    /// 阴影侧的总场必须精确等于 **0.5**（−6.02 dB）——这是 50 % 遮挡的解析结果，
+    /// **不依赖任何 oracle**，且对任何实现都成立。
+    ///
+    /// `[实测 2026-12-12]` 我们的实现给 **0.0380**（−28.4 dB），差 22 dB；
+    /// 而 `h=0.01` 又跳到 0.5186（阴影侧本不该 >0.5）⇒ 影界处的过渡项处理有缺陷
+    /// （疑似 `cot_arg.abs()<1e-3` 的解析极限分支与 `transition_f` 在 `X→0` 的表现）。
+    ///
+    /// 修好后去掉 `#[ignore]`，并把 `knife_edge_matches_fresnel_oracle` 的容差收到 1 dB。
+    #[test]
+    #[ignore = "影界(h=0)未修：实测 0.038，应为 0.500（见 EVAL01 §31.3）"]
+    fn shadow_boundary_gives_half() {
+        let mut m = crate::geom::obj::MeshData::default();
+        for v in [[0.0, -6.0, -10.0], [0.0, 6.0, -10.0], [0.0, 6.0, 0.0], [0.0, -6.0, 0.0]] {
+            m.verts.push(v)
+        }
+        m.faces = vec![[0, 1, 2], [0, 2, 3]];
+        m.mats = vec!["s".into(); 2];
+        m.patches = vec![0, 0];
+        let e = crate::geom::edges::extract_edges(&m, 20.0);
+        let occ = crate::geom::bvh::Occluder::new(&m);
+        let ps = crate::geom::edges::diffraction_paths_checked(
+            &occ, &e, [-3.0, 0.0, 0.0], [3.0, 0.0, 0.0], 0.0, &[], true, &|_| true);
+        let b = ps.iter().min_by(|a, b| a.excess.partial_cmp(&b.excess).unwrap()).unwrap();
+        let g = WedgeGeom { n: b.wedge_n, s: b.s, r: b.r, phi_s: b.phi_s, phi_r: b.phi_r,
+                            sin2_beta0: b.sin2_beta0 };
+        let mut worst: f64 = 0.0;
+        for fc in [125.0, 250.0, 500.0, 1000.0, 2000.0, 4000.0] {
+            let k = 2.0 * PI * fc / 343.0;
+            let (re, im) = g.diffracted_over_free(k);
+            let u = (re * re + im * im).sqrt();
+            worst = worst.max((u - 0.5).abs());
+            println!("  {fc:>6.0} Hz: |U| = {u:.4}（应 0.5000）");
+        }
+        assert!(worst < 0.02, "影界处 |U| 应 ≈0.5，最大偏差 {worst:.4}");
+    }
+
     /// ⭐ **通用不变性判据**：双面薄屏的衍射结果**必须与三角形绕序无关**。
     ///
     /// `[实测 bug 2026-12-12]` 原来楔形角度参考取 `t1 = cross(n1, dir)`，它随绕序翻转 ⇒
@@ -677,7 +723,8 @@ mod n10c_tests {
             let ps = crate::geom::edges::diffraction_paths_checked(
                 &occ, &e, [-3.0, 0.0, 0.0], [3.0, 0.0, 0.0], 0.001, &[], true, &|_| true);
             let b = ps.iter().min_by(|a, b| a.excess.partial_cmp(&b.excess).unwrap()).unwrap();
-            let g = WedgeGeom { n: b.wedge_n, s: b.s, r: b.r, phi_s: b.phi_s, phi_r: b.phi_r };
+            let g = WedgeGeom { n: b.wedge_n, s: b.s, r: b.r, phi_s: b.phi_s, phi_r: b.phi_r,
+                                sin2_beta0: b.sin2_beta0 };
             let k = 2.0 * PI * 1000.0 / 343.0;
             let (re, im) = g.diffracted_over_free(k);
             let u = (re * re + im * im).sqrt();

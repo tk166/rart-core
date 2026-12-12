@@ -184,6 +184,12 @@ pub struct DiffPath {
     /// 源/接收在垂直边平面内的方位角（弧度，`0..2π`，从 `t1` 起算）
     pub phi_s: f64,
     pub phi_r: f64,
+    /// `sin²β₀`：入射（或绕射）方向与棱的夹角余量，`β₀ = π/2` ⇒ 1。
+    ///
+    /// `[口径统一]` UTD 的 `L = s·r/(s+r)·sin²β₀`；斜入射（棱不垂直于射线）
+    /// 时若漏掉这一项，`L` 会偏大、`1/√L` 偏小 ⇒ 衍射被**低估**。
+    /// 这里取源侧与接收侧的较大者（保守：`L` 取大 ⇒ 不虚增能量）。
+    pub sin2_beta0: f64,
 }
 
 /// 在边上找 Fermat 点（`|P_s−Q| + |Q−P_r|` 最小）。沿直边该函数是凸的 ⇒ 三分搜索。
@@ -370,9 +376,18 @@ pub fn diffraction_paths_self(
             let a = dot(proj, t2).atan2(dot(proj, t1));
             if a < 0.0 { a + 2.0 * std::f64::consts::PI } else { a }
         };
+        // `sin²β₀`：与棱方向的夹角余量（两侧取较大者，避免虚增能量）
+        let sin2_of = |from: V3| -> f64 {
+            let d = sub(from, q);
+            let ln = norm(d).max(1e-12);
+            let c = dot(d, e.dir) / ln;
+            (1.0 - c * c).clamp(0.0, 1.0)
+        };
+        let sin2_beta0 = sin2_of(ps).max(sin2_of(pr));
         out.push(DiffPath {
             edge: i, point: q, s, r, length: s + r, excess,
             wedge_n: e.wedge_n, phi_s: ang(sub(ps, q)), phi_r: ang(sub(pr, q)),
+            sin2_beta0,
         });
     }
     out.sort_by(|a, b| a.excess.partial_cmp(&b.excess).unwrap());
