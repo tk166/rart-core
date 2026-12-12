@@ -23,6 +23,11 @@ pub fn edc(x: &[f64]) -> Vec<f64> {
     out
 }
 
+/// EDC 的 dB 序列（`10·log10(E/E0)`）。
+fn db_len(e: &[f64], e0: f64) -> Vec<f64> {
+    e.iter().map(|&v| 10.0 * (v / e0).max(1e-30).log10()).collect()
+}
+
 /// 在 EDC 上按 dB 门限 `[a, b]`（如 `-5, -35`）做**线性回归**，返回 `T60`（秒）。
 ///
 /// # 为什么必须是回归（而不是"取两个交点"）
@@ -50,6 +55,33 @@ pub fn t_from_edc(x: &[f64], fs: f64, band: (f64, f64)) -> f64 {
         let t = i as f64 / fs;
         n += 1;
         sx += t; sy += db; sxx += t * t; sxy += t * db;
+    }
+    // ⛔ **记录余量检查（2026-12-12 加，两道闸）**：区间必须**真的被记录覆盖且留有余量**。
+    //
+    // `[实测踩过]` 记录长度不足时（例：SRIRACHA 公开 h5 只有 **0.5 s**，而其 T60≈1.33 s），
+    // 上面"只取落在区间内的样本"会**照样拟合**，给出**偏短的有限值**而不是 NaN
+    // （125 Hz 量到 0.90 s，论文实测 1.33 s，**偏 −32 %**）。旧 python 实现与我们的实现
+    // 都中过这招，而且因为"数值看着合理"，一直被当成实测值在用。
+    //
+    // ⚠️ 只查"是否到达 `lo_db`"**不够**：截断/淡出会在末尾造一个**悬崖**，
+    // EDC 自己就会掉到 −100 dB 以下 ⇒ 那个判据恒为真。
+    // 真正的问题是**下门限交点离记录末端太近**，斜率被截断/淡出支配。
+    // ⇒ 判据：`t(下门限) ≤ 0.9 × 记录长度`（留 10 % 尾巴）。
+    let t_len = e.len() as f64 / fs;
+    // ⚠️ `db` 必须**只算一次**：早先把 `db_len()` 写进循环体内，成了 O(n²)
+    // （3.5 s @44.1 kHz ⇒ 2.4×10¹⁰ 次运算，直接卡死）。
+    let t_low = {
+        let d = db_len(&e, e0);
+        let mut hit = None;
+        for (i, &v) in d.iter().enumerate() {
+            if v <= lo_db { hit = Some(i as f64 / fs); break }
+        }
+        hit
+    };
+    if let Some(t) = t_low {
+        if t > 0.9 * t_len { return f64::NAN }
+    } else {
+        return f64::NAN
     }
     if n < 8 { return f64::NAN }
     let nf = n as f64;
@@ -254,6 +286,34 @@ fn band_biquad(fs: f64, center: f64, fraction: f64) -> (f64, f64, f64, f64, f64)
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// ⛔ **记录长度不足时必须返回 NaN，而不是"偏短的有限值"**。
+    ///
+    /// 构造 T60 = 1.33 s 的指数衰减，截断到 0.5 s（= SRIRACHA 公开 h5 的长度）：
+    /// - 截断版：EDC 只落到 `−60×0.5/1.33 ≈ −22.6 dB`，够不到 −35 dB ⇒ **必须 NaN**；
+    /// - 全长版（1.6 s）：应量回 ≈1.33 s。
+    ///
+    /// `[为什么这条重要]` 没有这道闸时，截断版会给出 **0.90 s**（偏 −32 %）而**不报错**，
+    /// 而它看起来完全"合理"——本仓库与旧 python 脚本都因此把偏差当成了实测。
+    #[test]
+    fn truncated_record_returns_nan_instead_of_biased_value() {
+        let fs = 48000.0;
+        let tau = 1.33 / 6.907755;             // T60 = 1.33 s
+        let mk = |len_s: f64| -> Vec<f64> {
+            let n = (len_s * fs) as usize;
+            (0..n).map(|i| {
+                let t = i as f64 / fs;
+                (-t / tau).exp() * (2.0 * std::f64::consts::PI * 1000.0 * t).sin()
+            }).collect()
+        };
+        let short = mk(0.5);
+        let long = mk(1.6);
+        let t_short = t30(&short, fs);
+        let t_long = t30(&long, fs);
+        println!("截断 0.5 s → T30 = {t_short}（应 NaN）；全长 1.6 s → T30 = {t_long:.3} s（应 ≈1.33）");
+        assert!(t_short.is_nan(), "记录不足时必须 NaN，得到 {t_short}");
+        assert!((t_long - 1.33).abs() < 0.08, "全长应量回 ≈1.33 s，得到 {t_long:.3}");
+    }
 
     /// **解析自测 2**：零相位滤波后，**指数衰减信号的 T30 不变**（拖尾不冒充衰减）。
     ///
