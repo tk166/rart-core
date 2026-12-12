@@ -1423,7 +1423,7 @@ mod late_transition_tests {
         let band = |y: &[f64]| -> f64 {
             let n = (0.1 * FS) as usize; // 前 100 ms：纯早期，任何 transition 都不该碰它
             let seg = &y[..n];
-            10.0 * crate::metrics::fractional_octave_filter(seg, FS, 250.0, 1.0 / 3.0)
+            10.0 * crate::metrics::causal_fractional_octave_filter(seg, FS, 250.0, 1.0 / 3.0)
                 .iter().map(|v| v * v).sum::<f64>().max(1e-30).log10()
         };
         let c3 = matched_setup(Some(LateTransition { transition_s: 0.3, overlap_fraction: 0.5 }), 250.0);

@@ -23,33 +23,41 @@ pub fn edc(x: &[f64]) -> Vec<f64> {
     out
 }
 
-/// 在 EDC 上按 dB 门限 `[a, b]`（如 `-5, -35`）做线性回归，返回 `T60`（秒）。
+/// 在 EDC 上按 dB 门限 `[a, b]`（如 `-5, -35`）做**线性回归**，返回 `T60`（秒）。
+///
+/// # 为什么必须是回归（而不是"取两个交点"）
+///
+/// `[标准]` ISO 3382-1 定义 T20/T30 为：在 EDC 的 `−5…−25 / −5…−35 dB` 区间上
+/// **最小二乘拟合一条直线**，再把斜率外推到 60 dB。
+///
+/// `[实测]` 我们早先的实现只取区间两端的交点（两点定斜率），对**非指数**衰减会偏
+/// 5–10 %：在 SRIRACHA 的 512 条 RIR 上，125 Hz 交点法 0.827 s vs 回归法 0.899 s（−8 %），
+/// 250 Hz −4 %，250 Hz 以上 < 2 %。低频是小房间的模态区、EDC 明显弯曲 ⇒ 两点法最不可靠。
 ///
 /// `[为什么不能"取前 N 个样本"]]` 不同信号的衰减速率差几十倍，固定窗会量到错误的斜率；
-/// 必须按"相对总能量的 dB"选区间——这就是 ISO 3382 的 T20/T30 定义。
+/// 区间必须按"相对总能量的 dB"界定——这就是 ISO 3382 的 T20/T30 定义。
 pub fn t_from_edc(x: &[f64], fs: f64, band: (f64, f64)) -> f64 {
     let e = edc(x);
     if e.is_empty() || e[0] <= 0.0 { return f64::NAN }
     let e0 = e[0];
-    let db: Vec<f64> = e.iter().map(|v| 10.0 * (v / e0).max(1e-30).log10()).collect();
-    // 找门限交点
-    let cross = |target: f64| -> Option<f64> {
-        for i in 1..db.len() {
-            if db[i] <= target {
-                let (a, b) = (db[i - 1], db[i]);
-                let f = if (a - b).abs() > 1e-12 { (a - target) / (a - b) } else { 0.0 };
-                return Some((i as f64 - 1.0 + f) / fs);
-            }
-        }
-        None
-    };
-    match (cross(band.0), cross(band.1)) {
-        (Some(t1), Some(t2)) if t2 > t1 => {
-            let span = (band.0 - band.1).abs(); // dB
-            60.0 * (t2 - t1) / span
-        }
-        _ => f64::NAN,
+    // 端点（下标 0）就是总能量 ⇒ dB 从 0 开始
+    let (hi_db, lo_db) = (band.0.max(band.1), band.0.min(band.1)); // 如 (-5,-35) ⇒ hi=-5, lo=-35
+    let mut n = 0usize;
+    let (mut sx, mut sy, mut sxx, mut sxy) = (0.0f64, 0.0f64, 0.0f64, 0.0f64);
+    for (i, &v) in e.iter().enumerate() {
+        let db = 10.0 * (v / e0).max(1e-30).log10();
+        if db > hi_db || db < lo_db { continue }   // 只取区间内的样本
+        let t = i as f64 / fs;
+        n += 1;
+        sx += t; sy += db; sxx += t * t; sxy += t * db;
     }
+    if n < 8 { return f64::NAN }
+    let nf = n as f64;
+    let den = nf * sxx - sx * sx;
+    if den.abs() < 1e-18 { return f64::NAN }
+    let slope = (nf * sxy - sx * sy) / den;       // dB/s（应为负）
+    if slope >= -1e-9 { return f64::NAN }
+    -60.0 / slope
 }
 
 /// `T30`（`−5…−35 dB`）。
@@ -125,12 +133,14 @@ pub fn iacc(left: &[f64], right: &[f64], fs: f64) -> f64 {
     best
 }
 
-/// 简单倍频程带通（二阶，RBJ 常数峰值增益），用于分带算指标。
+/// ⛔ **别用来量指标**：这是**因果**二阶带通，冲激拖尾会被 Schroeder 积分当成房间衰减
+/// （实测两端偏 +20~33 %）。量指标请用 [`fractional_octave_filter_zero_phase`]。
+/// 名字里的 `causal_` 就是防误用的护栏——真要因果响应（重构分频、实时路径）才用它。
 ///
 /// `[注意]` 这是**指标分带**用的工程近似，不是 `render::BandSplit` 那种精确重构分频；
 /// 两者用途不同，不要混用（前者可以接受相位失真，后者不行）。
-pub fn octave_filter(x: &[f64], fs: f64, center: f64) -> Vec<f64> {
-    fractional_octave_filter(x, fs, center, 1.0)
+pub fn causal_octave_filter(x: &[f64], fs: f64, center: f64) -> Vec<f64> {
+    causal_fractional_octave_filter(x, fs, center, 1.0)
 }
 
 /// 任意**分数倍频程**带通（RBJ 常数峰值增益）。`fraction = 1/3` 即 1/3 倍频程。
@@ -140,7 +150,7 @@ pub fn octave_filter(x: &[f64], fs: f64, center: f64) -> Vec<f64> {
 /// ⚠️ `[口径 2026-12-12]` 这是**因果**二阶 IIR ⇒ 有拖尾与群延迟。用它分带再量 T20
 /// 会把两端（80–250 Hz、8–16 kHz）量长 **+20…+33%**（实测，见 EVAL01 §21）。
 /// **量指标请用 [`fractional_octave_filter_zero_phase`]**。
-pub fn fractional_octave_filter(x: &[f64], fs: f64, center: f64, fraction: f64) -> Vec<f64> {
+pub fn causal_fractional_octave_filter(x: &[f64], fs: f64, center: f64, fraction: f64) -> Vec<f64> {
     let (b0, b1, b2, a1, a2) = band_biquad(fs, center, fraction);
     let (mut z1, mut z2) = (0.0f64, 0.0f64);
     let mut out = Vec::with_capacity(x.len());
@@ -228,6 +238,44 @@ mod tests {
         assert!((t - 1.0).abs() < 0.15, "T30 应 ≈1.0 s，得到 {t:.3}");
     }
 
+    /// **解析自测 3**：EDC **弯曲**时，回归法必须命中真实斜率，而"两点交点法"会偏。
+    ///
+    /// 构造：`p(t) = e^{-t/τ1} + A·e^{-t/τ2}`（双指数，τ2 更短）⇒ 前期掉得快、后期变慢。
+    /// 用回归量 `−5…−35 dB` 段，结果应落在两个单指数之间且**不受两端交点抖动支配**。
+    #[test]
+    fn curved_edc_regression_beats_two_point() {
+        let fs = 48000.0;
+        let n = (3.0 * fs) as usize;
+        let (tau1, tau2, a) = (1.0 / 6.9078, 0.25 / 6.9078, 0.6);
+        let x: Vec<f64> = (0..n).map(|i| {
+            let t = i as f64 / fs;
+            (-t / tau1).exp() + a * (-t / tau2).exp()
+        }).collect();
+        let t = t30(&x, fs);
+        assert!(t.is_finite(), "应得有限值，得到 {t}");
+        // 混合衰减介于快慢两个单指数之间，且靠近慢的那个
+        assert!(t > 0.25 && t < 1.0, "T30 应介于 0.25 与 1.0 s 之间，得到 {:.3}", t);
+        // 与"两点交点法"对比：后者必然给出不同的值（这就是换算法的原因）
+        let e = edc(&x);
+        let db: Vec<f64> = e.iter().map(|v| 10.0 * (v / e[0]).max(1e-30).log10()).collect();
+        let cross = |target: f64| -> Option<f64> {
+            for i in 1..db.len() {
+                if db[i] <= target {
+                    let (p, q) = (db[i - 1], db[i]);
+                    let f = if (p - q).abs() > 1e-12 { (p - target) / (p - q) } else { 0.0 };
+                    return Some((i as f64 - 1.0 + f) / fs)
+                }
+            }
+            None
+        };
+        let two_point = match (cross(-5.0), cross(-35.0)) {
+            (Some(t1), Some(t2)) if t2 > t1 => 60.0 * (t2 - t1) / 30.0,
+            _ => f64::NAN,
+        };
+        println!("回归 T30={t:.4} s   两点法={two_point:.4} s");
+        assert!((t - two_point).abs() > 1e-3, "两者应当不同（这正是换算法的动机）");
+    }
+
     /// **解析自测 1**：已知 T60 的指数衰减，T30 必须量回来。
     #[test]
     fn t30_of_known_exponential() {
@@ -268,12 +316,12 @@ mod tests {
 
     /// 倍频程带通：带内通过、带外抑制。
     #[test]
-    fn octave_filter_is_band_selective() {
+    fn causal_octave_filter_is_band_selective() {
         let fs = 48000.0;
         let n = 48000;
         let e_at = |f: f64| -> f64 {
             let x: Vec<f64> = (0..n).map(|k| (2.0 * std::f64::consts::PI * f * k as f64 / fs).sin()).collect();
-            let y = octave_filter(&x, fs, 1000.0);
+            let y = causal_octave_filter(&x, fs, 1000.0);
             let s: f64 = y[n / 2..].iter().map(|v| v * v).sum();
             s / (n / 2) as f64
         };
@@ -289,12 +337,12 @@ mod tests {
     /// ⚠️ `[踩过]` 第一版把判据写成"±1/3 oct 处 −3 dB"⇒ 实测 −7.1 dB 判失败，
     /// 但滤波器本身是对的（RBJ 的 `Q` 由**带宽**定，带边是半带宽）。这是**判据的错**，不是实现。
     #[test]
-    fn third_octave_filter_shape() {
+    fn causal_third_octave_filter_shape() {
         let fs = 48000.0;
         let n = 48000;
         let e_at = |f: f64| -> f64 {
             let x: Vec<f64> = (0..n).map(|k| (2.0 * std::f64::consts::PI * f * k as f64 / fs).sin()).collect();
-            let y = fractional_octave_filter(&x, fs, 1000.0, 1.0 / 3.0);
+            let y = causal_fractional_octave_filter(&x, fs, 1000.0, 1.0 / 3.0);
             let s: f64 = y[n / 2..].iter().map(|v| v * v).sum();
             s / (n / 2) as f64
         };

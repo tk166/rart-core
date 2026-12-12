@@ -522,7 +522,7 @@ mod tests {
         let mut worst = 0.0f64;
         for &fc in &[80.0f64, 125.0, 250.0, 500.0, 1000.0, 2000.0, 4000.0, 8000.0] {
             let e = |y: &[f64]| -> f64 {
-                10.0 * metrics::fractional_octave_filter(y, FS, fc, 1.0 / 3.0)
+                10.0 * metrics::causal_fractional_octave_filter(y, FS, fc, 1.0 / 3.0)
                     .iter().map(|v| v * v).sum::<f64>().max(1e-30).log10()
             };
             let (d0, d1) = (e(&sa) - e(&x), e(&sb) - e(&x));
