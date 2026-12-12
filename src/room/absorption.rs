@@ -85,6 +85,34 @@ pub struct Absorber {
     /// `scatter[mat][band]`：散射系数 `s`（ISO 17497，定义"被漫反射的**反射**能量比例"）。
     /// 缺省全 0（= 纯镜面，与档 1 之前行为一致）。
     pub scatter: Vec<[f64; N_BANDS]>,
+    /// **逐角度实测 α 表**（可选）：`angle_alpha[mat] = Some(vec![(30°, [α;6]), (45°, …), (60°, …)])`，
+    /// 角度按升序。有它就**直接插值**，不再走 `ζ` 反解那条路。
+    ///
+    /// `[为什么需要]` BRAS 对场景 1–7 的材料给了**按入射角分别测量**的 `α`
+    /// （`mat_RockFonSonarG_{30,45,60}deg.csv`、`mat_MDF12mm_structured_{30,45,60}deg.csv`）。
+    /// 实测：多孔吸声体加硬背衬的 `α` **随入射角升高**（30°→60°：4 kHz 0.855→0.976），
+    /// 而点反应阻抗模型 `α(θ)=1−|(ζcosθ−1)/(ζcosθ+1)|²` 在掠射时把 `α` 往 0 拉（方向相反）。
+    /// 后果（`EVAL05 §2.3`）：RS1 absorbing 的 `|R|` 比实测高 3.3–5.7 dB，而**官方逐角度表**能解释实测。
+    pub angle_alpha: Vec<Option<Vec<(f64, [f64; N_BANDS])>>>,
+}
+
+/// 在**逐角度实测表**里插值（角度线性，两端 clamp）。
+///
+/// `table` 必须按角度升序；空表返回 `None`。
+pub fn interp_angle_alpha(table: &[(f64, [f64; N_BANDS])], theta_deg: f64, band: usize) -> Option<f64> {
+    let n = table.len();
+    if n == 0 { return None }
+    if theta_deg <= table[0].0 { return Some(table[0].1[band]) }
+    if theta_deg >= table[n - 1].0 { return Some(table[n - 1].1[band]) }
+    for i in 0..n - 1 {
+        let (t0, a0) = table[i];
+        let (t1, a1) = table[i + 1];
+        if theta_deg >= t0 && theta_deg <= t1 {
+            let w = if (t1 - t0).abs() < 1e-12 { 0.0 } else { (theta_deg - t0) / (t1 - t0) };
+            return Some(a0[band] * (1.0 - w) + a1[band] * w);
+        }
+    }
+    Some(table[n - 1].1[band])
 }
 
 /// 局部反应表面的单角度吸收：`R(θ) = (ζcosθ − 1)/(ζcosθ + 1)`。
@@ -136,7 +164,22 @@ impl Absorber {
             row.map(|a| BandImpedance { zeta: fit_zeta(a), alpha_rand: a })
         }).collect();
         let scatter = vec![[0.0f64; N_BANDS]; names.len()];
-        Self { names, alpha, zeta, scatter }
+        let angle_alpha = vec![None; names.len()];
+        Self { names, alpha, zeta, scatter, angle_alpha }
+    }
+
+    /// 设置某个材质的**逐角度实测 α 表**（按角度升序）。名字不存在时返回 `false`。
+    pub fn set_angle_table(&mut self, name: &str, table: Vec<(f64, [f64; N_BANDS])>) -> bool {
+        let Some(i) = self.names.iter().position(|n| n == name) else { return false };
+        let mut t = table;
+        t.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
+        self.angle_alpha[i] = if t.is_empty() { None } else { Some(t) };
+        true
+    }
+
+    /// 该材质是否用上了逐角度表（进报告，防“以为什么都没改”）。
+    pub fn has_angle_table(&self, mat: Option<usize>) -> bool {
+        mat.map(|m| self.angle_alpha.get(m).map(|t| t.is_some()).unwrap_or(false)).unwrap_or(false)
     }
 
     /// 带散射系数（与 `names` 等长；缺的按 0 处理）。
@@ -164,6 +207,12 @@ impl Absorber {
     /// 未匹配材质 ⇒ 返回 `α_rand = 0`（全反射）；超上界 ⇒ 退回 `α_rand`。
     pub fn alpha_banded(&self, mat: Option<usize>, band: usize, incidence: f64) -> f64 {
         let Some(mi) = mat else { return 0.0 };
+        // `[口径]` **逐角度实测表优先**：有实测就不要再让物理模型去“修正”它。
+        if let Some(Some(table)) = self.angle_alpha.get(mi) {
+            if let Some(a) = interp_angle_alpha(table, incidence.to_degrees(), band) {
+                return a.clamp(0.0, 1.0);
+            }
+        }
         let bi = &self.zeta[mi][band];
         let th = incidence.clamp(0.0, MAX_INCIDENCE);
         match bi.zeta {
@@ -241,6 +290,54 @@ mod tests {
             worst = worst.max(e);
             println!("α_rand {a:.2} → ζ {z:8.2} → 回代 {back:.5}（差 {:.1e}）", e);
             assert!(e < 2e-3, "α_rand={a} 回代 {back} 差 {e:.2e}");
+        }
+    }
+
+    /// **逐角度实测表优先**：插值/端点 clamp，且**不再**被 `ζ` 模型“修正”。
+    ///
+    /// `[为什么钉死]` BRAS 的 `mat_*_{30,45,60}deg.csv` 是**按入射角实测**的 α；
+    /// 多孔吸声体加硬背衬的 α 随角度**升高**（30°→60°：4 kHz 0.855→0.976），
+    /// 而点反应阻抗模型的 α 随角度**下降**（掠射→0）。方向相反 ⇒ 不能拿模型去“修”实测表。
+    /// 实测症状（`EVAL05 §2.3`）：RS1 absorbing 的 |R| 比实测高 3.3–5.7 dB。
+    #[test]
+    fn measured_angle_table_overrides_zeta_model() {
+        // 一个“随角度升高”的假材料：30°/45°/60° = 0.2/0.5/0.9
+        let mk = |a: f64| [a; N_BANDS];
+        let mut ab = Absorber::new(vec!["pad".into()], vec![[0.30; N_BANDS]]);
+        assert!(ab.set_angle_table("pad", vec![(60.0, mk(0.9)), (30.0, mk(0.2)), (45.0, mk(0.5))]),
+                "set_angle_table 应认名字（且自己排序）");
+        let d = |deg: f64| ab.alpha_banded(Some(0), 0, deg.to_radians());
+        assert!((d(30.0) - 0.2).abs() < 1e-12, "30° = {}", d(30.0));
+        assert!((d(37.5) - 0.35).abs() < 1e-12, "37.5° 应线性插值 = {}", d(37.5));
+        assert!((d(45.0) - 0.5).abs() < 1e-12);
+        assert!((d(52.5) - 0.7).abs() < 1e-12);
+        assert!((d(60.0) - 0.9).abs() < 1e-12);
+        // 两端 clamp（不外推）
+        assert!((d(0.0) - 0.2).abs() < 1e-12, "0° 应 clamp 到 30° = {}", d(0.0));
+        assert!((d(89.0) - 0.9).abs() < 1e-12, "89° 应 clamp 到 60° = {}", d(89.0));
+        // 关键：“随角度升高”这条实测关系必须被保留（ζ 模型会给相反的）
+        assert!(d(60.0) > d(30.0));
+        let zeta_only = alpha_at_angle(fit_zeta(0.30).unwrap(), 60f64.to_radians());
+        assert!(d(60.0) - zeta_only > 0.05, "实测表 {:.2} 与 ζ 模型 {:.2} 应明显不同", d(60.0), zeta_only);
+        assert!(ab.has_angle_table(Some(0)) && !ab.has_angle_table(Some(9)));
+        // 名字不存在时不得静默成功
+        assert!(!ab.set_angle_table("不存在的材质", vec![(30.0, mk(0.1))]));
+    }
+
+    /// 没有角度表的材质，行为**逐位不变**（房间路径 CR2/CR3/CR4 不被牵连）。
+    #[test]
+    fn materials_without_angle_table_are_unchanged() {
+        let a = Absorber::new(vec!["m".into()], vec![[0.25, 0.35, 0.45, 0.55, 0.65, 0.75]]);
+        for deg in [0f64, 15.0, 30.0, 45.0, 60.0, 75.0, 85.0] {
+            for b in 0..N_BANDS {
+                let x = a.alpha_banded(Some(0), b, deg.to_radians());
+                let want = {
+                    let bi = &a.zeta[0][b];
+                    let th = deg.to_radians().clamp(0.0, MAX_INCIDENCE);
+                    match bi.zeta { Some(z) => alpha_at_angle(z, th), None => bi.alpha_rand }
+                };
+                assert_eq!(x, want, "deg={deg} band={b}");
+            }
         }
     }
 
