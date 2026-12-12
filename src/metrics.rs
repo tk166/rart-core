@@ -136,18 +136,12 @@ pub fn octave_filter(x: &[f64], fs: f64, center: f64) -> Vec<f64> {
 /// 任意**分数倍频程**带通（RBJ 常数峰值增益）。`fraction = 1/3` 即 1/3 倍频程。
 ///
 /// `Q = 1/(2·sinh(ln2/2·BW))`：`BW=1` ⇒ `Q=√2`（与 1 倍频程口径一致）。
+///
+/// ⚠️ `[口径 2026-12-12]` 这是**因果**二阶 IIR ⇒ 有拖尾与群延迟。用它分带再量 T20
+/// 会把两端（80–250 Hz、8–16 kHz）量长 **+20…+33%**（实测，见 EVAL01 §21）。
+/// **量指标请用 [`fractional_octave_filter_zero_phase`]**。
 pub fn fractional_octave_filter(x: &[f64], fs: f64, center: f64, fraction: f64) -> Vec<f64> {
-    let q = 1.0 / (2.0 * (std::f64::consts::LN_2 / 2.0 * fraction).sinh());
-    let w0 = 2.0 * std::f64::consts::PI * center / fs;
-    let alpha = w0.sin() / (2.0 * q);
-    let (cw, sw) = (w0.cos(), w0.sin());
-    let b0 = alpha;
-    let b1 = 0.0;
-    let b2 = -alpha;
-    let a0 = 1.0 + alpha;
-    let a1 = -2.0 * cw;
-    let a2 = 1.0 - alpha;
-    let (b0, b1, b2, a1, a2) = (b0 / a0, b1 / a0, b2 / a0, a1 / a0, a2 / a0);
+    let (b0, b1, b2, a1, a2) = band_biquad(fs, center, fraction);
     let (mut z1, mut z2) = (0.0f64, 0.0f64);
     let mut out = Vec::with_capacity(x.len());
     for &v in x {
@@ -156,13 +150,83 @@ pub fn fractional_octave_filter(x: &[f64], fs: f64, center: f64, fraction: f64) 
         z2 = b2 * v - a2 * y;
         out.push(y);
     }
-    let _ = (b1, sw);
+    let _ = b1;
     out
+}
+
+/// **零相位**分数倍频程带通：同一 biquad 先正向、再反向各滤一次。
+///
+/// 这正是 `scipy.signal.filtfilt` / MATLAB `filtfilt` 的做法（前后向 = 相位抵消）。
+///
+/// # 为什么指标必须用它（不是"更精细"，而是"否则量错"）
+///
+/// `[实测]` 用因果版在官方 CR2 RIR 上量 T20：**80–250 Hz 偏高 +19…+24 %、
+/// 8–16 kHz 偏高 +13…+33 %**，而中频 315–5000 Hz 只差 1–2 %。
+/// 换成零相位后同一实现复现官方到 **±1.5 %（100 Hz–16 kHz）**。
+///
+/// 原因：因果二阶带通的**冲激拖尾**本身会衰减，被 Schroeder 积分当成"房间衰减"，
+/// 低频（Q≈4.3、拖尾最长）与高频（近 Nyquist）最明显。
+///
+/// # 边界处理
+///
+/// RIR 两端本来就是静音（直达声之前、衰减之后），所以不做 `filtfilt` 那种奇延拓填充，
+/// 首尾零初值即可；若将来用于**持续信号**，需要改加填充。
+pub fn fractional_octave_filter_zero_phase(x: &[f64], fs: f64, center: f64, fraction: f64) -> Vec<f64> {
+    let (b0, b1, b2, a1, a2) = band_biquad(fs, center, fraction);
+    let pass = |v: &[f64]| -> Vec<f64> {
+        let (mut z1, mut z2) = (0.0f64, 0.0f64);
+        let mut out = Vec::with_capacity(v.len());
+        for &s in v {
+            let y = b0 * s + z1;
+            z1 = z2 - a1 * y;
+            z2 = b2 * s - a2 * y;
+            out.push(y);
+        }
+        let _ = b1;
+        out
+    };
+    // 正向 → 反转 → 再正向 → 反转回来
+    let fwd = pass(x);
+    let mut rev: Vec<f64> = fwd.into_iter().rev().collect();
+    rev = pass(&rev);
+    rev.reverse();
+    rev
+}
+
+/// 二阶带通系数（RBJ，常数峰值增益），已归一到 `a0 = 1`。
+fn band_biquad(fs: f64, center: f64, fraction: f64) -> (f64, f64, f64, f64, f64) {
+    let q = 1.0 / (2.0 * (std::f64::consts::LN_2 / 2.0 * fraction).sinh());
+    let w0 = 2.0 * std::f64::consts::PI * center / fs;
+    let alpha = w0.sin() / (2.0 * q);
+    let cw = w0.cos();
+    let a0 = 1.0 + alpha;
+    (alpha / a0, 0.0, -alpha / a0, -2.0 * cw / a0, (1.0 - alpha) / a0)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// **解析自测 2**：零相位滤波后，**指数衰减信号的 T30 不变**（拖尾不冒充衰减）。
+    ///
+    /// 因果滤波会让拖尾抬高 EDC 尾部 ⇒ T30 变长；零相位不会。
+    #[test]
+    fn zero_phase_filter_preserves_decay_rate() {
+        let fs = 44100.0;
+        // 中心频率 1 kHz、T60 = 1.0 s 的衰减正弦
+        let n = (2.0 * fs) as usize;
+        let x: Vec<f64> = (0..n).map(|i| {
+            let t = i as f64 / fs;
+            (-6.9078 * t / 1.0).exp() * (2.0 * std::f64::consts::PI * 1000.0 * t).sin()
+        }).collect();
+        let y = fractional_octave_filter_zero_phase(&x, fs, 1000.0, 1.0 / 3.0);
+        // 掐掉首尾瞬态（滤波器的边界效应）
+        let a = (0.05 * fs) as usize;
+        let b = (1.2 * fs) as usize;
+        let t = t30(&y[a..b], fs);
+        assert!(t.is_finite(), "零相位滤波后 T30 应为有限值，得到 {t}");
+        assert!((t - 1.0).abs() < 0.15, "T30 应 ≈1.0 s，得到 {t:.3}");
+    }
 
     /// **解析自测 1**：已知 T60 的指数衰减，T30 必须量回来。
     #[test]
