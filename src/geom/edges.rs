@@ -193,6 +193,82 @@ pub struct DiffPath {
 }
 
 /// 在边上找 Fermat 点（`|P_s−Q| + |Q−P_r|` 最小）。沿直边该函数是凸的 ⇒ 三分搜索。
+/// **点 `p` 是否落在“别的面”上**（判 `junction edge` 用）。
+///
+/// 返回 `Some(三角形号)`：`p` 在某个三角形内部/边界上（法向距离 ≤ `tol`），
+/// 且该三角形**不属于** `skip`（棱自己的两个面）。
+fn point_on_other_face(
+    mesh: &MeshData, p: V3, tol: f64, skip: (usize, usize), own_planes: &[(V3, f64)],
+) -> Option<usize> {
+    let n = mesh.num_triangles();
+    for t in 0..n {
+        if t == skip.0 || t == skip.1 { continue }
+        let [a, b, c] = mesh.tri(t);
+        let e1 = sub(b, a);
+        let e2 = sub(c, a);
+        let nn = cross(e1, e2);
+        let nl = norm(nn);
+        if nl <= 1e-12 { continue }
+        let nn = mul(nn, 1.0 / nl);
+        // ⚠️ `[踩过 2026-12-14]` **与棱自身相邻面共面的三角形必须排除**：一张平面常被拆成多个三角，
+        //    棱上的点会同时落在"同一张面的另一半"上。不排除就会把合法的顶棱判成 junction
+        //    （实测 RS6：LS2_MP3 / LS3_MP2 的首达从 17.2 变成 20.75 ms，**错 3.5 ms**）。
+        let off = dot(nn, a);
+        if own_planes.iter().any(|(pn, po)| dot(nn, *pn).abs() > 1.0 - 1e-6 && (off - *po).abs() < tol * 10.0) {
+            continue
+        }
+        // 面外？用**面内切向**距离判“在面上”，而不是法向距离 + 重心（更稳）
+        let d = dot(sub(p, a), nn);
+        if d.abs() > tol { continue }
+        let pp = sub(p, mul(nn, d));              // 投到该平面上
+        let a1 = norm(cross(sub(b, pp), sub(c, pp))) * 0.5;
+        let a2 = norm(cross(sub(c, pp), sub(a, pp))) * 0.5;
+        let a3 = norm(cross(sub(a, pp), sub(b, pp))) * 0.5;
+        let area = nl * 0.5;
+        let slack = tol * (norm(e1) + norm(e2)) * 0.5;
+        if a1 + a2 + a3 <= area + slack { return Some(t) }
+    }
+    None
+}
+
+/// 这条棱的衍射点 `q` 是否**压在别的面上**（`junction edge`）。
+///
+/// # 为什么必须排除（`[实测 RS5，2026-12-14]`）
+///
+/// BRAS RS5 的隔板**立在地板上**：屏底边 `z = 0` 与硬地板 `z = 0` 完全重合。
+/// 若把它当成自由棱，会得到一条 `q = (5.4875, 2.985, 0.000)` 的“衍射”路径——
+/// 而那里**声影边界根本不存在**（地板与屏是连续表面），物理上该用零场。
+///
+/// 实测后果（RS5 LS1_MP1，相对自由场）：
+/// | | 125 | 500 | 1k | 2k |
+/// |---|---|---|---|---|
+/// | 实测 | −8.0 | −17.5 | −19.1 | −21.5 |
+/// | 经典刀口（单棱）| −10.8 | −14.7 | −17.3 | −20.1 |
+/// | 我们（含屏底边 + 侧棱）| −2.6 | −12.5 | −13.1 | −19.7 |
+///
+/// ⇒ 单棱本来就在已知的 rigid/soft 物理差异内（0.43–2.30 dB），**多出来的是这条假棱**。
+///
+/// # 判据（结构性，不依赖任何实测）
+/// 棱的 `q` 落在别的三角形上 ⇒ 不是自由棱 ⇒ 该路径不计入。
+/// 注意只查 **`q` 一点**（不是整条棱）：这是最小干预——只要真正的衍射点不在别的面上，
+/// 这条棱就保留（保守，宁可多留不可错删）。
+fn is_junction_at(mesh: &MeshData, e: &Edge, q: V3, tol: f64) -> bool {
+    let skip = if e.boundary { (e.t1, e.t1) } else { (e.t1, e.t2) };
+    // 相邻面所在的平面（用于排除"同一张面上的另一半三角"，见 `point_on_other_face` 里的注释）
+    let mut own: Vec<(V3, f64)> = Vec::new();
+    let ntri = mesh.num_triangles();
+    for &t in [e.t1, e.t2].iter() {
+        if t >= ntri || (e.boundary && t != e.t1) { continue }
+        let [a, b, c] = mesh.tri(t);
+        let nn = cross(sub(b, a), sub(c, a));
+        let nl = norm(nn);
+        if nl <= 1e-12 { continue }
+        let nn = mul(nn, 1.0 / nl);
+        own.push((nn, dot(nn, a)));
+    }
+    point_on_other_face(mesh, q, tol, skip, &own).is_some()
+}
+
 fn fermat_point(e: &Edge, ps: V3, pr: V3) -> V3 {
     let f = |t: f64| -> f64 {
         let q = add(e.a, mul(e.dir, t));
@@ -339,6 +415,8 @@ pub fn diffraction_paths_self(
         if excess < min_excess { continue }
         // 两段都要通（跳过这条边自己的两个面：它们与 Q 共面，必然"自交"）
         let skip = if e.boundary { Some((e.t1, e.t1)) } else { Some((e.t1, e.t2)) };
+        // ⛔ **junction edge**：衍射点压在别的面上（如立在地板上的隔板底边）⇒ 没有声影边界，不计入。
+        if is_junction_at(mesh, e, q, 1e-3) { continue }
         if !check(q) { continue }
         // 可见性：`exclude`（外部指定）∪ `self_faces`（本物件自身，不该挡自己的棱）
         let vis_ex: Vec<u32> = if self_faces.is_empty() {
@@ -392,6 +470,98 @@ pub fn diffraction_paths_self(
     }
     out.sort_by(|a, b| a.excess.partial_cmp(&b.excess).unwrap());
     out
+}
+
+/// **junction edge 判据（两向）**：立在地板上的隔板，底边不该出衍射路径；
+/// 同一块隔板**悬空**时，底边必须出——否则说明我们只是"把棱禁了"，而不是"认出了 junction"。
+#[cfg(test)]
+mod junction_tests {
+    use super::*;
+    use crate::geom::obj::MeshData;
+
+    fn plate(x: f64, y0: f64, y1: f64, z0: f64, z1: f64) -> MeshData {
+        let mut m = MeshData::default();
+        m.verts.push([x, y0, z0]);
+        m.verts.push([x, y1, z0]);
+        m.verts.push([x, y1, z1]);
+        m.verts.push([x, y0, z1]);
+        m.faces.push([0, 1, 2]);
+        m.faces.push([0, 2, 3]);
+        m.mats = vec!["p".into(); 2];
+        m.patches = vec![0, 0];
+        m
+    }
+
+    fn floor(w: f64) -> MeshData {
+        let mut m = MeshData::default();
+        m.verts.push([-w, -w, 0.0]);
+        m.verts.push([w, -w, 0.0]);
+        m.verts.push([w, w, 0.0]);
+        m.verts.push([-w, w, 0.0]);
+        m.faces.push([0, 1, 2]);
+        m.faces.push([0, 2, 3]);
+        m.mats = vec!["f".into(); 2];
+        m.patches = vec![1, 1];
+        m
+    }
+
+    fn merge(a: MeshData, b: MeshData) -> MeshData {
+        let mut m = a;
+        let off = m.verts.len() as u32;
+        m.verts.extend(b.verts);
+        for f in b.faces {
+            m.faces.push([f[0] + off, f[1] + off, f[2] + off]);
+        }
+        m.mats.extend(b.mats);
+        m.patches.extend(b.patches);
+        m
+    }
+
+    /// 源/收都在屏的一侧、视线穿过屏 ⇒ 首达只能是绕顶棱（或屏底檐）。
+    const SRC: [f64; 3] = [2.0, 0.0, 1.2];
+    const RCV: [f64; 3] = [8.0, 0.0, 1.2];
+
+    /// 隔板**立在地板上**（屏底 z=0 与地板 z=0 重合）：底边是 junction ⇒ 不得给出路径。
+    #[test]
+    fn screen_standing_on_floor_has_no_bottom_edge_path() {
+        let m = merge(floor(40.0), plate(5.0, -1.5, 1.5, 0.0, 2.0));
+        let occ = crate::geom::bvh::Occluder::new(&m);
+        let ed = extract_edges(&m, 20.0);
+        let paths = diffraction_paths_checked(&occ, &ed, SRC, RCV, 0.001, &[], true, &|_| true);
+        // ⚠️ 只看**屏底边那一段**（x≈5、|y|≤1.5、z≈0）。
+        //    地板自身的边界棱（y=±40）也落在 z=0 上，但那是**真实**的有限地板边缘，
+        //    且 excess 74 m ⇒ 早已在 IR 窗口之外，与本判据无关。
+        let on_floor: Vec<_> = paths.iter()
+            .filter(|p| p.point[2].abs() < 1e-6
+                     && (p.point[0] - 5.0).abs() < 1e-3
+                     && p.point[1].abs() <= 1.5 + 1e-6)
+            .collect();
+        println!("路径 {}（其中落在地板面上 {} 条）", paths.len(), on_floor.len());
+        for p in &paths {
+            println!("   t={:7.3} ms excess={:.3} q=({:.2},{:.2},{:.2})",
+                     p.length / 343.0 * 1e3, p.excess, p.point[0], p.point[1], p.point[2]);
+        }
+        assert!(on_floor.is_empty(),
+                "屏底边（与地板重合）不该产生衍射路径，实际 {} 条", on_floor.len());
+        assert!(paths.iter().any(|p| (p.point[2] - 2.0).abs() < 1e-6), "顶棱路径必须仍在");
+    }
+
+    /// 同一块屏**悬空**（底边 z=0.5）⇒ 底边必须出路径。
+    /// 若这条失败，说明 `is_junction_at` 把正常棱也误杀了。
+    #[test]
+    fn floating_screen_keeps_bottom_edge_path() {
+        let m = plate(5.0, -1.5, 1.5, 0.5, 2.0);   // 只有屏，没有地板
+        let occ = crate::geom::bvh::Occluder::new(&m);
+        let ed = extract_edges(&m, 20.0);
+        let paths = diffraction_paths_checked(&occ, &ed, SRC, RCV, 0.001, &[], true, &|_| true);
+        println!("悬空屏：{} 条路径", paths.len());
+        for p in &paths {
+            println!("   t={:7.3} ms excess={:.3} q=({:.2},{:.2},{:.2})",
+                     p.length / 343.0 * 1e3, p.excess, p.point[0], p.point[1], p.point[2]);
+        }
+        assert!(paths.iter().any(|p| (p.point[2] - 0.5).abs() < 1e-6),
+                "悬空屏的底边必须给出路径（否则是误杀）");
+    }
 }
 
 #[cfg(test)]
