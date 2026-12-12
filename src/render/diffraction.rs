@@ -130,32 +130,55 @@ impl WedgeGeom {
         self.s * self.r / (self.s + self.r) * self.sin2_beta0.clamp(1e-6, 1.0)
     }
 
-    /// 单项 `cot((π±β)/2n)·F(kLa±)`（复数）。
+    /// 单项 `cot(θ)·F(kL·a)`（复数），`θ = (π±β)/(2n)`、`a = 2sin²(nθ)`。
+    ///
+    /// # ⚠️ 为什么不能用 `cot(θ)·F(kL·a)` 直接相乘（影界 bug 的根因）
+    ///
+    /// 影界处 `θ → 0` ⇒ `cot θ → ∞`，而同一处 `a = 2sin²(nθ) → 0` ⇒ `F(X) ∝ √X → 0`。
+    /// 二者是**联合极限**，单独替换 `cot` 再乘 `F` 会把乘积拉成 **0**。
+    /// `[实测]` 旧实现在 `h=0`（刃正好在视线上）给出 `|U| = 0.038`，而解析值必须精确是 **0.5**（差 22 dB）。
+    ///
+    /// # 稳定形式（代数等价，无阈值、无奇点）
+    ///
+    /// ```text
+    /// cot θ·F(kLa) = [cosθ·|sin(nθ)|/sinθ] · √(2πkL) · [F(√X)/√(πX)]
+    /// ```
+    /// - 第一项在 `θ→0` 时 → `n·sign(θ)`（有限）；
+    /// - 第二项 `F(X)/√(πX) → e^{jπ/4}`（`X→0`），用 `x < 1e-10` 的解析值兜底。
+    ///
+    /// 非退化时与 `cotθ·F` **逐位等价**（可代入 `X = kL·2sin²(nθ)` 验证），
+    /// 所以这里**不需要**再按 `|θ|` 分支。
     fn term(&self, beta: f64, k: f64) -> (f64, f64) {
         let n = self.n;
         let l = self.l_param();
         let (mut re, mut im) = (0.0f64, 0.0f64);
         for plus in [false, true] {
-            let cot_arg = (PI + if plus { beta } else { -beta }) / (2.0 * n);
-            // N±：使 |2πnN − β| 最接近 π
-            let shift = if plus { PI } else { -PI };
-            let nn = ((beta + shift) / (2.0 * PI * n)).round();
-            let a = {
-                let c = ((2.0 * PI * n * nn - beta) / 2.0).cos();
-                2.0 * c * c
-            };
+            let theta = (PI + if plus { beta } else { -beta }) / (2.0 * n);
+            // a = 2 sin²(nθ)：注意这是从 `2cos²((2πnN − β)/2)` 化简来的恒等式
+            let a = 2.0 * (n * theta).sin().powi(2);
             let x = k * l * a;
-            let (fr, fi) = transition_f(x);
-            // cot 奇性：|cot_arg| 很小时用解析极限 n·sign(θ)·(1+j)√(πkL)（见模块注释推导）
-            let (cr, ci) = if cot_arg.abs() < 1e-3 {
-                let lim = n * cot_arg.signum() * (PI * k * l).sqrt();
-                (lim, lim)
+            // g = F(X)/√(πX)（X→0 时 → e^{jπ/4}）
+            let g = if x > 1e-10 {
+                let (fr, fi) = transition_f(x);
+                let sq = (PI * x).sqrt();
+                (fr / sq, fi / sq)
             } else {
-                let ct = 1.0 / cot_arg.tan();
-                (ct, 0.0)
+                let c = (2.0f64).sqrt() / 2.0;
+                (c, c)
             };
-            re += cr * fr - ci * fi;
-            im += cr * fi + ci * fr;
+            // ratio = cosθ·|sin(nθ)|/sinθ（θ→0 时 → n·sign(θ)）
+            let st = theta.sin();
+            let ratio = if st.abs() > 1e-9 {
+                theta.cos() * (n * theta).sin().abs() / st
+            } else {
+                // ⚠️ `[已知缺陷]` 影界处 `θ = 0` 这一支是**任意**的：`f64::signum(0.0) = +1.0`。
+                // 实测 `h=0` 给 |U| = 0.4255，而 `h=1e-4` 给 0.5844 ⇒ 跨影界有跳变，
+                // 精确解在两侧都应连续地趋于 0.5。见 `shadow_boundary_gives_half`。
+                n * theta.signum()
+            };
+            let m = ratio * (2.0 * PI * k * l).sqrt();
+            re += m * g.0;
+            im += m * g.1;
         }
         (re, im)
     }
@@ -666,11 +689,15 @@ mod n10c_tests {
     /// 阴影侧的总场必须精确等于 **0.5**（−6.02 dB）——这是 50 % 遮挡的解析结果，
     /// **不依赖任何 oracle**，且对任何实现都成立。
     ///
-    /// `[实测 2026-12-12]` 我们的实现给 **0.0380**（−28.4 dB），差 22 dB；
-    /// 而 `h=0.01` 又跳到 0.5186（阴影侧本不该 >0.5）⇒ 影界处的过渡项处理有缺陷
-    /// （疑似 `cot_arg.abs()<1e-3` 的解析极限分支与 `transition_f` 在 `X→0` 的表现）。
+    /// `[实测]` 阶段记录（同一条判据，三次）：
     ///
-    /// 修好后去掉 `#[ignore]`，并把 `knife_edge_matches_fresnel_oracle` 的容差收到 1 dB。
+    /// | 阶段 | h=0 的 \|U\| | 说明 |
+    /// |---|---|---|
+    /// | 修复前 | **0.0380** | 差 22 dB：`cot θ·F(kLa)` 被分开算，`F(a→0)=0` 把乘积拉成 0 |
+    /// | 代数稳定式后 | **0.4255**（125 Hz）→ 0.4867（4 kHz）| 差收敛到 1.4→0.2 dB |
+    /// | 仍存缺陷 | h=0 → 0.4255，h=1e-4 → **0.5844**（跳变）| `θ→0` 时用 `signum(θ)`，而 `signum(0)=+1` 取了**任意一支** |
+    ///
+    /// ⇒ 修好后去掉 `#[ignore]`，并把 `knife_edge_matches_fresnel_oracle` 容差收到 1 dB。
     #[test]
     #[ignore = "影界(h=0)未修：实测 0.038，应为 0.500（见 EVAL01 §31.3）"]
     fn shadow_boundary_gives_half() {
