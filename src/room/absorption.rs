@@ -283,6 +283,7 @@ mod tests {
             delay: 0.005, direction: [1.0, 0.0, 0.0], spread_gain: 0.5, image_gain: 0.5,
             d1: 1.0, d2: 1.0, point: [0.0; 3], group: 0,
             incidence, material: material.to_string(),
+            ..Default::default()
         };
         let normal = ab.reflect(&mk("Patch_3_Mat_absorber", 0.0));
         let grazing = ab.reflect(&mk("absorber", 75f64.to_radians()));
@@ -318,6 +319,7 @@ mod energy_split {
                         d1: 1.0, d2: 1.0, point: [0.0; 3], group: 0,
                         incidence: deg.to_radians(),
                         material: ab.names[m].clone(),
+            ..Default::default()
                     };
                     let r = ab.reflect(&tap);
                     let a = ab.alpha_banded(Some(m), b, tap.incidence);
@@ -339,6 +341,7 @@ mod energy_split {
             delay: 0.0, direction: [1.0, 0.0, 0.0], spread_gain: 1.0, image_gain: 1.0,
             d1: 1.0, d2: 1.0, point: [0.0; 3], group: 0, incidence: 0.0,
             material: "x".into(),
+            ..Default::default()
         });
         // ⚠️ 不能拿 α_rand=0.30 当入射 0° 的 α：角度修正后 α(0°) = 0.205（那才是代码用的值）。
         let a0 = ab.alpha_banded(Some(0), 0, 0.0);

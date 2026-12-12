@@ -99,6 +99,40 @@ impl Bvh {
         id
     }
 
+    /// 与 [`Self::any_hit`] 相同，但额外**排除** `exclude` 里列出的三角形。
+    ///
+    /// `[为什么需要]` 用**镜像法**算"反射后再衍射"时，镜像点在反射面另一侧，
+    /// 镜像点→边缘的直线**必然穿过那个反射面** ⇒ 不排除就会被判"被遮挡"，
+    /// 整条复合路径被丢掉（EVAL01 §18.8 踩过）。`exclude` 就是"这些面是反射面，
+    /// 不是遮挡物"。
+    pub fn any_hit_ex(
+        &self, mesh: &MeshData, o: V3, d: V3, tmin: f64, tmax: f64,
+        skip: Option<(usize, usize)>, exclude: &[u32],
+    ) -> bool {
+        if self.nodes.is_empty() { return false }
+        let inv = [1.0 / d[0], 1.0 / d[1], 1.0 / d[2]];
+        let mut stack: Vec<u32> = Vec::with_capacity(64);
+        stack.push(0);
+        while let Some(ni) = stack.pop() {
+            let nd = &self.nodes[ni as usize];
+            if !slab(nd.bmin, nd.bmax, o, inv, tmin, tmax) { continue }
+            if nd.count > 0 {
+                for i in 0..nd.count {
+                    let t = self.tris[(nd.start + i) as usize] as usize;
+                    if let Some((a, b)) = skip { if t == a || t == b { continue } }
+                    if exclude.contains(&(t as u32)) { continue }
+                    if let Some(hit) = ray_tri(o, d, mesh.tri(t), tmin) {
+                        if hit <= tmax { return true }
+                    }
+                }
+            } else {
+                stack.push(nd.left);
+                stack.push(nd.right);
+            }
+        }
+        false
+    }
+
     /// 射线是否**命中**区间 `(tmin, tmax]` 内的任何三角形。
     ///
     /// `skip` 里给的两个三角形索引会被跳过（用于"该边自己的面"）。
@@ -186,6 +220,15 @@ impl<'a> Occluder<'a> {
     /// `early::first_order` 原来的 `nearest_hit(..., d1 − tol)` 语义（换 BVH 时不许改行为）。
     pub fn blocked_ray(&self, p: V3, d: V3, tmin: f64, tmax: f64, skip: Option<(usize, usize)>) -> bool {
         self.bvh.any_hit(self.mesh, p, d, tmin, tmax, skip)
+    }
+
+    /// 线段 `p → q` 是否被挡，**排除** `exclude` 里的三角形（反射面不作遮挡物）。
+    pub fn blocked_excluding(&self, p: V3, q: V3, skip: Option<(usize, usize)>, exclude: &[u32]) -> bool {
+        let d = [q[0] - p[0], q[1] - p[1], q[2] - p[2]];
+        let len = (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt();
+        if len < 1e-12 { return false }
+        let dn = [d[0] / len, d[1] / len, d[2] / len];
+        self.bvh.any_hit_ex(self.mesh, p, dn, 1e-6, len - 1e-6, skip, exclude)
     }
 
     pub fn blocked(&self, p: V3, q: V3, skip: Option<(usize, usize)>) -> bool {

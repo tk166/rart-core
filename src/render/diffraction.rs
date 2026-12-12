@@ -413,8 +413,64 @@ pub fn append_diffraction_taps_with(
     max_paths: usize,
     min_excess_m: f64,
 ) -> usize {
+    append_diffraction_taps_excluding(cfg, occ, edges, src, dst, c, max_paths, min_excess_m, &[])
+}
+
+/// 与 [`append_diffraction_taps_with`] 相同，但遮挡测试排除 `exclude` 里的三角形
+/// （用于"反射后再衍射"：镜像点位于反射面另一侧，见 `geom::edges::diffraction_paths_excluding`）。
+#[allow(clippy::too_many_arguments)]
+pub fn append_diffraction_taps_excluding(
+    cfg: &mut crate::render::EngineConfig,
+    occ: &crate::geom::bvh::Occluder<'_>,
+    edges: &[crate::geom::edges::Edge],
+    src: [f64; 3],
+    dst: [f64; 3],
+    c: f64,
+    max_paths: usize,
+    min_excess_m: f64,
+    exclude: &[u32],
+) -> usize {
+    append_diffraction_taps_full(cfg, occ, edges, src, dst, c, max_paths, min_excess_m, exclude, true)
+}
+
+/// 完整版：`require_shadow = false` 用于**镜像点**（跳过"受照区"门控），见
+/// [`crate::geom::edges::diffraction_paths_full`]。
+#[allow(clippy::too_many_arguments)]
+pub fn append_diffraction_taps_full(
+    cfg: &mut crate::render::EngineConfig,
+    occ: &crate::geom::bvh::Occluder<'_>,
+    edges: &[crate::geom::edges::Edge],
+    src: [f64; 3],
+    dst: [f64; 3],
+    c: f64,
+    max_paths: usize,
+    min_excess_m: f64,
+    exclude: &[u32],
+    require_shadow: bool,
+) -> usize {
+    append_diffraction_taps_checked(
+        cfg, occ, edges, src, dst, c, max_paths, min_excess_m, exclude, require_shadow, &|_| true)
+}
+
+/// 同 [`append_diffraction_taps_full`]，再带**逐条校验回调**（见
+/// [`crate::geom::edges::diffraction_paths_checked`]）。
+#[allow(clippy::too_many_arguments)]
+pub fn append_diffraction_taps_checked(
+    cfg: &mut crate::render::EngineConfig,
+    occ: &crate::geom::bvh::Occluder<'_>,
+    edges: &[crate::geom::edges::Edge],
+    src: [f64; 3],
+    dst: [f64; 3],
+    c: f64,
+    max_paths: usize,
+    min_excess_m: f64,
+    exclude: &[u32],
+    require_shadow: bool,
+    check: &dyn Fn([f64; 3]) -> bool,
+) -> usize {
     use crate::render::Tap;
-    let paths = crate::geom::edges::diffraction_paths_with(occ, edges, src, dst, min_excess_m);
+    let paths = crate::geom::edges::diffraction_paths_checked(
+        occ, edges, src, dst, min_excess_m, exclude, require_shadow, check);
     let centers = [125.0f64, 250.0, 500.0, 1000.0, 2000.0, 4000.0];
     let mut added = 0;
     for p in paths.iter().take(max_paths) {

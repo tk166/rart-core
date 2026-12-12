@@ -75,6 +75,23 @@ pub struct EarlyTap {
     /// 阶数（`path.len()` 的便捷副本，用于剪枝与统计）
     #[doc(hidden)]
     pub order: u8,
+    /// **反射点到该面边界的距离（m）**；`0` = 落在面内。
+    ///
+    /// 有限反射面的 **Fresnel 区修正**要用它：`v = √(2/λ(1/d₁+1/d₂))·gap`，
+    /// 振幅按 `|F(v)|/√2` 衰减（`gap=0` ⇒ 0.5 ⇒ −6.02 dB）。
+    /// 由使用方填充（`image_sources` 内部保持 0）。
+    #[doc(hidden)]
+    pub edge_gap_m: f64,
+}
+
+impl Default for EarlyTap {
+    fn default() -> Self {
+        Self {
+            delay: 0.0, direction: [1.0, 0.0, 0.0], spread_gain: 0.0, image_gain: 0.0,
+            d1: 0.0, d2: 0.0, point: [0.0; 3], group: 0, incidence: 0.0,
+            material: String::new(), path: Vec::new(), order: 1, edge_gap_m: 0.0,
+        }
+    }
 }
 
 fn dot(a: [f64; 3], b: [f64; 3]) -> f64 { a[0] * b[0] + a[1] * b[1] + a[2] * b[2] }
@@ -300,6 +317,7 @@ pub fn first_order_with(
                 .unwrap_or(&m.mats[hit_tri as usize]).trim().to_string(),
             path: vec![(gi as u32, incidence)],
             order: 1,
+            edge_gap_m: 0.0,
         });
     }
     out.sort_by(|a, b| a.delay.partial_cmp(&b.delay).unwrap());
@@ -447,6 +465,7 @@ fn validate(
             .unwrap_or(&m.mats[hit_tri as usize]).trim().to_string(),
         path,
         order: n as u8,
+        edge_gap_m: 0.0,
     })
 }
 

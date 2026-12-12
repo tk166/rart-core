@@ -451,7 +451,11 @@ pub fn diffuse_taps(
     let l = norm(t1);
     t1 = [t1[0] / l, t1[1] / l, t1[2] / l];
     let t2 = cross(normal, t1);
-    let geo = 1.0 / (tap.d1 * tap.d2).sqrt(); // 面元漫射的几何因子
+    // ⚠️ `[口径统一 2026-12-12]` 这里原来是**面元/辐射度**口径 `1/√(d₁d₂)` + `ω/(4π)`。
+    // `omni` / `early` 整条链用的是**点源**口径 `1/(d₁+d₂)`（= `EarlyTap::image_gain`），
+    // 两者在 1 kHz、d≈3.8 m 时差约 20 dB（实测振幅 16.2 vs 直达 0.085）。
+    // ⇒ 统一到**点源**：去掉 `ω/(4π)`、`1/(d₁+d₂)` 代替 `1/√(d₁d₂)`。
+    let geo = 1.0 / (tap.d1 + tap.d2).max(1e-12);
     let mut out = Vec::with_capacity(n);
     for _ in 0..n {
         // Lambert：z = √u，φ 均匀
@@ -470,8 +474,7 @@ pub fn diffuse_taps(
         // 能量均分：每条子 tap 拿 1/n 的散射能量 ⇒ 振幅 ×√(1/n)
         let mut gain = [0.0f64; 6];
         for b in 0..6 {
-            let w = 2.0 * PI * [125.0, 250.0, 500.0, 1000.0, 2000.0, 4000.0][b];
-            gain[b] = w / (4.0 * PI) * geo * (refl.scattered[b] / n as f64).sqrt();
+            gain[b] = geo * (refl.scattered[b] / n as f64).sqrt();
         }
         out.push(DiffuseTap { delay_s: tap.delay, direction: d, gain });
     }
@@ -881,14 +884,11 @@ mod three_paths {
         let n = groups[t0.group].normal;
         let lobes = diffuse_taps(t0, &refl, n, 256, 12345);
         assert_eq!(lobes.len(), 256);
-        // ① 能量守恒：Σ|lobe|² · (d1·d2) = 散射能量（把面元几何因子除掉）
+        // ① 能量守恒：`gain = geo·√(E/n)`、`geo = 1/(d₁+d₂)` ⇒ 反解 ΣE
         let mut e_sum = 0.0;
         for l in &lobes {
-            let w = 2.0 * PI * 500.0;
-            let amp = w / (4.0 * PI) * (t0.d1 * t0.d2).sqrt().recip();
-            // gain = amp·√(E/n) ⇒ gain² = amp²·E/n，反解 E
-            let e_lobe = l.gain[2] * l.gain[2] / (amp * amp) * 256.0 / 256.0 * 256.0 / 256.0;
-            e_sum += e_lobe;
+            let amp = 1.0 / (t0.d1 + t0.d2);
+            e_sum += l.gain[2] * l.gain[2] / (amp * amp);
         }
         println!("Σ散射能量 = {:.6}，期望 {:.6}", e_sum, refl.scattered[2]);
         assert!((e_sum - refl.scattered[2]).abs() < 1e-9, "散射能量不守恒");

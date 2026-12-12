@@ -219,9 +219,49 @@ pub fn diffraction_paths(
 pub fn diffraction_paths_with(
     occ: &crate::geom::bvh::Occluder<'_>, edges: &[Edge], ps: V3, pr: V3, min_excess: f64,
 ) -> Vec<DiffPath> {
+    diffraction_paths_excluding(occ, edges, ps, pr, min_excess, &[])
+}
+
+/// 与 [`diffraction_paths_with`] 相同，但遮挡测试**排除** `exclude` 里的三角形。
+///
+/// `[用途]` "反射后再衍射"：`ps`/`pr` 可能是**镜像点**，位于反射面另一侧，
+/// 直线必然穿过该面 ⇒ 必须把反射面排除，否则整条复合路径被误判为被遮挡。
+pub fn diffraction_paths_excluding(
+    occ: &crate::geom::bvh::Occluder<'_>, edges: &[Edge], ps: V3, pr: V3,
+    min_excess: f64, exclude: &[u32],
+) -> Vec<DiffPath> {
+    diffraction_paths_full(occ, edges, ps, pr, min_excess, exclude, true)
+}
+
+/// 完整版：`require_shadow = false` 时**跳过"受照区不算衍射"这道门**。
+///
+/// ⭐ `[必须]` 用于**镜像点**。镜像点位于反射面另一侧、根本不在实体所在的空间里，
+/// 用"两点连线是否被挡"判断它有没有受照没有意义。
+/// `[实测]` RS5 的 1×1 镜像对（源与收各镜像一次地面，都在 z<0）连线既不过薄屏
+/// 也不过地面（地面已 `exclude`）⇒ 被误判为受照区 ⇒ 整条 26.94 ms 的峰丢失。
+/// `[口径]` 对镜像点，真正该判的是**真实路径**（源→反射点→边缘→反射点→收）；
+/// 这一版只做"跳过门控 + 逐段遮挡"，反射点是否合法留给上层（`images_of` 的同面约束）。
+pub fn diffraction_paths_full(
+    occ: &crate::geom::bvh::Occluder<'_>, edges: &[Edge], ps: V3, pr: V3,
+    min_excess: f64, exclude: &[u32], require_shadow: bool,
+) -> Vec<DiffPath> {
+    diffraction_paths_checked(occ, edges, ps, pr, min_excess, exclude, require_shadow, &|_| true)
+}
+
+/// 再带一层**逐条校验回调**（`check(q)` 返回 false 的路径被丢弃）。
+///
+/// `[用途]` "镜像法 + 衍射"：镜像链的每个反射点必须落在**有限面内**，
+/// 而反射点只有拿到真实衍射点 `q` 之后才能算 ⇒ 校验必须发生在 core 内部。
+/// 回调由上层提供（它知道镜像链与平面组），core 只负责把 `q` 递出来。
+#[allow(clippy::too_many_arguments)]
+pub fn diffraction_paths_checked(
+    occ: &crate::geom::bvh::Occluder<'_>, edges: &[Edge], ps: V3, pr: V3,
+    min_excess: f64, exclude: &[u32], require_shadow: bool,
+    check: &dyn Fn(V3) -> bool,
+) -> Vec<DiffPath> {
     let mesh = occ.mesh;
     let direct = norm(sub(pr, ps));
-    if !occ.blocked(ps, pr, None) {
+    if require_shadow && !occ.blocked_excluding(ps, pr, None, exclude) {
         return Vec::new(); // 受照区 ⇒ 不算衍射（RAC 的门）
     }
     let mut out = Vec::new();
@@ -234,7 +274,8 @@ pub fn diffraction_paths_with(
         if excess < min_excess { continue }
         // 两段都要通（跳过这条边自己的两个面：它们与 Q 共面，必然"自交"）
         let skip = if e.boundary { Some((e.t1, e.t1)) } else { Some((e.t1, e.t2)) };
-        if occ.blocked(ps, q, skip) || occ.blocked(q, pr, skip) { continue }
+        if !check(q) { continue }
+        if occ.blocked_excluding(ps, q, skip, exclude) || occ.blocked_excluding(q, pr, skip, exclude) { continue }
         // 垂直边平面内的方位角：以 `t1 = normalize(cross(n1, dir))` 为 0
         let t1 = unit(cross(e.n1, e.dir));
         let t2 = cross(e.dir, t1);

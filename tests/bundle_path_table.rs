@@ -80,7 +80,7 @@ fn from_indexing_maps_slots() {
 fn rac_layout_has_no_minus_one() {
     let p = poles(4, 3);
     let t = two_patch_table();
-    let lay = p.to_rac_layout_from_table(&t, 2).unwrap();
+    let lay = p.to_rac_layout_from_table(&t).unwrap();
     assert_eq!(lay.num_paths, 4);
     assert_eq!(lay.num_nodes, 2);
     assert!(
@@ -96,7 +96,7 @@ fn slot_count_must_match_mode_vectors() {
     let p = poles(4, 3);          // 模态向量长 4
     let mut t = two_patch_table();
     t.num_slots = 7;              // 路径表说 7 槽
-    let e = p.to_rac_layout_from_table(&t, 2).unwrap_err();
+    let e = p.to_rac_layout_from_table(&t).unwrap_err();
     assert!(e.contains("num_slots"), "{e}");
 }
 
