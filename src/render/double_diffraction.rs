@@ -219,6 +219,19 @@ pub fn grid_step(f_max: f64) -> f64 {
     343.0 / (8.5 * f_max)
 }
 
+impl DoubleGeom {
+    /// 从 2D 归约结果构造（`geom::parallel2d::ParallelPair2D`）。
+    pub fn from_pair(p: &crate::geom::parallel2d::ParallelPair2D) -> Self {
+        Self {
+            nu: p.nu, r_s: p.r_s, d0: p.d0, r_r: p.r_r,
+            z_s: p.z_s, z_r: p.z_r,
+            th_s1: p.th_s1, th_a1: p.th_a1,
+            th_b2: p.th_b2, th_r2: p.th_r2,
+            weight: 1.0,
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

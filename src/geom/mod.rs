@@ -21,6 +21,7 @@ pub mod early;
 pub mod bvh;
 pub mod edges;
 pub mod obj;
+pub mod parallel2d;
 pub mod voxel;
 
 pub use csg::{csg_dedupe, CsgOpts, CsgReport};
