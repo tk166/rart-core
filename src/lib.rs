@@ -44,6 +44,7 @@ pub mod hrtf;
 pub mod metrics;
 #[cfg(feature = "pose")]
 pub mod pose;
+pub mod progress;
 #[cfg(feature = "render")]
 pub mod render;
 #[cfg(feature = "room")]
