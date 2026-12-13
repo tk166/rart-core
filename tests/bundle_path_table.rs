@@ -122,7 +122,7 @@ fn read_accepts_patch_sized_path_table() {
     };
     let (n_patch, n_tri) = (2usize, 4usize);
     let mut materials = std::collections::BTreeMap::new();
-    materials.insert("w".to_string(), Material { absorption: vec![0.2; 6], scattering: vec![0.1; 6] });
+    materials.insert("w".to_string(), Material { absorption: vec![0.2; 6], scattering: vec![0.1; 6], transmission_loss: vec![] });
     // 2 个 patch ⇒ 路径表 4 项；4 个三角形 ⇒ 若按三角形校验会期望 16 项
     let table = PathTable { pairs: vec![Some(0), None, None, Some(1)], num_slots: 2,
                             num_valid_pairs: 2, planar_slots: 0 };

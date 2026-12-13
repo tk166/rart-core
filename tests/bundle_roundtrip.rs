@@ -50,6 +50,7 @@ fn shoebox() -> Bundle {
     materials.insert("wood".to_string(), Material {
         absorption: vec![0.15, 0.11, 0.10, 0.07, 0.06],
         scattering: vec![0.1; 5],
+        transmission_loss: vec![],
     });
 
     let modes = vec![

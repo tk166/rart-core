@@ -81,7 +81,7 @@ fn load_raves_materials(path: &str) -> rart_core::sabundle::Materials {
         if let Some(m) = mats.get_mut(&name) {
             if m.scattering.is_empty() { m.scattering = full }
         } else {
-            mats.insert(name, Material { absorption: full, scattering: vec![] });
+            mats.insert(name, Material { absorption: full, scattering: vec![], transmission_loss: vec![] });
         }
     }
     rart_core::sabundle::Materials { band_centers_hz: bands, materials: mats }
@@ -257,9 +257,9 @@ fn material_is_applied_per_column_by_departure_patch() {
     let bands = vec![250.0, 500.0];
     let mut materials: BTreeMap<String, rart_core::sabundle::Material> = Default::default();
     materials.insert("low".into(), rart_core::sabundle::Material {
-        absorption: vec![0.02, 0.02], scattering: vec![0.1, 0.1] });
+        absorption: vec![0.02, 0.02], scattering: vec![0.1, 0.1], transmission_loss: vec![] });
     materials.insert("high".into(), rart_core::sabundle::Material {
-        absorption: vec![0.20, 0.20], scattering: vec![0.1, 0.1] });
+        absorption: vec![0.20, 0.20], scattering: vec![0.1, 0.1], transmission_loss: vec![] });
     let mats = rart_core::sabundle::Materials { band_centers_hz: bands, materials };
 
     let m = rart_core::art::full_integrate::integrate_full(
