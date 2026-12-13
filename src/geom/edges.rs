@@ -785,6 +785,81 @@ pub fn diffraction_paths_unified(
     out
 }
 
+/// **二次衍射（棱 → 棱）**：`源 → q1(棱 e1) → q2(棱 e2) → 收`。
+///
+/// # 为什么需要（`EVAL12 §6`）
+///
+/// 一阶衍射只绕**一条**棱。穿过**开口**（缝隙、门洞、走廊拐角）需要绕**两条**棱：
+/// 进缝一次、出缝一次。实测 BRAS RS6 的三条到达（19.09 / 19.39 / 19.68 ms = 6.55–6.75 m）
+/// 用全部 1428 条棱做一阶衍射**一条都算不出来**（落在 6.30–6.90 的是 0 条），
+/// 但"缝棱→缝棱"的组合**正好**给出 6.40–6.85 m。
+///
+/// ⇒ 这不是新物理：UTD 本来可以级联，只是此前只实现了一阶。
+///
+/// # 算法（标准做法：交替求 Fermat 驻定点，两轮足够）
+/// ```text
+/// q2 ← fermat(e2, ps, pr)          // 先忽略 e1
+/// 重复 2 次： q1 ← fermat(e1, ps, q2);  q2 ← fermat(e2, q1, pr)
+/// ```
+///
+/// # 剪枝（必须，否则 O(E²) 爆炸）
+/// `max_pair_dist`：两棱的最近点距超过它就不考虑（腔体/门洞的尺度量级）。
+/// 这不是拟合参数——它只影响性能与"哪些组合值得算"，`0` 表示关闭整个功能。
+#[allow(clippy::too_many_arguments)]
+pub fn diffraction_paths_double(
+    occ: &crate::geom::bvh::Occluder<'_>, edges: &[Edge], ps: V3, pr: V3,
+    min_excess: f64, max_pair_dist: f64, exclude: &[u32], comp: &[u32],
+) -> Vec<(usize, usize, V3, V3, f64)> {
+    let mesh = occ.mesh;
+    if max_pair_dist <= 0.0 { return Vec::new() }
+    let direct = norm(sub(pr, ps));
+    let mut out = Vec::new();
+    // 预筛：两棱 AABB 最近距离 ≤ max_pair_dist
+    let n = edges.len();
+    for i in 0..n {
+        let e1 = &edges[i];
+        let (a1, b1) = (e1.a, e1.b);
+        for j in i..n {
+            let e2 = &edges[j];
+            // 粗距离（四对角取最小，足够做剪枝）
+            let dmin = [
+                norm(sub(a1, e2.a)), norm(sub(a1, e2.b)),
+                norm(sub(b1, e2.a)), norm(sub(b1, e2.b)),
+            ].into_iter().fold(f64::INFINITY, f64::min);
+            if dmin > max_pair_dist { continue }
+            // 交替求 Fermat
+            let mut q2 = fermat_point(e2, ps, pr);
+            let mut q1 = fermat_point(e1, ps, q2);
+            for _ in 0..2 {
+                q2 = fermat_point(e2, q1, pr);
+                q1 = fermat_point(e1, ps, q2);
+            }
+            let l1 = norm(sub(q1, ps));
+            let l2 = norm(sub(q2, q1));
+            let l3 = norm(sub(pr, q2));
+            if l1 < 1e-9 || l2 < 1e-9 || l3 < 1e-9 { continue }
+            let L = l1 + l2 + l3;
+            if L - direct < min_excess { continue }
+            if L < direct - 1e-3 { continue }              // 三角不等式
+            if is_junction_at(mesh, e1, q1, 1e-3) || is_junction_at(mesh, e2, q2, 1e-3) { continue }
+            // 三段可见性（各段排除所属连通体）
+            let vis = |e: &Edge| -> Vec<u32> {
+                let mut v = exclude.to_vec();
+                if let Some(&cid) = comp.get(e.t1) { v.extend_from_slice(&component_tris(comp, cid)) }
+                v
+            };
+            let v1 = vis(e1);
+            let v2 = vis(e2);
+            if occ.blocked_excluding(ps, q1, None, &v1) { continue }
+            if occ.blocked_excluding(q1, q2, None, &v2) { continue }
+            if occ.blocked_excluding(pr, q2, None, &v2) { continue }
+            out.push((i, j, q1, q2, L));
+        }
+    }
+    out.sort_by(|a, b| a.4.partial_cmp(&b.4).unwrap());
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
