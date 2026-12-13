@@ -179,6 +179,38 @@ impl Bvh {
         best.map(|t| (best_t, t))
     }
 
+    /// **全部交点**：`(t, 三角索引)` 列表（按 t 升序）。
+    ///
+    /// `[用途]` 透射：一条直线穿过一块板会与**两个面**相交（进面 + 出面）。
+    /// 只知道"最近交点"不够——必须知道"穿过了哪些面"，才能按**连通体**去重
+    /// （一块板只施加一次透射损失，见 `crate::room::transmission`）。
+    ///
+    /// 与 `nearest_hit` 的区别：不做 `tmax` 收缩（否则后面的交点会被剪掉）。
+    pub fn all_hits(&self, mesh: &MeshData, o: V3, d: V3, tmin: f64, tmax: f64) -> Vec<(f64, usize)> {
+        let mut out = Vec::new();
+        if self.nodes.is_empty() { return out }
+        let inv = [1.0 / d[0], 1.0 / d[1], 1.0 / d[2]];
+        let mut stack: Vec<u32> = Vec::with_capacity(64);
+        stack.push(0);
+        while let Some(ni) = stack.pop() {
+            let nd = &self.nodes[ni as usize];
+            if !slab(nd.bmin, nd.bmax, o, inv, tmin, tmax) { continue }
+            if nd.count > 0 {
+                for i in 0..nd.count {
+                    let t = self.tris[(nd.start + i) as usize] as usize;
+                    if let Some(hit) = ray_tri(o, d, mesh.tri(t), tmin) {
+                        if hit <= tmax { out.push((hit, t)) }
+                    }
+                }
+            } else {
+                stack.push(nd.left);
+                stack.push(nd.right);
+            }
+        }
+        out.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap());
+        out
+    }
+
     /// 射线是否**命中**区间 `(tmin, tmax]` 内的任何三角形。
     ///
     /// `skip` 里给的两个三角形索引会被跳过（用于"该边自己的面"）。
@@ -264,6 +296,15 @@ impl<'a> Occluder<'a> {
     ///
     /// 与 [`Self::blocked`] 的区别：这里显式给 `tmax`，用来**逐位复刻**
     /// `early::first_order` 原来的 `nearest_hit(..., d1 − tol)` 语义（换 BVH 时不许改行为）。
+    /// 线段 `p → p+d·tmax` 与网格的**全部交点**（透射用）。
+    pub fn all_hits(&self, p: V3, q: V3) -> Vec<(f64, usize)> {
+        let d = [q[0] - p[0], q[1] - p[1], q[2] - p[2]];
+        let l = (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt();
+        if l < 1e-12 { return Vec::new() }
+        let u = [d[0] / l, d[1] / l, d[2] / l];
+        self.bvh.all_hits(self.mesh, p, u, 1e-6, l - 1e-6)
+    }
+
     pub fn blocked_ray(&self, p: V3, d: V3, tmin: f64, tmax: f64, skip: Option<(usize, usize)>) -> bool {
         self.bvh.any_hit(self.mesh, p, d, tmin, tmax, skip)
     }

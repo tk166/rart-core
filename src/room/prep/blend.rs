@@ -98,6 +98,8 @@ impl MaterialBlender for AreaWeightedMix {
             materials.materials.insert(name.clone(), crate::bundle::Material {
                 absorption,
                 scattering: if keep_scatter { scattering } else { Vec::new() },
+                // 聚类材质不继承透射（TL 只能由材料表显式声明）
+                transmission_loss: Vec::new(),
             });
             created.push(name);
             patch_to_mat[p] = next_id;
@@ -198,7 +200,7 @@ impl MaterialBlender for ClusterMix {
             let name = format!("Cluster_C{ci}");
             let absorption: Vec<f64> = acc.iter().map(|v| v / area.max(1e-12)).collect();
             materials.materials.insert(name.clone(), crate::bundle::Material {
-                absorption, scattering: Vec::new(),
+                absorption, scattering: Vec::new(), transmission_loss: Vec::new(),
             });
             created.push(name);
         }

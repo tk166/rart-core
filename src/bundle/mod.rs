@@ -109,6 +109,13 @@ pub struct Material {
     /// 散射系数 s，长度同上。缺省视为 0（纯镜面），与 raves 的语义一致
     #[serde(default)]
     pub scattering: Vec<f64>,
+    /// **逐带透射损失 TL（dB，正数）**。缺省**空** ⇒ 该材质**永不产生透射路径**。
+    ///
+    /// ⛔ `[设计红线，见 EVAL10 §2]` 透射必须由材料表**显式声明**，不许"有厚度就自动透"：
+    /// BRAS CR3 有 2/10 个配置的直线穿过的是**房间自己的墙**（`plaster`），
+    /// 那正确响应是绕射；若自动透射就等于让声音穿墙，房间类结果会变差。
+    #[serde(default)]
+    pub transmission_loss: Vec<f64>,
 }
 
 impl Materials {

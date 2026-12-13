@@ -3,6 +3,7 @@
 //! ⚠️ [`prep`] 原名 `sacore::geom`，与 [`crate::geom`]（原 `sageo`）撞名 ⇒ 改名。
 
 pub mod absorption;
+pub mod transmission;
 pub mod art;
 pub mod crossover;
 pub mod fem;
