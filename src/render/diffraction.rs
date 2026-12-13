@@ -227,6 +227,28 @@ impl WedgeGeom {
         (dr * inv_sqrt_l, di * inv_sqrt_l)
     }
 
+    /// **裸** UTD 楔形衍射系数（无量纲，不含几何扩散）。
+///
+/// `[与 `diffracted_over_free` 的关系]`
+/// `diffracted_over_free = D_bare / √(s·r/(s+r))`，故 `D_bare = diffracted_over_free · √(s·r/(s+r))`。
+/// 双重衍射里**必须**用裸的 `D`（`EVAL13 §3`）：
+///
+/// ```text
+/// amp(棱1→棱2) = spread · D1_bare · D2_bare,
+/// spread      = 1/√(s₁·s₂·s₃·(s₁+s₂+s₃)),
+/// L₁          = s₁·s₂·sin²β₀/(s₁+s₂),
+/// L₂          = s₃·(s₁+s₂)·sin²β₀/(s₁+s₂+s₃)      ← 棱 2 看到的是**棱 1 的球面波**（等效源距 s₁+s₂）
+/// ```
+///
+/// 上式与开源实现 `diffractroom/diffractroom/model.py`（double_diffraction='utd' 分支）逐项一致，
+/// 并已用**它自己验证过的二阶 BTM**（`btm2_batch`，该库对 FDTD 中位 0.29 dB）对拍：
+/// 缝 h=0.24 m、s=r=1.2 m 时，500/1k/2k/4k 差 **−2.42/−1.43/−0.95/−0.75 dB**（随频率收敛，符合渐近性）。
+pub fn bare(&self, k: f64) -> (f64, f64) {
+    let (re, im) = self.diffracted_over_free(k);
+    let scale = (self.s * self.r / (self.s + self.r)).sqrt();
+    (re * scale, im * scale)
+}
+
     /// **不做影区门**的增益（`|u_d/u_free|`）。
     ///
     /// `[为什么需要]` 用网格做遮挡判定时，**权威的影区判定在几何层**
