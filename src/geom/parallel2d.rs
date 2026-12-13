@@ -124,14 +124,11 @@ fn face_frames(mesh: &MeshData, e: &Edge, d: V3) -> Option<(FaceFrame, FaceFrame
     }
 }
 
-/// 该方向是否落在**材料**里：两个面的外法向都必须背离它。
-///
-/// ⚠️ **这是局部楔模型**（把两个面当无限半平面）。实际网格里墙面是有限的，
-/// 一条"穿出薄壁再出去"的射线可能被本函数判为材料、而真实几何里已经绕出去了。
-/// 我在 `EVAL15 §12.3` 记录了这个限制：`valid` 只是**必要条件**。
-fn in_material(f0: &FaceFrame, f1: &FaceFrame, u: V3, eps: f64) -> bool {
-    dot(u, f0.n) < -eps && dot(u, f1.n) < -eps
-}
+// ⚠️ `[2026-12-14 审计]` 这里原来有一个 `in_material(f0, f1, u)`：两个面的外法向都背离 `u` 才算材料。
+// 它在 v3 角度约定下**没有调用点**（删掉了，编译器从 v3 起就在报 "never used"）。
+// 现在"是否落在材料扇区"完全由 `PhiRef::phi` 的返回值配合 `θ_w` 判定（见 `valid`）。
+// ⚠️ 但注意：对**零厚度屏**（`θ_w = 2π`）该判据**恒真**，所以它不能证明角度算对了
+// —— 那要靠 `staggered_walls_angles`（θ_w = 1.5π）与 FDTD 对拍。
 
 /// 2D 极角参考：从面 0 的走向起算，**朝离开材料的那个方向**增加。
 #[derive(Debug, Clone, Copy)]
@@ -271,8 +268,7 @@ mod tests {
     /// ⇒ 这个算例钉住的是"距离与角度是几何算出来的"，不是"这一对能用"。
     #[test]
     fn staggered_walls_angles() {
-        let m = crate::geom::obj::load_obj(std::path::Path::new(
-            "/Users/tkalpha/prj/261208-sa-temp/geo/slit2d/stagger.obj")).unwrap();
+        let m = crate::geom::obj::load_obj(&crate::data_path!("geo/slit2d/stagger.obj")).unwrap();
         let ed = crate::geom::edges::extract_edges(&m, 20.0);
         let src = [-0.30, 0.0, 0.0];
         let rcv = [0.75, 0.0, 0.0];
@@ -314,8 +310,7 @@ mod tests {
     /// 且四个角都落在自由扇区 `[0, θ_w]` 内（薄屏 `θ_w = 2π`）。
     #[test]
     fn zero_thickness_sheets_are_valid() {
-        let m = crate::geom::obj::load_obj(std::path::Path::new(
-            "/Users/tkalpha/prj/261208-sa-temp/geo/slit2d/sheets.obj")).unwrap();
+        let m = crate::geom::obj::load_obj(&crate::data_path!("geo/slit2d/sheets.obj")).unwrap();
         let ed = crate::geom::edges::extract_edges(&m, 20.0);
         let pairs = parallel_pairs(&m, &ed, [-0.30, 0.0, 0.0], [0.75, 0.0, 0.0], 1e-3);
         assert!(!pairs.is_empty(), "没找到任何平行棱对");

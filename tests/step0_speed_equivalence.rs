@@ -23,8 +23,15 @@ fn tri_mesh() -> MeshData {
 #[test]
 fn closed_form_fermat_matches_ternary_search() {
     // 用真实几何：RS6 的墙 + 箱子，棱多且长度差异大
-    let m = rart_core::geom::obj::load_obj(std::path::Path::new(
-        "/Users/tkalpha/prj/261208-sa-temp/geo/rs6/mesh_real.obj")).unwrap();
+    let path = match std::env::var("RART_DATA_DIR") {
+        Ok(d) => std::path::PathBuf::from(d),
+        Err(_) => std::path::PathBuf::from("/Users/tkalpha/prj/261208-sa-temp"),
+    }.join("geo/rs6/mesh_real.obj");
+    if !path.exists() {
+        eprintln!("⚠️ 跳过：{} 不存在（可用 RART_DATA_DIR 指定）", path.display());
+        return;
+    }
+    let m = rart_core::geom::obj::load_obj(&path).unwrap();
     let ed = edges::extract_edges(&m, 20.0);
     assert!(ed.len() > 100, "棱太少（{}），判据没有说服力", ed.len());
     let cases = [
@@ -86,8 +93,16 @@ fn closed_form_fermat_matches_ternary_search() {
 fn junction_candidates_are_superset_of_bruteforce() {
     check_superset_on(tri_mesh());
     // ⚠️ 小网格（4 三角）证明不了剪枝正确性——必须在**真实几何**上再跑一遍
-    let real = rart_core::geom::obj::load_obj(std::path::Path::new(
-        "/Users/tkalpha/prj/261208-sa-temp/geo/rs6/mesh_real.obj")).unwrap();
+    let real = match std::env::var("RART_DATA_DIR") {
+        Ok(d) => std::path::PathBuf::from(d),
+        Err(_) => std::path::PathBuf::from("/Users/tkalpha/prj/261208-sa-temp"),
+    }.join("geo/rs6/mesh_real.obj");
+    if !real.exists() {
+        eprintln!("⚠️ 跳过（真实网格）：{} 不存在", real.display());
+        check_superset_on(tri_mesh());
+        return;
+    }
+    let real = rart_core::geom::obj::load_obj(&real).unwrap();
     check_superset_on(real);
 }
 
