@@ -63,55 +63,127 @@ pub struct ParallelPair2D {
     pub valid: bool,
 }
 
-/// 该棱的两个相邻面在"垂直于棱"的平面内的方向（单位向量，指向三角形质心）。
-///
-/// 边界棱（薄屏）只有一个面 ⇒ 用它的法向构造第二个方向（薄屏的另一面），
-/// 让自由空间张角为 `wedge_n·π`。
-fn face_dirs(mesh: &MeshData, e: &Edge, d: V3) -> Option<(V3, V3, f64)> {
-    let perp = |v: V3| -> V3 {
-        let t = dot(v, d);
-        [v[0] - t * d[0], v[1] - t * d[1], v[2] - t * d[2]]
-    };
-    let unit = |v: V3| -> Option<V3> {
-        let n = norm(v);
-        if n < 1e-12 { None } else { Some([v[0] / n, v[1] / n, v[2] / n]) }
-    };
-    let centroid = |t: usize| -> V3 {
-        let [a, b, c] = mesh.tri(t);
-        [(a[0] + b[0] + c[0]) / 3.0, (a[1] + b[1] + c[1]) / 3.0, (a[2] + b[2] + c[2]) / 3.0]
-    };
-    let mid = [0.5 * (e.a[0] + e.b[0]), 0.5 * (e.a[1] + e.b[1]), 0.5 * (e.a[2] + e.b[2])];
-    if e.boundary {
-        let f = unit(perp(sub(centroid(e.t1), mid)))?;
-        // 薄屏：另一面沿法向（自由空间张角 = wedge_n·π，薄屏 wedge_n=2 ⇒ 2π）
-        let n_face = unit(cross(d, f))?;
-        let _ = n_face;
-        Some((f, [-f[0], -f[1], -f[2]], e.wedge_n))
-    } else {
-        let f0 = unit(perp(sub(centroid(e.t1), mid)))?;
-        let f1 = unit(perp(sub(centroid(e.t2), mid)))?;
-        Some((f0, f1, e.wedge_n))
-    }
-}
-
 /// 从 `from` 转到 `to`（绕 `axis`）的有符号角，范围 `(−π, π]`。
 fn signed_angle(from: V3, to: V3, axis: V3) -> f64 {
     let c = cross(from, to);
     dot(c, axis).atan2(dot(from, to))
 }
 
-/// 极角：从 `face0` 出发、**绕开材料扇区**（走自由空间那一侧）到 `u` 的角，范围 `[0, θ_w]`。
-fn wedge_phi(face0: V3, face1: V3, u: V3, axis: V3, theta_w: f64) -> f64 {
-    let s1 = signed_angle(face0, face1, axis);          // 材料扇区（|s1| = 2π − θ_w）
-    let su = signed_angle(face0, u, axis);
-    let sigma = if s1 >= 0.0 { 1.0 } else { -1.0 };
-    // 自由扇区从 face1 起算：φ = σ·su − |s1|，归到 [0, 2π)
-    let mut phi = sigma * su - s1.abs();
-    let tau = 2.0 * std::f64::consts::PI;
-    while phi < 0.0 { phi += tau }
-    while phi >= tau { phi -= tau }
-    // 自由扇区张角 = theta_w；越界说明方向落在材料里（数值误差）⇒ 夹住
-    phi.clamp(0.0, theta_w.max(1e-9))
+/// 一个楔面在 2D 截面里的局部坐标架。
+#[derive(Debug, Clone, Copy)]
+pub struct FaceFrame {
+    /// **外法向**（指向自由空间）
+    pub n: V3,
+    /// 面在截面内的**走向**（从棱出发、沿该面向外延伸的方向，垂直于棱）
+    pub s: V3,
+}
+
+/// 该棱两个相邻面的坐标架。
+///
+/// # 为什么不能用"质心方向"当走向（`[踩过 2026-12-14]`）
+///
+/// 第一版用 `perp(centroid − mid)` 当走向。它有两个病：
+/// ① 薄盒角上质心几乎与棱中点重合，数值不可靠；
+/// ② 它丢掉了"哪一侧是材料"的信息 —— 实测交错双墙 184 对**全部**被判不成立，
+///    角度大量出现 `270° = θ_w`，即自由扇区被取成了错的那一边。
+///
+/// 正确做法：外法向 `n` 与棱方向 `d` 必垂直 ⇒ 截面内走向 `s = ±(n × d)`；
+/// **符号**由"棱中点 → 三角形质心"决定（质心很远，只是用来定符号，不需要精确）。
+fn face_frames(mesh: &MeshData, e: &Edge, d: V3) -> Option<(FaceFrame, FaceFrame)> {
+    let mid = [0.5 * (e.a[0] + e.b[0]), 0.5 * (e.a[1] + e.b[1]), 0.5 * (e.a[2] + e.b[2])];
+    let tri_c = |t: usize| -> V3 {
+        let [a, b, c] = mesh.tri(t);
+        [(a[0] + b[0] + c[0]) / 3.0, (a[1] + b[1] + c[1]) / 3.0, (a[2] + b[2] + c[2]) / 3.0]
+    };
+    let perp = |v: V3| -> V3 {
+        let t = dot(v, d);
+        [v[0] - t * d[0], v[1] - t * d[1], v[2] - t * d[2]]
+    };
+    let frame_of = |t: usize| -> Option<FaceFrame> {
+        let [p, q, r] = mesh.tri(t);
+        let mut n = cross(sub(q, p), sub(r, p));
+        let nl = norm(n);
+        if nl <= 1e-12 { return None }
+        n = [n[0] / nl, n[1] / nl, n[2] / nl];
+        let toward = perp(sub(tri_c(t), mid));
+        // 绕序可能朝内 ⇒ 校正成**朝外**（朝质心一侧为材料，法向应背离材料）
+        if dot(n, toward) < 0.0 { n = [-n[0], -n[1], -n[2]]; }
+        let mut sv = cross(n, d);
+        let sl = norm(sv);
+        if sl <= 1e-12 { return None }
+        sv = [sv[0] / sl, sv[1] / sl, sv[2] / sl];
+        if dot(sv, toward) < 0.0 { sv = [-sv[0], -sv[1], -sv[2]]; }   // 走向指向该面自身延伸的方向
+        Some(FaceFrame { n, s: sv })
+    };
+    if e.boundary {
+        let f = frame_of(e.t1)?;
+        // 零厚度薄屏：同一平面、法向相反（自由空间张角 2π、材料张角 0）
+        Some((f, FaceFrame { n: [-f.n[0], -f.n[1], -f.n[2]], s: f.s }))
+    } else {
+        Some((frame_of(e.t1)?, frame_of(e.t2)?))
+    }
+}
+
+/// 该方向是否落在**材料**里：两个面的外法向都必须背离它。
+///
+/// ⚠️ **这是局部楔模型**（把两个面当无限半平面）。实际网格里墙面是有限的，
+/// 一条"穿出薄壁再出去"的射线可能被本函数判为材料、而真实几何里已经绕出去了。
+/// 我在 `EVAL15 §12.3` 记录了这个限制：`valid` 只是**必要条件**。
+fn in_material(f0: &FaceFrame, f1: &FaceFrame, u: V3, eps: f64) -> bool {
+    dot(u, f0.n) < -eps && dot(u, f1.n) < -eps
+}
+
+/// 2D 极角参考：从面 0 的走向起算，**朝离开材料的那个方向**增加。
+#[derive(Debug, Clone, Copy)]
+pub struct PhiRef {
+    pub t0: V3,
+    pub axis: V3,
+    /// `+1` / `−1`：θ 增加时绕 `axis` 的正/反向
+    pub sense: f64,
+}
+
+impl PhiRef {
+    /// 由面 0 的**走向**与**外法向**确定 `θ` 参考。
+    ///
+    /// # 约定
+    ///
+    /// * `φ = 0` 在面 0 的走向 `s0` 上（该面从棱出发向外延伸的方向）；
+    /// * `φ` 朝**自由空间**增加（自由空间在面 0 的外法向 `n0` 一侧）；
+    /// * 自由扇区 `[0, θ_w]`，材料扇区张角 `2π − θ_w`。
+    ///
+    /// # 为什么用 `n0` 而不是"绕棱方向的叉积符号"
+    ///
+    /// `[踩过 2026-12-14]` 棱方向 `d` 与 `−d` 都合法（取决于 OBJ 顶点顺序），靠
+    /// `signed_angle(s0, s1, d)` 的符号判方向时换一个文件就整片翻转（实测 184 对全错）。
+    /// 面 0 的外法向是**几何事实**（朝自由空间），不依赖绕序组合 ⇒ 用它定方向。
+    ///
+    /// # 另一个有用的性质
+    ///
+    /// BTM 的 `β = Σ_{a,c=±1} sin(ν(π+aθ_s+cθ_r)) / (cosh−cos)` 四个项构成的集合在
+    /// `θ → −θ` 下不变 ⇒ **对 θ 的符号不敏感**。所以这里只要保证 `φ` 落在
+    /// `[0, θ_w]` 且从**正确的那个面**起算即可。
+    pub fn from_face0(f0: &FaceFrame, axis: V3) -> Self {
+        let eps = 1e-4f64;
+        let (k, v) = (axis, f0.s);
+        let kxv = cross(k, v);
+        let kdv = dot(k, v);
+        let rot = [
+            v[0] * eps.cos() + kxv[0] * eps.sin() + k[0] * kdv * (1.0 - eps.cos()),
+            v[1] * eps.cos() + kxv[1] * eps.sin() + k[1] * kdv * (1.0 - eps.cos()),
+            v[2] * eps.cos() + kxv[2] * eps.sin() + k[2] * kdv * (1.0 - eps.cos()),
+        ];
+        // 朝自由空间（外法向一侧）增加
+        let sense = if dot(rot, f0.n) > 0.0 { 1.0 } else { -1.0 };
+        Self { t0: v, axis, sense }
+    }
+
+    pub fn phi(&self, u: V3) -> f64 {
+        let tau = 2.0 * std::f64::consts::PI;
+        let mut a = self.sense * signed_angle(self.t0, u, self.axis);
+        while a < 0.0 { a += tau }
+        while a >= tau { a -= tau }
+        a
+    }
 }
 
 /// 在 `edges` 里找所有满足 2D 归约条件的**平行棱对**。
@@ -155,24 +227,26 @@ pub fn parallel_pairs(
             } else {
                 ((t1a.min(t1b), t1a.max(t1b)), (t2a.min(t2b), t2a.max(t2b)))
             };
-            // 楔面角
-            let theta1 = e1.wedge_n * std::f64::consts::PI;
-            let theta2 = e2.wedge_n * std::f64::consts::PI;
-            let Some((f01, f11, _)) = face_dirs(mesh, e1, d) else { continue };
-            let Some((f02, f12, _)) = face_dirs(mesh, e2, d) else { continue };
+            // ── 楔面角（`EVAL15 §12`）
+            let Some((f1a, _f1b)) = face_frames(mesh, e1, d) else { continue };
+            let Some((f2a, _f2b)) = face_frames(mesh, e2, d) else { continue };
             let mid1 = [0.5 * (e1.a[0] + e1.b[0]), 0.5 * (e1.a[1] + e1.b[1]), 0.5 * (e1.a[2] + e1.b[2])];
             let mid2 = [0.5 * (e2.a[0] + e2.b[0]), 0.5 * (e2.a[1] + e2.b[1]), 0.5 * (e2.a[2] + e2.b[2])];
+            let theta1 = e1.wedge_n * std::f64::consts::PI;
+            let theta2 = e2.wedge_n * std::f64::consts::PI;
             let u_s = sub(src, mid1);
             let u_a = sub(mid2, mid1);
             let u_b = sub(mid1, mid2);
             let u_r = sub(rcv, mid2);
-            let (th_s1, th_a1) = (wedge_phi(f01, f11, u_s, d, theta1),
-                                  wedge_phi(f01, f11, u_a, d, theta1));
-            let (th_b2, th_r2) = (wedge_phi(f02, f12, u_b, d, theta2),
-                                  wedge_phi(f02, f12, u_r, d, theta2));
-            let eps = 1e-9;
-            let valid = th_s1 < theta1 - eps && th_r2 < theta2 - eps
-                     && th_a1 < theta1 - eps && th_b2 < theta2 - eps;
+            // 面 0 统一取相邻面 `t1`；θ 增加方向由"哪一侧不在材料里"实测确定
+            let ref1 = PhiRef::from_face0(&f1a, d);
+            let ref2 = PhiRef::from_face0(&f2a, d);
+            let (th_s1, th_a1) = (ref1.phi(u_s), ref1.phi(u_a));
+            let (th_b2, th_r2) = (ref2.phi(u_b), ref2.phi(u_r));
+            let eps = 1e-6;
+            // 必要条件：四个角都落在自由扇区 [0, θ_w] 内
+            let valid = th_s1 <= theta1 + eps && th_a1 <= theta1 + eps
+                     && th_b2 <= theta2 + eps && th_r2 <= theta2 + eps;
             out.push(ParallelPair2D {
                 e1: i, e2: j,
                 nu: 1.0 / e1.wedge_n.clamp(0.05, 2.0),
