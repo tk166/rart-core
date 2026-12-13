@@ -251,9 +251,9 @@ pub fn extract_cavity(m: &MeshData, opts: &CavityOpts) -> Result<CavityReport, S
     }
     report.mask = Some(Mask { dims: [nx, ny, nz], origin: lo, h: [h; 3], cells });
     report.kept_area = kept.into_iter().collect();
-    report.kept_area.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap());
+    report.kept_area.sort_by(|a, b| b.1.total_cmp(&a.1));
     report.dropped_area = dropped.into_iter().collect();
-    report.dropped_area.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap());
+    report.dropped_area.sort_by(|a, b| b.1.total_cmp(&a.1));
     Ok(report)
 }
 

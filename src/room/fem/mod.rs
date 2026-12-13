@@ -832,7 +832,7 @@ pub fn analytic_modes(size: [f64; 3], c: f64, nmax: usize) -> Vec<f64> {
             }
         }
     }
-    v.sort_by(|a, b| a.partial_cmp(b).unwrap());
+    v.sort_by(|a, b| a.total_cmp(&b));
     v.truncate(nmax);
     v
 }

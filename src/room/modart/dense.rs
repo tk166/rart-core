@@ -147,7 +147,7 @@ impl PoleSolver for DenseSolver {
         }
 
         // 按 |λ| 降序（= T60 降序），与 raves 的 poles_order 一致
-        pairs.sort_by(|a, b| b.0.abs().partial_cmp(&a.0.abs()).unwrap());
+        pairs.sort_by(|a, b| b.0.abs().total_cmp(&a.0.abs()));
 
         let mut set = PoleSet::default();
         for (lam, mut v, mut w) in pairs {

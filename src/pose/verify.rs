@@ -51,7 +51,7 @@ pub fn analyze(est: &[PoseSample], rf: &[PoseSample]) -> Report {
         ts.push(est[i].t_us as f64 * 1e-6);
     }
     let mut sorted = errs.clone();
-    sorted.sort_by(|a, b| a.partial_cmp(b).unwrap());
+    sorted.sort_by(|a, b| a.total_cmp(&b));
     let p95 = sorted[((n as f64 * 0.95) as usize).min(n - 1)];
     let mean = errs.iter().sum::<f64>() / n as f64;
     let max = sorted[n - 1];

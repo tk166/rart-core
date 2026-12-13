@@ -361,7 +361,7 @@ mod tests {
 
     fn stats(v: &mut Vec<f64>) -> (f64, f64, f64) {
         if v.is_empty() { return (f64::NAN, f64::NAN, f64::NAN) }
-        v.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        v.sort_by(|a, b| a.total_cmp(&b));
         let q = |p: f64| v[((v.len() - 1) as f64 * p) as usize];
         (q(0.5), q(0.9), v[v.len() - 1])
     }

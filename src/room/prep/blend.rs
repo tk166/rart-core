@@ -171,7 +171,7 @@ impl MaterialBlender for ClusterMix {
         let k = self.k.clamp(1, np.max(1));
         // 初始中心：按首频段 α 排序后均匀取 k 个
         let mut order: Vec<usize> = (0..np).collect();
-        order.sort_by(|&a, &b| patch_alpha[a][0].partial_cmp(&patch_alpha[b][0]).unwrap());
+        order.sort_by(|&a, &b| patch_alpha[a][0].total_cmp(&patch_alpha[b][0]));
         let centers: Vec<Vec<f64>> = (0..k)
             .map(|i| patch_alpha[order[i * np / k.max(1)]].clone())
             .collect();

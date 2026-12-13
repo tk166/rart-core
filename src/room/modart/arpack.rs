@@ -341,7 +341,7 @@ impl PoleSolver for ArpackSolver {
         }
         // 按 |λ| 降序（= T60 降序）
         let mut idx: Vec<usize> = (0..set.right.len()).collect();
-        idx.sort_by(|&a, &b| set.right[b].0.norm().partial_cmp(&set.right[a].0.norm()).unwrap());
+        idx.sort_by(|&a, &b| set.right[b].0.norm().total_cmp(&set.right[a].0.norm()));
         let right2 = idx.iter().map(|&i| set.right[i].clone()).collect();
         let left2 = idx.iter().map(|&i| set.left[i].clone()).collect();
         Ok(PoleSet { right: right2, left: left2 })

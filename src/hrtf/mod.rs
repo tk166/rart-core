@@ -159,7 +159,7 @@ impl Map {
             .map(|(i, x)| (dot(*x, d), i))
             .collect();
         let k = k.clamp(1, best.len());
-        best.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap());
+        best.sort_by(|a, b| b.0.total_cmp(&a.0));
         best.truncate(k);
 
         let cos_max = best[0].0.clamp(-1.0, 1.0);
@@ -463,7 +463,7 @@ mod tests {
             let want = -az.signum() * woodworth_itd(az, fs);
             errs.push((itd - want) / fs * 1e6);
         }
-        errs.sort_by(|a, b| a.abs().partial_cmp(&b.abs()).unwrap());
+        errs.sort_by(|a, b| a.abs().total_cmp(&b.abs()));
         let med = errs[errs.len() / 2];
         let mx = errs.last().copied().unwrap();
         let rms = (errs.iter().map(|e| e * e).sum::<f32>() / errs.len() as f32).sqrt();

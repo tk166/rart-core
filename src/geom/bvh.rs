@@ -125,7 +125,7 @@ impl Bvh {
         let axis = if ext[0] >= ext[1] && ext[0] >= ext[2] { 0 }
                    else if ext[1] >= ext[2] { 1 } else { 2 };
         let mut idx: Vec<u32> = tris[start..start + count].to_vec();
-        idx.sort_by(|a, b| cen[*a as usize][axis].partial_cmp(&cen[*b as usize][axis]).unwrap());
+        idx.sort_by(|a, b| cen[*a as usize][axis].total_cmp(&cen[*b as usize][axis]));
         tris[start..start + count].copy_from_slice(&idx);
         let half = count / 2;
         let l = self.build_rec(tris, cen, bb, start, half);
@@ -277,7 +277,7 @@ impl Bvh {
                 stack.push(nd.right);
             }
         }
-        out.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap());
+        out.sort_by(|a, b| a.0.total_cmp(&b.0));
         out
     }
 

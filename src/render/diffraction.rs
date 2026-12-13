@@ -782,7 +782,7 @@ mod n10c_tests {
         let occ = crate::geom::bvh::Occluder::new(&m);
         let ps = crate::geom::edges::diffraction_paths_checked(
             &occ, &e, [-3.0, 0.0, 0.0], [3.0, 0.0, 0.0], 0.0, &[], true, &|_| true);
-        let b = ps.iter().min_by(|a, b| a.excess.partial_cmp(&b.excess).unwrap()).unwrap();
+        let b = ps.iter().min_by(|a, b| a.excess.total_cmp(&b.excess)).unwrap();
         let g = WedgeGeom { n: b.wedge_n, s: b.s, r: b.r, phi_s: b.phi_s, phi_r: b.phi_r,
                             sin2_beta0: b.sin2_beta0, reflection_sign: 1.0 };
         let mut worst: f64 = 0.0;
@@ -819,7 +819,7 @@ mod n10c_tests {
             let occ = crate::geom::bvh::Occluder::new(&m);
             let ps = crate::geom::edges::diffraction_paths_checked(
                 &occ, &e, [-3.0, 0.0, 0.0], [3.0, 0.0, 0.0], 0.001, &[], true, &|_| true);
-            let b = ps.iter().min_by(|a, b| a.excess.partial_cmp(&b.excess).unwrap()).unwrap();
+            let b = ps.iter().min_by(|a, b| a.excess.total_cmp(&b.excess)).unwrap();
             let g = WedgeGeom { n: b.wedge_n, s: b.s, r: b.r, phi_s: b.phi_s, phi_r: b.phi_r,
                                 sin2_beta0: b.sin2_beta0, reflection_sign: 1.0 };
             let k = 2.0 * PI * 1000.0 / 343.0;
@@ -859,7 +859,7 @@ mod n10c_tests {
             let occ = crate::geom::bvh::Occluder::new(&m);
             let ps = crate::geom::edges::diffraction_paths_checked(
                 &occ, &e, [-3.0, 0.0, 0.0], [3.0, 0.0, 0.0], 0.001, &[], true, &|_| true);
-            let b = ps.iter().min_by(|a, b| a.excess.partial_cmp(&b.excess).unwrap()).unwrap();
+            let b = ps.iter().min_by(|a, b| a.excess.total_cmp(&b.excess)).unwrap();
             let (mut worst_soft, mut worst_hard) = (0.0f64, 0.0f64);
             println!("h={h:.2} m（路程 {:.3} m）", b.s + b.r);
             for (bi, fc) in BANDS.iter().enumerate() {

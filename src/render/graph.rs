@@ -1006,7 +1006,7 @@ mod crossover_e2e {
             };
             out.push((f, rate / (2.0 * 2.0 * PI * f), psi(SRC) * psi(DST)));
         }}}
-        out.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap());
+        out.sort_by(|a, b| a.0.total_cmp(&b.0));
         out
     }
 

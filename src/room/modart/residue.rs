@@ -136,7 +136,7 @@ pub fn to_poles(
             right: res[i].right.clone(),
         });
     }
-    modes.sort_by(|a, b| b.t60.partial_cmp(&a.t60).unwrap());
+    modes.sort_by(|a, b| b.t60.total_cmp(&a.t60));
     let mut per_band: std::collections::BTreeMap<u32, usize> = Default::default();
     for m in &modes { *per_band.entry(m.band).or_insert(0) += 1 }
     Ok(crate::bundle::Poles { modes, modes_per_band: per_band, paths: None })

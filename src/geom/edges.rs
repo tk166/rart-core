@@ -469,7 +469,7 @@ pub fn diffraction_paths_patch_self(
             occ, std::slice::from_ref(e), ps, pr, min_excess, exclude, &self_faces,
             require_shadow, check));
     }
-    out.sort_by(|a, b| a.excess.partial_cmp(&b.excess).unwrap());
+    out.sort_by(|a, b| a.excess.total_cmp(&b.excess));
     out
 }
 
@@ -575,7 +575,7 @@ pub fn diffraction_paths_self(
             sin2_beta0,
         });
     }
-    out.sort_by(|a, b| a.excess.partial_cmp(&b.excess).unwrap());
+    out.sort_by(|a, b| a.excess.total_cmp(&b.excess));
     out
 }
 
@@ -838,7 +838,7 @@ pub fn diffraction_paths_unified(
             sin2_beta0: sin2_of(ps).max(sin2_of(pr)),
         });
     }
-    out.sort_by(|a, b| a.excess.partial_cmp(&b.excess).unwrap());
+    out.sort_by(|a, b| a.excess.total_cmp(&b.excess));
     out
 }
 
@@ -975,7 +975,7 @@ pub fn diffraction_paths_double(
             out.push((i, j, q1, q2, L));
         }
     }
-    out.sort_by(|a, b| a.4.partial_cmp(&b.4).unwrap());
+    out.sort_by(|a, b| a.4.total_cmp(&b.4));
     out
 }
 

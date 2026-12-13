@@ -173,7 +173,7 @@ pub fn plane_groups(m: &MeshData, angle_deg: f64, offset_m: f64) -> Vec<PlaneGro
         }
         let l = norm(nsum);
         if l <= 1e-12 { continue }
-        let material = mat_area.into_iter().max_by(|a, b| a.1.partial_cmp(&b.1).unwrap()).map(|x| x.0).unwrap_or_default();
+        let material = mat_area.into_iter().max_by(|a, b| a.1.total_cmp(&b.1)).map(|x| x.0).unwrap_or_default();
         out.push(PlaneGroup {
             normal: scale(nsum, 1.0 / l),
             offset: osum / asum,
@@ -380,7 +380,7 @@ pub fn first_order_with(
             edge_gap_m: 0.0,
         });
     }
-    out.sort_by(|a, b| a.delay.partial_cmp(&b.delay).unwrap());
+    out.sort_by(|a, b| a.delay.total_cmp(&b.delay));
     out
 }
 
@@ -457,7 +457,7 @@ pub fn image_sources(
         }
     }
     rec(&mut seq, &mut imgs, occ, m, groups, src, dst, o, max_order, &mut out, &mut nodes, node_budget, &mut truncated);
-    out.sort_by(|a, b| a.delay.partial_cmp(&b.delay).unwrap());
+    out.sort_by(|a, b| a.delay.total_cmp(&b.delay));
     ImageSources { taps: out, nodes, truncated }
 }
 
