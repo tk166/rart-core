@@ -4,15 +4,20 @@ use rart_core::geom::edges;
 use std::time::Instant;
 
 fn main() {
-    let m = rart_core::geom::obj::load_obj(std::path::Path::new(
-        "/Users/tkalpha/prj/261208-sa-temp/geo/rs6/mesh_real.obj")).unwrap();
-    let ed = edges::extract_edges(&m, 20.0);
+    let path = std::env::args().nth(1)
+        .unwrap_or_else(|| "/Users/tkalpha/prj/261208-sa-temp/geo/rs6/mesh_real.obj".to_string());
+    let m = rart_core::geom::obj::load_obj(std::path::Path::new(&path)).unwrap();
+
     let gs = rart_core::geom::early::plane_groups(&m, 0.5, 1e-3);
     let comp = edges::triangle_components(&m);
     let occ = Occluder::new(&m);
+    let ed = edges::extract_edges_indexed(&m, 20.0, occ.bvh(), 1e-3);
     println!("三角 {}，棱 {}，平面组 {}", m.num_triangles(), ed.len(), gs.len());
-    let ps = [2.487, 2.985, 0.176];
-    let pr = [8.512, 2.985, 0.006];
+    let (ps, pr) = if path.contains("cr3") {
+        ([-2.02, 2.0, 2.38], [7.84, 0.0, 1.23])
+    } else {
+        ([2.487, 2.985, 0.176], [8.512, 2.985, 0.006])
+    };
     let combos = gs.len() * gs.len();
     println!("(源链,收链) 组合 = {}² = {}；总访问 = {} × {} = {:.2e}",
              gs.len(), combos, combos, ed.len(), (combos*ed.len()) as f64);

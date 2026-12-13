@@ -57,6 +57,11 @@ pub struct Edge {
     /// 相邻三角形索引（边界边时 `t2 = usize::MAX`）
     pub t1: usize,
     pub t2: usize,
+    /// **junction 候选三角形**（`is_junction_at` 的 broad phase，`EVAL13 §11`）。
+    ///
+    /// `None` = 未构建 ⇒ 窄相位退回**全网格扫描**（结果完全相同，只是慢）。
+    /// `Some(v)` = 只扫 `v`（**必为暴力结果的父集**，见 `Bvh::segment_candidates` 的保守性证明）。
+    pub junction_cand: Option<Vec<u32>>,
 }
 
 /// 提取"能衍射"的边：**边界边**（薄屏边缘）与**有折角的流形边**。
@@ -107,7 +112,7 @@ pub fn extract_edges(mesh: &MeshData, min_dihedral_deg: f64) -> Vec<Edge> {
             out.push(Edge {
                 a: va, b: vb, dir, length: len, n1, n2: n1,
                 wedge_n: 2.0, dihedral: 0.0, convex: false, boundary: true,
-                t1: ts[0], t2: usize::MAX,
+                t1: ts[0], t2: usize::MAX, junction_cand: None,
             });
             continue;
         }
@@ -124,10 +129,42 @@ pub fn extract_edges(mesh: &MeshData, min_dihedral_deg: f64) -> Vec<Edge> {
         out.push(Edge {
             a: va, b: vb, dir, length: len, n1, n2,
             wedge_n: wedge_n.clamp(0.05, 2.0), dihedral: beta, convex, boundary: false,
-            t1, t2,
+            t1, t2, junction_cand: None,
         });
     }
     out
+}
+
+/// 同 [`extract_edges`]，但顺带用 BVH 预计算每条棱的 **junction 候选三角形**
+/// （`EVAL13 §11`：把 `O(T)` 的窄相位扫描提到循环外）。
+///
+/// # `pad` 不能等于 `tol`（`[实测 2026-12-14]` 踩过）
+///
+/// 窄相位除了"法向距离 ≤ `tol`"，还有一条**面积松弛** `slack = tol·(|e1|+|e2|)/2`
+/// （见 `face_contains`），允许点落在三角形**外侧**。所以能通过窄相位的点，
+/// 到三角形的真实距离最大到 `√(tol² + slack²)`，而 `slack` 随**三角形边长**增长。
+/// `[实测]` RS6 里 `tol=1e-3`、边长 2.07 m ⇒ 真实距离 **1.19e-3 > pad**，
+/// 用 `pad = tol` 会**漏掉合法三角形**（判据 `tests/step0_speed_equivalence.rs` 当场抓到：
+/// 暴力命中三角 1696、候选版没命中）。
+///
+/// ⇒ 这里按全网格最长三角边自动取 `pad = tol·(1 + max(|e1|+|e2|))`，与 `slack` 的
+/// 定义同步；改 `slack` 必须同时改这里（测试会兜住）。
+pub fn extract_edges_indexed(
+    mesh: &MeshData, min_dihedral_deg: f64, bvh: &crate::geom::bvh::Bvh, tol: f64,
+) -> Vec<Edge> {
+    // 全网格最长的 (|e1|+|e2|)：`face_contains` 的 slack 上限正是它的一半乘 tol
+    let mut longest = 0.0f64;
+    for t in 0..mesh.num_triangles() {
+        let [a, b, c] = mesh.tri(t);
+        let s = norm(sub(b, a)) + norm(sub(c, a));
+        if s > longest { longest = s }
+    }
+    let pad = tol * (1.0 + longest);
+    let mut ed = extract_edges(mesh, min_dihedral_deg);
+    for e in ed.iter_mut() {
+        e.junction_cand = Some(bvh.segment_candidates(mesh, e.a, e.b, pad));
+    }
+    ed
 }
 
 /// Möller–Trumbore（与 `early.rs` 同一实现，`tmin` 用来避免自交）。
@@ -243,60 +280,53 @@ fn point_on_other_face(
     let n = mesh.num_triangles();
     for t in 0..n {
         if t == skip.0 || t == skip.1 { continue }
-        let [a, b, c] = mesh.tri(t);
-        let e1 = sub(b, a);
-        let e2 = sub(c, a);
-        let nn = cross(e1, e2);
-        let nl = norm(nn);
-        if nl <= 1e-12 { continue }
-        let nn = mul(nn, 1.0 / nl);
-        // ⚠️ `[踩过 2026-12-14]` **与棱自身相邻面共面的三角形必须排除**：一张平面常被拆成多个三角，
-        //    棱上的点会同时落在"同一张面的另一半"上。不排除就会把合法的顶棱判成 junction
-        //    （实测 RS6：LS2_MP3 / LS3_MP2 的首达从 17.2 变成 20.75 ms，**错 3.5 ms**）。
-        let off = dot(nn, a);
-        // ⚠️ 共面必须**同向**（`dot > 0`）：地板（+z）与箱体底面（−z）虽然共面，但箱底棱与地板
-        //    恰恰是 **junction**（箱子坐在上面），用 `|dot|` 会把它误排除、放出假路径。
-        if own_planes.iter().any(|(pn, po)| dot(nn, *pn) > 1.0 - 1e-6 && (off - *po).abs() < tol * 10.0) {
-            continue
-        }
-        // 面外？用**面内切向**距离判“在面上”，而不是法向距离 + 重心（更稳）
-        let d = dot(sub(p, a), nn);
-        if d.abs() > tol { continue }
-        let pp = sub(p, mul(nn, d));              // 投到该平面上
-        let a1 = norm(cross(sub(b, pp), sub(c, pp))) * 0.5;
-        let a2 = norm(cross(sub(c, pp), sub(a, pp))) * 0.5;
-        let a3 = norm(cross(sub(a, pp), sub(b, pp))) * 0.5;
-        let area = nl * 0.5;
-        let slack = tol * (norm(e1) + norm(e2)) * 0.5;
-        if a1 + a2 + a3 <= area + slack { return Some(t) }
+        if face_contains(mesh, t, p, tol, own_planes) { return Some(t) }
     }
     None
 }
 
-/// 这条棱的衍射点 `q` 是否**压在别的面上**（`junction edge`）。
+/// 同 [`point_on_other_face`]，但只遍历 `cand`（broad phase 给出的**父集**）。
 ///
-/// # 为什么必须排除（`[实测 RS5，2026-12-14]`）
-///
-/// BRAS RS5 的隔板**立在地板上**：屏底边 `z = 0` 与硬地板 `z = 0` 完全重合。
-/// 若把它当成自由棱，会得到一条 `q = (5.4875, 2.985, 0.000)` 的“衍射”路径——
-/// 而那里**声影边界根本不存在**（地板与屏是连续表面），物理上该用零场。
-///
-/// 实测后果（RS5 LS1_MP1，相对自由场）：
-/// | | 125 | 500 | 1k | 2k |
-/// |---|---|---|---|---|
-/// | 实测 | −8.0 | −17.5 | −19.1 | −21.5 |
-/// | 经典刀口（单棱）| −10.8 | −14.7 | −17.3 | −20.1 |
-/// | 我们（含屏底边 + 侧棱）| −2.6 | −12.5 | −13.1 | −19.7 |
-///
-/// ⇒ 单棱本来就在已知的 rigid/soft 物理差异内（0.43–2.30 dB），**多出来的是这条假棱**。
-///
-/// # 判据（结构性，不依赖任何实测）
-/// 棱的 `q` 落在别的三角形上 ⇒ 不是自由棱 ⇒ 该路径不计入。
-/// 注意只查 **`q` 一点**（不是整条棱）：这是最小干预——只要真正的衍射点不在别的面上，
-/// 这条棱就保留（保守，宁可多留不可错删）。
-fn is_junction_at(mesh: &MeshData, e: &Edge, q: V3, tol: f64) -> bool {
-    let skip = if e.boundary { (e.t1, e.t1) } else { (e.t1, e.t2) };
-    // 相邻面所在的平面（用于排除"同一张面上的另一半三角"，见 `point_on_other_face` 里的注释）
+/// 判定体与暴力版**逐字相同**——改的只是"扫哪些三角形"，所以结果不可能变。
+fn point_on_other_face_cand(
+    mesh: &MeshData, p: V3, tol: f64, skip: (usize, usize), own_planes: &[(V3, f64)],
+    cand: &[u32],
+) -> Option<usize> {
+    for &t32 in cand {
+        let t = t32 as usize;
+        if t == skip.0 || t == skip.1 { continue }
+        if face_contains(mesh, t, p, tol, own_planes) { return Some(t) }
+    }
+    None
+}
+
+/// 单个三角形的"点在其上"判定（`point_on_other_face` 的循环体，原样抽出）。
+fn face_contains(mesh: &MeshData, t: usize, p: V3, tol: f64, own_planes: &[(V3, f64)]) -> bool {
+    if t >= mesh.num_triangles() { return false }
+    let [a, b, c] = mesh.tri(t);
+    let e1 = sub(b, a);
+    let e2 = sub(c, a);
+    let nn = cross(e1, e2);
+    let nl = norm(nn);
+    if nl <= 1e-12 { return false }
+    let nn = mul(nn, 1.0 / nl);
+    let off = dot(nn, a);
+    if own_planes.iter().any(|(pn, po)| dot(nn, *pn) > 1.0 - 1e-6 && (off - *po).abs() < tol * 10.0) {
+        return false
+    }
+    let d = dot(sub(p, a), nn);
+    if d.abs() > tol { return false }
+    let pp = sub(p, mul(nn, d));
+    let a1 = norm(cross(sub(b, pp), sub(c, pp))) * 0.5;
+    let a2 = norm(cross(sub(c, pp), sub(a, pp))) * 0.5;
+    let a3 = norm(cross(sub(a, pp), sub(b, pp))) * 0.5;
+    let area = nl * 0.5;
+    let slack = tol * (norm(e1) + norm(e2)) * 0.5;
+    a1 + a2 + a3 <= area + slack
+}
+
+/// 棱的两侧相邻面所在平面（用于排除"同一张面上的另一半三角"，见 `point_on_other_face` 里的注释）。
+fn own_planes(mesh: &MeshData, e: &Edge) -> Vec<(V3, f64)> {
     let mut own: Vec<(V3, f64)> = Vec::new();
     let ntri = mesh.num_triangles();
     for &t in [e.t1, e.t2].iter() {
@@ -308,21 +338,48 @@ fn is_junction_at(mesh: &MeshData, e: &Edge, q: V3, tol: f64) -> bool {
         let nn = mul(nn, 1.0 / nl);
         own.push((nn, dot(nn, a)));
     }
-    point_on_other_face(mesh, q, tol, skip, &own).is_some()
+    own
 }
 
-fn fermat_point(e: &Edge, ps: V3, pr: V3) -> V3 {
-    let f = |t: f64| -> f64 {
-        let q = add(e.a, mul(e.dir, t));
-        norm(sub(ps, q)) + norm(sub(pr, q))
-    };
-    let (mut lo, mut hi) = (0.0f64, e.length);
-    for _ in 0..80 {
-        let m1 = lo + (hi - lo) / 3.0;
-        let m2 = hi - (hi - lo) / 3.0;
-        if f(m1) < f(m2) { hi = m2 } else { lo = m1 }
+fn is_junction_at(mesh: &MeshData, e: &Edge, q: V3, tol: f64) -> bool {
+    let skip = if e.boundary { (e.t1, e.t1) } else { (e.t1, e.t2) };
+    let own = own_planes(mesh, e);
+    match &e.junction_cand {
+        // 已预计算：只扫邻近三角形（父集，见 `Bvh::segment_candidates`）
+        Some(cand) => point_on_other_face_cand(mesh, q, tol, skip, &own, cand).is_some(),
+        None => point_on_other_face(mesh, q, tol, skip, &own).is_some(),
     }
-    add(e.a, mul(e.dir, 0.5 * (lo + hi)))
+}
+
+/// 棱上的**费马点**（`|S−Q| + |R−Q|` 的唯一极小点），**闭式解**。
+///
+/// # 为什么原来是错的（不是"不够快"）
+///
+/// 旧实现是 3×80 三分搜索。`L(t)` 是**严格凸**的（`Sionna RT` 技术报告附录 C 引文 [22]），
+/// 三分搜索只是在逼近它，且**在长棱 + 平坦目标上会漂移**：实测 100 m 棱上位置差 **2.66 m**
+/// （目标值只差 6e-5 m），而**位置决定衍射角** ⇒ 旧实现对长棱不精确。
+///
+/// # 闭式解（椭圆切触 / 展开法，与 Sionna 的旋转法等价）
+///
+/// 把 `S`、`R` 分解成"沿棱"与"垂直棱"两部分：
+/// `p = (S−a)·d`、`a⊥ = |S−a−p·d|`；`q`、`b⊥` 同理。
+/// 折线长度 = `√(a⊥²+(x−p)²) + √(b⊥²+(x−q)²)`，其极小点满足**斯涅尔式等角条件**，
+/// 解即 `x = (b⊥·p + a⊥·q) / (a⊥ + b⊥)`（把 `R` 展平到棱的另一侧，取直线与棱的交点）。
+/// 严格凸 ⇒ 只需把 `x` clamp 到 `[0, L]`（端点比内部极小点更优时就是端点）。
+///
+/// 退化：`a⊥ + b⊥ < 1e-12`（源、收都落在棱的直线上）⇒ 取线段中点（此时整段等长，任取）。
+fn fermat_point(e: &Edge, ps: V3, pr: V3) -> V3 {
+    let d = e.dir;
+    let us = sub(ps, e.a);
+    let ur = sub(pr, e.a);
+    let p = dot(us, d);
+    let q = dot(ur, d);
+    let a_perp = norm(sub(us, mul(d, p)));
+    let b_perp = norm(sub(ur, mul(d, q)));
+    let den = a_perp + b_perp;
+    if den < 1e-12 { return add(e.a, mul(d, 0.5 * e.length)) }
+    let x = ((b_perp * p + a_perp * q) / den).clamp(0.0, e.length);
+    add(e.a, mul(d, x))
 }
 
 /// 搜索源→接收的一阶衍射路径（**只在影区**：直达未被挡则返回空）。
@@ -1039,5 +1096,26 @@ mod tests {
             assert!((x.length - y.length).abs() < 1e-9);
             assert!((x.excess - y.excess).abs() < 1e-9);
         }
+    }
+}
+
+// ── 供判据使用的"公开探针"（`tests/step0_speed_equivalence.rs`）──────────────
+/// 见 [`fermat_point`]。
+pub fn fermat_point_public(e: &Edge, ps: V3, pr: V3) -> V3 { fermat_point(e, ps, pr) }
+
+/// 暴力版 junction 判定（忽略候选表）。
+pub fn junction_bruteforce(e: &Edge, mesh: &MeshData, q: V3, tol: f64) -> Option<usize> {
+    let skip = if e.boundary { (e.t1, e.t1) } else { (e.t1, e.t2) };
+    let own = own_planes(mesh, e);
+    point_on_other_face(mesh, q, tol, skip, &own)
+}
+
+/// 走候选表的 junction 判定。
+pub fn junction_with_candidates(e: &Edge, mesh: &MeshData, q: V3, tol: f64) -> Option<usize> {
+    let skip = if e.boundary { (e.t1, e.t1) } else { (e.t1, e.t2) };
+    let own = own_planes(mesh, e);
+    match &e.junction_cand {
+        Some(c) => point_on_other_face_cand(mesh, q, tol, skip, &own, c),
+        None => point_on_other_face(mesh, q, tol, skip, &own),
     }
 }

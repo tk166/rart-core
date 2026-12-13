@@ -42,6 +42,32 @@ struct Node {
     right: u32,
 }
 
+
+/// 线段 `a + t·d`（`t ∈ [0,1]`）是否与（各轴外扩 `pad` 的）AABB 相交。
+///
+/// 标准 slab 法；`d` 的某分量为 0 时退化成区间包含判断（不能求倒数）。
+fn seg_aabb(a: V3, d: V3, bmin: V3, bmax: V3, pad: f64) -> bool {
+    let mut t0 = 0.0f64;
+    let mut t1 = 1.0f64;
+    for k in 0..3 {
+        let lo = bmin[k] - pad;
+        let hi = bmax[k] + pad;
+        if d[k].abs() < 1e-18 {
+            // 平行于该轴：起点必须已在范围内
+            if a[k] < lo || a[k] > hi { return false }
+        } else {
+            let inv = 1.0 / d[k];
+            let mut ta = (lo - a[k]) * inv;
+            let mut tb = (hi - a[k]) * inv;
+            if ta > tb { std::mem::swap(&mut ta, &mut tb) }
+            t0 = t0.max(ta);
+            t1 = t1.min(tb);
+            if t0 > t1 { return false }
+        }
+    }
+    true
+}
+
 /// 三角形索引 BVH。
 #[derive(Debug, Clone, Default)]
 pub struct Bvh {
@@ -108,6 +134,50 @@ impl Bvh {
         self.nodes[id as usize].right = r;
         self.nodes[id as usize].count = 0; // 变内部节点
         id
+    }
+
+    /// **线段邻近查询**（保守 broad phase）：返回所有"与线段 `a`–`b` 的距离可能 ≤ `pad`"的三角形。
+    ///
+    /// # 为什么需要（`EVAL13 §11`）
+    ///
+    /// `is_junction_at` 原来对**每个查询点**遍历全网格（`O(T)`，实测 **4.7 µs/次**）。
+    /// 但衍射点 `q` **一定落在这条棱的线段上** ⇒ 能命中它的三角形必与线段邻近。
+    /// 把"哪些三角形邻近这条棱"提到循环外算一次，窄相位代码完全不变。
+    ///
+    /// # 保守性（这是唯一正确的判据）
+    ///
+    /// 若某三角形能通过窄相位（`|d(q, 面)| ≤ pad` 且投影落在三角形内），则 `q` 到该三角形的距离 ≤ `pad`，
+    /// 于是 `q` ∈ (三角形 AABB ⊕ pad)，而 `q` 又在**线段上** ⇒ 线段必与 (三角形 AABB ⊕ pad) 相交。
+    /// 节点 AABB ⊇ 叶子三角形 AABB ⇒ 用节点 AABB 剪枝不会漏。
+    /// ⇒ **返回集合一定是暴力扫描的父集**（`tests/` 里有逐三角形的父集判据）。
+    pub fn segment_candidates(&self, mesh: &MeshData, a: V3, b: V3, pad: f64) -> Vec<u32> {
+        let mut out = Vec::new();
+        if self.nodes.is_empty() { return out }
+        let d = [b[0] - a[0], b[1] - a[1], b[2] - a[2]];
+        // 退化线段（长度为 0）⇒ 按点处理，仍需能命中
+        let mut stack = vec![0u32];
+        let tri_bb = |t: usize| -> (V3, V3) {
+            let [p, q, r] = mesh.tri(t);
+            (
+                [p[0].min(q[0]).min(r[0]), p[1].min(q[1]).min(r[1]), p[2].min(q[2]).min(r[2])],
+                [p[0].max(q[0]).max(r[0]), p[1].max(q[1]).max(r[1]), p[2].max(q[2]).max(r[2])],
+            )
+        };
+        while let Some(nid) = stack.pop() {
+            let n = &self.nodes[nid as usize];
+            if !seg_aabb(a, d, n.bmin, n.bmax, pad) { continue }
+            if n.count > 0 {
+                for &t in &self.tris[n.start as usize..(n.start + n.count) as usize] {
+                    let (lo, hi) = tri_bb(t as usize);
+                    if seg_aabb(a, d, lo, hi, pad) { out.push(t) }
+                }
+            } else {
+                stack.push(n.left);
+                stack.push(n.right);
+            }
+        }
+        out.sort_unstable();
+        out
     }
 
     /// 与 [`Self::any_hit`] 相同，但额外**排除** `exclude` 里列出的三角形。
@@ -290,6 +360,8 @@ pub struct Occluder<'a> {
 
 impl<'a> Occluder<'a> {
     pub fn new(mesh: &'a MeshData) -> Self { Self { mesh, bvh: Bvh::build(mesh) } }
+    /// 底层 BVH（给 `extract_edges_indexed` 预计算 junction 候选用，`EVAL13 §11`）。
+    pub fn bvh(&self) -> &Bvh { &self.bvh }
 
     /// 线段 `p → q` 是否被挡（`skip` 用于排除相邻面）。
     /// 沿方向 `d`（单位向量）在 `(tmin, tmax)` 内是否有交点。
