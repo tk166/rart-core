@@ -785,6 +785,57 @@ pub fn diffraction_paths_unified(
     out
 }
 
+/// 棱的**平面内方位参考**（`t1` 指向材料侧、`t2 = dir × t1`），以及把方向投影后取极角。
+///
+/// `[为什么必须统一]` UTD 的 `term()` 里同时用 `φ−φ'` 与 `φ+φ'`，**对整体平移不为零**
+/// ⇒ 两条棱的 `φ=0` 参考必须各自取"面 0"，不能随便挑一个坐标轴。
+///
+/// `[口径来源]` 与 `diffraction_paths_self` 内联的那段**逐位一致**：
+/// `t1` = 「棱中点 → 相邻三角形(t1)质心」在垂直于棱平面内的投影（与绕序无关）。
+/// 双重衍射必须复用同一函数，否则单棱对、双棱错（`EVAL13 §4.2` 就是这个坑）。
+pub fn edge_frame(mesh: &MeshData, e: &Edge) -> (V3, V3) {
+    let mid = mul(add(e.a, e.b), 0.5);
+    let cen = {
+        let [p0, p1, p2] = mesh.tri(e.t1);
+        mul(add(add(p0, p1), p2), 1.0 / 3.0)
+    };
+    let d = sub(cen, mid);
+    let proj = sub(d, mul(e.dir, dot(d, e.dir)));
+    let ln = norm(proj);
+    let t1 = if ln > 1e-9 { mul(proj, 1.0 / ln) } else { unit(cross(e.n1, e.dir)) };
+    let t2 = cross(e.dir, t1);
+    (t1, t2)
+}
+
+/// 方向 `v` 在棱的平面内极角（`0..2π`，`φ=0` 沿 `edge_frame` 的 `t1`）。
+pub fn edge_angle(v: V3, e_dir: V3, t1: V3, t2: V3) -> f64 {
+    let proj = sub(v, mul(e_dir, dot(v, e_dir)));
+    let a = dot(proj, t2).atan2(dot(proj, t1));
+    if a < 0.0 { a + 2.0 * std::f64::consts::PI } else { a }
+}
+
+/// 双重衍射用的逐棱角度：`(φ_in, φ_out)`，**与单棱路径同一参考**。
+pub fn double_angles(mesh: &MeshData, e: &Edge, from: V3, to: V3) -> (f64, f64) {
+    let (t1, t2) = edge_frame(mesh, e);
+    (edge_angle(sub(from, e_mid(e)), e.dir, t1, t2),
+     edge_angle(sub(to, e_mid(e)), e.dir, t1, t2))
+}
+
+fn e_mid(e: &Edge) -> V3 { mul(add(e.a, e.b), 0.5) }
+
+/// "从 `q` 看向 `other` 的方向是否落在该棱的某个面平面内"（级联 UTD 的退化条件）。
+///
+/// `[判据]` 方向**落在面平面内** ⇔ `d ⊥ n` ⇔ `|d·n| ≈ 0`（我第一版把条件写反成 `|d·n| ≈ 1`，
+/// 守卫因此没生效——实测 13 对全被保留）。
+pub fn degenerate_along_face(mesh: &MeshData, e: &Edge, q: V3, other: V3) -> bool {
+    let d = unit(sub(other, q));
+    let _ = mesh;
+    for n in [e.n1, e.n2] {
+        if dot(d, n).abs() < 1e-6 { return true }
+    }
+    false
+}
+
 /// **二次衍射（棱 → 棱）**：`源 → q1(棱 e1) → q2(棱 e2) → 收`。
 ///
 /// # 为什么需要（`EVAL12 §6`）
@@ -842,6 +893,17 @@ pub fn diffraction_paths_double(
             if L - direct < min_excess { continue }
             if L < direct - 1e-3 { continue }              // 三角不等式
             if is_junction_at(mesh, e1, q1, 1e-3) || is_junction_at(mesh, e2, q2, 1e-3) { continue }
+            // ⛔ **级联 UTD 的退化条件**（`EVAL13 §7`，实测确认）：
+            // 若"棱1 → 棱2"的方向**落在棱1的某个面平面内**（缝的两片共面、厚屏的两条顶棱由顶面相连，
+            // 都是这种情形），则单棱 UTD 在该方向的两项**精确抵消**（`|D| ≈ 1e-17`），
+            // 级联乘积恒为 0。**不是归一化问题，无法靠系数修**——需要 uniform double coefficient
+            // （双 Fresnel 积分，见 IEEE TAP 1991 doi:10.1109/8.64428 / TAP 2005 doi:10.1109/tap.2004.841289）。
+            // 这类对直接跳过并计数，避免"加了 725 条路径却全是零"这种假象。
+            let deg1 = degenerate_along_face(mesh, e1, q1, q2);
+            let deg2 = degenerate_along_face(mesh, e2, q2, q1);
+            if deg1 || deg2 {
+                continue
+            }
             // 三段可见性（各段排除所属连通体）
             let vis = |e: &Edge| -> Vec<u32> {
                 let mut v = exclude.to_vec();
