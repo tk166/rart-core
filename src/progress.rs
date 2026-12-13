@@ -28,11 +28,14 @@
 //! ```no_run
 //! use rart_core::progress::Reporter;
 //! let mut r = Reporter::new("bake");
-//! let s = r.stage("mesh", None);          // 总量未知
-//! // … 干活 …
-//! s.done(1, "12.4 MB");
-//! let d = r.stage("diffraction", Some(96_100));
-//! d.done(2400, "LS2→MP3");
+//! {
+//!     let mut s = r.stage("mesh", None);       // 总量未知 ⇒ 不报百分比
+//!     s.done(1, "12.4 MB");
+//! }
+//! {
+//!     let mut d = r.stage("diffraction", Some(96_100));
+//!     d.done(2400, "LS2->MP3");
+//! }
 //! r.finish();
 //! ```
 

@@ -4,6 +4,7 @@
 
 pub mod diffraction;
 pub mod directivity;
+pub mod double_diffraction;
 pub mod graph;
 pub mod late;
 pub mod spatial;
