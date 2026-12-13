@@ -193,6 +193,46 @@ pub struct DiffPath {
 }
 
 /// 在边上找 Fermat 点（`|P_s−Q| + |Q−P_r|` 最小）。沿直边该函数是凸的 ⇒ 三分搜索。
+/// 三角形的**连通体**（按共享边做并查集）。
+///
+/// `[为什么不用 `MeshData::patches`]` patch 是按 `usemtl`/组来的，一个 patch 常常覆盖
+/// **整间房的所有墙**。若拿 patch 当"物件自身"去做可见性排除，房间里的墙就不再遮挡自己的棱，
+/// 会在真实场景里造出大量假路径。这里按**几何连通**划分：箱子、隔板、墙各自成一体，
+/// 与场景无关、与材质无关。
+pub fn triangle_components(mesh: &MeshData) -> Vec<u32> {
+    use std::collections::HashMap;
+    let n = mesh.num_triangles();
+    let mut parent: Vec<usize> = (0..n).collect();
+    fn find(p: &mut Vec<usize>, x: usize) -> usize {
+        let mut r = x;
+        while p[r] != r { r = p[r] }
+        let mut c = x;
+        while p[c] != c { let nx = p[c]; p[c] = r; c = nx }
+        r
+    }
+    let mut by_edge: HashMap<(u32, u32), usize> = HashMap::new();
+    for t in 0..n {
+        let f = mesh.faces[t];
+        for k in 0..3 {
+            let (a, b) = (f[k], f[(k + 1) % 3]);
+            let key = (a.min(b), a.max(b));
+            match by_edge.get(&key) {
+                Some(&t0) => {
+                    let (ra, rb) = (find(&mut parent, t0), find(&mut parent, t));
+                    if ra != rb { parent[rb] = ra }
+                }
+                None => { by_edge.insert(key, t); }
+            }
+        }
+    }
+    (0..n).map(|t| find(&mut parent, t) as u32).collect()
+}
+
+/// 连通体 `cid` 的全部三角形（用于可见性排除）。
+pub fn component_tris(comp: &[u32], cid: u32) -> Vec<u32> {
+    comp.iter().enumerate().filter(|(_, &c)| c == cid).map(|(i, _)| i as u32).collect()
+}
+
 /// **点 `p` 是否落在“别的面”上**（判 `junction edge` 用）。
 ///
 /// 返回 `Some(三角形号)`：`p` 在某个三角形内部/边界上（法向距离 ≤ `tol`），
@@ -214,7 +254,9 @@ fn point_on_other_face(
         //    棱上的点会同时落在"同一张面的另一半"上。不排除就会把合法的顶棱判成 junction
         //    （实测 RS6：LS2_MP3 / LS3_MP2 的首达从 17.2 变成 20.75 ms，**错 3.5 ms**）。
         let off = dot(nn, a);
-        if own_planes.iter().any(|(pn, po)| dot(nn, *pn).abs() > 1.0 - 1e-6 && (off - *po).abs() < tol * 10.0) {
+        // ⚠️ 共面必须**同向**（`dot > 0`）：地板（+z）与箱体底面（−z）虽然共面，但箱底棱与地板
+        //    恰恰是 **junction**（箱子坐在上面），用 `|dot|` 会把它误排除、放出假路径。
+        if own_planes.iter().any(|(pn, po)| dot(nn, *pn) > 1.0 - 1e-6 && (off - *po).abs() < tol * 10.0) {
             continue
         }
         // 面外？用**面内切向**距离判“在面上”，而不是法向距离 + 重心（更稳）
@@ -401,6 +443,7 @@ pub fn diffraction_paths_self(
     check: &dyn Fn(V3) -> bool,
 ) -> Vec<DiffPath> {
     let mesh = occ.mesh;
+    let comp = triangle_components(mesh);
     let direct = norm(sub(pr, ps));
     if require_shadow && !occ.blocked_excluding(ps, pr, None, exclude) {
         return Vec::new(); // 受照区 ⇒ 不算衍射（RAC 的门；此处**只**看 `exclude`）
@@ -418,12 +461,19 @@ pub fn diffraction_paths_self(
         // ⛔ **junction edge**：衍射点压在别的面上（如立在地板上的隔板底边）⇒ 没有声影边界，不计入。
         if is_junction_at(mesh, e, q, 1e-3) { continue }
         if !check(q) { continue }
-        // 可见性：`exclude`（外部指定）∪ `self_faces`（本物件自身，不该挡自己的棱）
-        let vis_ex: Vec<u32> = if self_faces.is_empty() {
-            exclude.to_vec()
-        } else {
+        // 可见性：`exclude`（外部指定）∪ `self_faces`（调用方指定）∪ **棱所属连通体**
+        //
+        // `[2026-12-14 统一口径]` 以前"物件自身"要靠调用方传 `self_faces`（`--diff-patch-self` 用整个
+        // patch）或干脆不传（`--diffraction`）。两者都错：
+        //   * 不传 ⇒ 物体自己挡住自己的棱（RS6：箱体的另一半顶面三角挡住"棱→接收" ⇒ **顶棱全丢**）；
+        //   * 传 patch ⇒ patch 常覆盖整间房的所有墙（按 `usemtl` 分组）⇒ 墙不再遮挡，真实场景造出假路径。
+        // 正确口径：按**几何连通体**（共享边并查集）——箱子、隔板、墙各自成一体，与材质/分组无关。
+        let vis_ex: Vec<u32> = {
             let mut v = exclude.to_vec();
             v.extend_from_slice(self_faces);
+            if let Some(&cid) = comp.get(e.t1) {
+                v.extend_from_slice(&component_tris(&comp, cid));
+            }
             v
         };
         if occ.blocked_excluding(ps, q, skip, &vis_ex) || occ.blocked_excluding(q, pr, skip, &vis_ex) { continue }
@@ -474,6 +524,95 @@ pub fn diffraction_paths_self(
 
 /// **junction edge 判据（两向）**：立在地板上的隔板，底边不该出衍射路径；
 /// 同一块隔板**悬空**时，底边必须出——否则说明我们只是"把棱禁了"，而不是"认出了 junction"。
+/// **两条通用规则的判据**（`EVAL09`）：反射点必须严格在面内；物体不得遮住自己的棱。
+#[cfg(test)]
+mod general_rules_tests {
+    use super::*;
+    use crate::geom::obj::MeshData;
+
+    /// 立在地板上的**箱体**（4.14×0.72×0.72 那种），源/收在两侧且视线被挡。
+    fn box_on_floor() -> (MeshData, [f64; 3], [f64; 3]) {
+        let (x0, x1, y0, y1, z1) = (5.14f64, 5.86f64, 0.915f64, 5.055f64, 0.72f64);
+        let mut m = MeshData::default();
+        // 地板
+        for q in [[-4.0, -4.0, 0.0], [15.0, -4.0, 0.0], [15.0, 10.0, 0.0], [-4.0, 10.0, 0.0]] {
+            m.verts.push(q);
+        }
+        m.faces.push([0, 1, 2]); m.faces.push([0, 2, 3]);
+        m.mats.push("t".into()); m.mats.push("t".into());
+        m.patches.push(0); m.patches.push(0);
+        // 箱体 8 顶点 12 三角
+        let base = m.verts.len() as u32;
+        let v = [[x0, y0, 0.0], [x1, y0, 0.0], [x1, y1, 0.0], [x0, y1, 0.0],
+                 [x0, y0, z1], [x1, y0, z1], [x1, y1, z1], [x0, y1, z1]];
+        for q in v { m.verts.push(q) }
+        let f = [[0u32, 1, 2], [0, 2, 3], [4, 6, 5], [4, 7, 6], [0, 5, 1], [0, 4, 5],
+                 [1, 6, 2], [1, 5, 6], [2, 7, 3], [2, 6, 7], [3, 4, 0], [3, 7, 4]];
+        for t in f {
+            m.faces.push([t[0] + base, t[1] + base, t[2] + base]);
+            m.mats.push("b".into());
+            m.patches.push(1);
+        }
+        (m, [2.487, 2.985, 0.176], [8.512, 2.985, 0.006])
+    }
+
+    /// **规则 1**：反射点必须严格在面内（`strict_inside_group`）。
+    ///
+    /// 反例就是实测 bug：把接收点镜像到**薄屏自己的平面**，回推的反射点正好落在屏的顶棱上
+    /// ⇒ 一条"反射段长度为 0"的退化路径与直射衍射**等幅异相**，把 18.22 ms 从 −3.9 dB 打到 −48.1 dB。
+    #[test]
+    fn reflection_point_must_be_strictly_interior() {
+        let mut m = MeshData::default();
+        // 1 m × 1 m 屏（z ∈ [0,1]），两个三角形
+        for q in [[0.0, -0.5, 0.0], [0.0, 0.5, 0.0], [0.0, 0.5, 1.0], [0.0, -0.5, 1.0]] {
+            m.verts.push(q);
+        }
+        m.faces.push([0, 1, 2]); m.faces.push([0, 2, 3]);
+        m.mats.push("s".into()); m.mats.push("s".into());
+        m.patches.push(0); m.patches.push(0);
+        let gs = crate::geom::early::plane_groups(&m, 0.5, 1e-3);
+        let g = &gs[0];
+        // 屏在 (y,z) 平面：角 (-0.5,0),(0.5,0),(0.5,1),(-0.5,1)，对角缝 (-0.5,0)→(0.5,1)
+        let interior = [0.0, 0.2, 0.2];     // 三角 A 内部
+        let on_edge = [0.0, 0.0, 1.0];      // **顶棱**中点（组边界）
+        let on_diagonal = [0.0, 0.0, 0.5];  // **对角缝**中点（组内部边，两三角共用）
+        assert!(crate::geom::early::strict_inside_group(&m, g, interior, 1e-3, 1e-3),
+                "面内点应通过");
+        assert!(!crate::geom::early::strict_inside_group(&m, g, on_edge, 1e-3, 1e-3),
+                "**棱上的点必须被拒**（这就是退化反射的来源）");
+        // 对角线是**组内部**的边（两个三角共用）⇒ 不应当作边界
+        assert!(crate::geom::early::strict_inside_group(&m, g, on_diagonal, 1e-3, 1e-3),
+                "组内部的公共边不算边界，不应误杀");
+    }
+
+    /// **规则 2**：物体不得遮住自己的棱（连通体排除），但**仍要遮住别人**。
+    ///
+    /// 前者若不做 ⇒ RS6 的顶棱全丢（箱体的另一半顶面三角挡住"棱→接收"）；
+    /// 后者若做过头（把连通体也放进阴影门）⇒ 箱子看上去"不挡"，整条路径被当成受照区丢掉。
+    #[test]
+    fn object_does_not_shadow_its_own_edge_but_still_blocks() {
+        let (m, src, rcv) = box_on_floor();
+        let occ = crate::geom::bvh::Occluder::new(&m);
+        let ed = extract_edges(&m, 20.0);
+        let comp = triangle_components(&m);
+        // 连通体数量：地板 1 + 箱体 1 = 2（箱体的 6 个面必须连成**一个**体）
+        let n_comp = comp.iter().collect::<std::collections::BTreeSet<_>>().len();
+        println!("连通体 {n_comp} 个（应 2）");
+        assert_eq!(n_comp, 2, "箱体六个面应连成一个连通体");
+        let paths = diffraction_paths_unified(&occ, &ed, src, rcv, 0.001, &[], true, &comp, &|_| true);
+        println!("统一口径路径 {} 条", paths.len());
+        for p in &paths { println!("   t={:7.3} ms L={:.3} q=({:.2},{:.2},{:.2})",
+                                   p.length / 343.0 * 1e3, p.length, p.point[0], p.point[1], p.point[2]); }
+        assert!(paths.iter().any(|p| (p.point[2] - 0.72).abs() < 1e-6),
+                "箱体顶棱必须给出路径（连通体排除生效）");
+        // 阴影门仍然工作：把箱子挪走前，直达必须判"被挡"
+        let d = [rcv[0] - src[0], rcv[1] - src[1], rcv[2] - src[2]];
+        let n = (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt();
+        assert!(occ.blocked_ray(src, [d[0] / n, d[1] / n, d[2] / n], 1e-9, n - 1e-3, None),
+                "箱体必须仍然挡住直达（连通体排除**不得**进阴影门）");
+    }
+}
+
 #[cfg(test)]
 mod junction_tests {
     use super::*;
@@ -562,6 +701,88 @@ mod junction_tests {
         assert!(paths.iter().any(|p| (p.point[2] - 0.5).abs() < 1e-6),
                 "悬空屏的底边必须给出路径（否则是误杀）");
     }
+}
+
+/// **统一的一阶衍射路径搜索**（一场景无关的两集分离）。
+///
+/// # 两个排除集，各管一件事（这是本项目踩过两次的坑）
+///
+/// | 用途 | 排除集 | 为什么 |
+/// |---|---|---|
+/// | **阴影门**（"受照区不算衍射"）| `exclude_refl`（镜像链用到的反射面）| 镜像点位于反射面另一侧，不排除就整条被判"被挡" |
+/// | **衍射段可见性** | `exclude_refl` ∪ **棱所属连通体** | 物体不能遮住自己的棱（箱体的另一半顶面三角会挡住"棱→接收"）|
+///
+/// ⛔ **绝不能把连通体也放进阴影门**：那样箱子看上去"不挡"，`require_shadow` 的判据就反过来，
+/// 整条路径被当成受照区丢掉（`EVAL06 §`/`RS6` 就是这么翻的车）。
+///
+/// `comp` 由 [`triangle_components`] 预先算好（一次，全网格）。
+#[allow(clippy::too_many_arguments)]
+pub fn diffraction_paths_unified(
+    occ: &crate::geom::bvh::Occluder<'_>, edges: &[Edge], ps: V3, pr: V3,
+    min_excess: f64, exclude_refl: &[u32], require_shadow: bool, comp: &[u32],
+    check: &dyn Fn(V3) -> bool,
+) -> Vec<DiffPath> {
+    let mesh = occ.mesh;
+    let direct = norm(sub(pr, ps));
+    if require_shadow && !occ.blocked_excluding(ps, pr, None, exclude_refl) {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    for (i, e) in edges.iter().enumerate() {
+        let q = fermat_point(e, ps, pr);
+        let s = norm(sub(ps, q));
+        let r = norm(sub(q, pr));
+        if s < 1e-9 || r < 1e-9 { continue }
+        // ⛔ **三角不等式**：任何路径的总长度不可能短于源-收直线距离。
+        //    `[实测 2026-12-14]` 放进"反射链 + 衍射"后，出现 L=5.8836 m 的路径（直达 6.027 m）——
+        //    物理上不可能，说明该链的展开点落在了不该落的位置（`p` 不在 `img→q` 之间这类退化）。
+        //    这是一条**与场景无关**的硬不变量，用 1 mm 容差兜住数值误差。
+        if s + r < direct - 1e-3 { continue }
+        let excess = s + r - direct;
+        if excess < min_excess { continue }
+        if is_junction_at(mesh, e, q, 1e-3) { continue }
+        // ⛔ **反射链可行性**（含"反射点必须严格在面内"）——漏掉这一步，退化反射会回来：
+        //    "把接收点镜像到薄屏自己的平面" ⇒ 反射点 == 衍射点 ⇒ 同一条路径算两遍、异相抵消
+        //    （实测 RS5：18.22 ms 从 −3.9 dB 掉到 −48 dB）。
+        if !check(q) { continue }
+        let skip = if e.boundary { Some((e.t1, e.t1)) } else { Some((e.t1, e.t2)) };
+        let mut vis_ex: Vec<u32> = exclude_refl.to_vec();
+        if e.t1 < comp.len() {
+            vis_ex.extend_from_slice(&component_tris(comp, comp[e.t1]));
+        } else {
+            vis_ex.push(e.t1 as u32);
+        }
+        if occ.blocked_excluding(ps, q, skip, &vis_ex) || occ.blocked_excluding(q, pr, skip, &vis_ex) { continue }
+        // 楔形方位角参考（与 `diffraction_paths_self` 同口径，见那里的注释）
+        let t1 = {
+            let mid = mul(add(e.a, e.b), 0.5);
+            let [p0, p1, p2] = mesh.tri(e.t1);
+            let cen = mul(add(add(p0, p1), p2), 1.0 / 3.0);
+            let d = sub(cen, mid);
+            let proj = sub(d, mul(e.dir, dot(d, e.dir)));
+            let ln = norm(proj);
+            if ln > 1e-9 { mul(proj, 1.0 / ln) } else { unit(cross(e.n1, e.dir)) }
+        };
+        let t2 = cross(e.dir, t1);
+        let ang = |v: V3| -> f64 {
+            let proj = sub(v, mul(e.dir, dot(v, e.dir)));
+            let a = dot(proj, t2).atan2(dot(proj, t1));
+            if a < 0.0 { a + 2.0 * std::f64::consts::PI } else { a }
+        };
+        let sin2_of = |from: V3| -> f64 {
+            let d = sub(from, q);
+            let ln = norm(d).max(1e-12);
+            let c = dot(d, e.dir) / ln;
+            (1.0 - c * c).clamp(0.0, 1.0)
+        };
+        out.push(DiffPath {
+            edge: i, point: q, s, r, length: s + r, excess,
+            wedge_n: e.wedge_n, phi_s: ang(sub(ps, q)), phi_r: ang(sub(pr, q)),
+            sin2_beta0: sin2_of(ps).max(sin2_of(pr)),
+        });
+    }
+    out.sort_by(|a, b| a.excess.partial_cmp(&b.excess).unwrap());
+    out
 }
 
 #[cfg(test)]

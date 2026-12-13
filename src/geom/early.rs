@@ -250,6 +250,60 @@ pub fn point_in_group_tri(m: &MeshData, g: &PlaneGroup, p: [f64; 3], tol: f64) -
     None
 }
 
+/// **严格内部**：点 `p` 落在平面组内，且离该组**边界**至少 `margin` 米。
+///
+/// # 为什么需要（`[实测 RS5，2026-12-14]`）
+///
+/// `point_in_group_tri` 只判"点在某个三角形内（含边界）"。用镜像链做**衍射**时，
+/// 若把接收点镜像到**薄屏自己的平面**，回推的"反射点"会**正好落在屏的顶棱上**——
+/// 于是出现一条"反射段长度为 0"的退化路径：路程与直射衍射完全相同、但 `φr` 从自由侧
+/// 翻到材料侧，UTD 支路变号。实测后果（RS5 LS1_MP1）：
+///
+/// | 路径 | L | φs | φr | 18.22 ms 处幅度 |
+/// |---|---|---|---|---|
+/// | 直射衍射 | 6.2500 | 285.48° | 74.64° | −3.9 dB（相对峰）|
+/// | + 屏平面镜像 | 6.2500 | 285.48° | **285.36°** | **−48.1 dB**（相干抵消）|
+///
+/// ⇒ 一通"多算了 20 条路径"的假象，本质是**同一条路径被算了两次且异相**。
+/// 物理上"在反射面的边缘上做反射"没有意义 ⇒ 反射点必须落在**严格内部**。
+pub fn strict_inside_group(
+    m: &MeshData, g: &PlaneGroup, p: [f64; 3], tol: f64, margin: f64,
+) -> bool {
+    if point_in_group_tri(m, g, p, tol).is_none() { return false }
+    if margin <= 0.0 { return true }
+    // 组的**边界边**：只属于本组一个三角形的边
+    let mut seen: Vec<(u32, u32, usize)> = Vec::new();
+    for &ti in &g.tris {
+        let t = m.faces[ti as usize];
+        for k in 0..3 {
+            let (a, b) = (t[k], t[(k + 1) % 3]);
+            let key = (a.min(b), a.max(b));
+            if let Some(e) = seen.iter_mut().find(|e| (e.0, e.1) == key) {
+                e.2 += 1;
+            } else {
+                seen.push((key.0, key.1, 1));
+            }
+        }
+    }
+    let mut best = f64::INFINITY;
+    for (a, b, cnt) in seen {
+        if cnt != 1 { continue }
+        let (pa, pb) = (m.verts[a as usize], m.verts[b as usize]);
+        best = best.min(dist_point_seg(p, pa, pb));
+    }
+    best > margin
+}
+
+/// 点到线段距离。
+fn dist_point_seg(p: [f64; 3], a: [f64; 3], b: [f64; 3]) -> f64 {
+    let ab = sub(b, a);
+    let l2 = dot(ab, ab);
+    if l2 <= 1e-18 { return norm(sub(p, a)) }
+    let t = (dot(sub(p, a), ab) / l2).clamp(0.0, 1.0);
+    let q = [a[0] + ab[0] * t, a[1] + ab[1] * t, a[2] + ab[2] * t];
+    norm(sub(p, q))
+}
+
 /// 一次一阶反射求解的全部参数。
 #[derive(Debug, Clone, Copy)]
 pub struct EarlyOpts {

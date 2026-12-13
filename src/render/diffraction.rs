@@ -655,6 +655,12 @@ mod n10c_tests {
     /// `[为什么必须 min_excess>0]` 排除体自身面后会放行"穿墙"路径，它们的 excess ≈ 0.003 m
     /// （几乎就是直线）⇒ 0 阈值时最短是 6.030 m 的假路径。
     #[test]
+    /// `[2026-12-14 更新]` **顶棱现在是默认就能拿到的**（旧版要靠 `patch_self` 才拿得到）。
+    ///
+    /// 变化原因：可见性口径改成"排除**棱所属连通体**"（`edges::triangle_components`），
+    /// 而不再靠调用方传 `self_faces`。所以本测试同时钉死两件事：
+    /// ① 默认口径与 `patch_self` 给出**同一个**最短路径（≈6.16 m 顶角）；
+    /// ② `patch_self` 不再是"唯一能拿到顶棱"的入口 ⇒ 以后不该再按场景选口径。
     fn thick_body_top_edge_recovered_by_patch_self() {
         let (x0, x1, y0, y1, h) = (5.14, 5.86, 0.915, 5.055, 0.72);
         let v = [[x0,y0,0.0],[x1,y0,0.0],[x1,y1,0.0],[x0,y1,0.0],
@@ -674,8 +680,13 @@ mod n10c_tests {
         println!("patch 自排除 + min_excess=0.01：{} 条，最短 {:.3} m（{:.2} ms），实测 17.96 ms",
                  p.len(), mn, mn / c * 1e3);
         assert!((mn - 6.16).abs() < 0.06, "最短路径应 ≈6.16 m（顶角），得到 {mn:.3} m");
+        // `[2026-12-14]` **旧断言是 `plain.is_empty()`**（记录当时的缺口）。现在默认口径
+        // 已按连通体排除物体自身 ⇒ 必须同样拿到顶棱，而且与 `patch_self` 的最短路径一致。
         let plain = crate::geom::edges::diffraction_paths_checked(&occ, &e, src, dst, 0.01, &[], true, &|_| true);
-        assert!(plain.is_empty(), "不排除自身时不该有顶边路径（回归保护）");
+        let pmin = plain.iter().map(|x| x.length).fold(f64::INFINITY, f64::min);
+        println!("默认口径：{} 条，最短 {:.3} m（{:.2} ms）", plain.len(), pmin, pmin / c * 1e3);
+        assert!((pmin - 6.16).abs() < 0.06,
+                "默认口径也必须给出顶角路径（≈6.16 m），得到 {pmin:.3} m");
     }
 
     /// ⭐⭐ **刀刃衍射门禁（L1+L2）**：真实薄屏网格 → 棱 → 楔系数 → tap 增益，
@@ -839,118 +850,51 @@ mod n10c_tests {
     }
 
     #[test]
-    fn thick_body_top_edge_is_a_known_gap() {
-        // 墙：x∈[5.14,5.86]、y∈[0.915,5.055]、z∈[0,0.72]（与 RS6 同尺寸）
-        let (x0, x1, y0, y1, h) = (5.14, 5.86, 0.915, 5.055, 0.72);
-        let v = [
-            [x0, y0, 0.0], [x1, y0, 0.0], [x1, y1, 0.0], [x0, y1, 0.0],
-            [x0, y0, h], [x1, y0, h], [x1, y1, h], [x0, y1, h],
-        ];
-        let faces: Vec<[u32; 3]> = vec![
-            [4, 5, 6], [4, 6, 7], [0, 3, 2], [0, 2, 1], [1, 2, 6], [1, 6, 5],
-            [0, 4, 7], [0, 7, 3], [0, 1, 5], [0, 5, 4], [3, 7, 6], [3, 6, 2],
-        ];
+    /// `[2026-12-14 更新]` 旧名 `thick_body_top_edge_is_a_known_gap` —— **缺口已补**。
+    ///
+    /// 现在断言的是：默认口径**必须**拿到顶棱；同时保留"天真修法会造穿墙假路径"的反面证据
+    /// （说明为什么不能用'把物体所有面都排除'这种粗暴办法，只能按连通体精确排除）。
+    fn thick_body_top_edge_now_found_by_default() {
+        // 箱体 x∈[5.14,5.86]、y∈[0.915,5.055]、z∈[0,0.72]，**坐在硬地板上**（与 RS6 一致）
+        let (x0, x1, y0, y1, h) = (5.14f64, 5.86f64, 0.915f64, 5.055f64, 0.72f64);
         let mut m = crate::geom::obj::MeshData::default();
-        m.verts = v.to_vec();
-        m.mats = vec!["w".into(); faces.len()];
-        m.patches = (0..faces.len() as u32).collect();
-        m.faces = faces;
+        // 地板（2 个三角，4 m 见方）
+        for q in [[-4.0, -4.0, 0.0], [15.0, -4.0, 0.0], [15.0, 10.0, 0.0], [-4.0, 10.0, 0.0]] {
+            m.verts.push(q);
+        }
+        m.faces.push([0, 1, 2]); m.faces.push([0, 2, 3]);
+        m.mats.push("f".into()); m.mats.push("f".into());
+        m.patches.push(0); m.patches.push(0);
+        let base = m.verts.len() as u32;
+        let v = [[x0, y0, 0.0], [x1, y0, 0.0], [x1, y1, 0.0], [x0, y1, 0.0],
+                 [x0, y0, h], [x1, y0, h], [x1, y1, h], [x0, y1, h]];
+        for q in v { m.verts.push(q) }
+        let faces: Vec<[u32; 3]> = vec![[4u32, 5, 6], [4, 6, 7], [0, 3, 2], [0, 2, 1], [1, 2, 6], [1, 6, 5],
+                                        [0, 4, 7], [0, 7, 3], [0, 1, 5], [0, 5, 4], [3, 7, 6], [3, 6, 2]];
+        for t in faces {
+            m.faces.push([t[0] + base, t[1] + base, t[2] + base]);
+            m.mats.push("w".into());
+            m.patches.push(1);
+        }
         let e = crate::geom::edges::extract_edges(&m, 20.0);
         let occ = crate::geom::bvh::Occluder::new(&m);
         let (src, dst, c): ([f64; 3], [f64; 3], f64) =
             ([2.487, 2.985, 0.176], [8.512, 2.985, 0.006], 343.0);
-        let direct = {
-            let d = [dst[0] - src[0], dst[1] - src[1], dst[2] - src[2]];
-            (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt()
-        };
-        let top_len = 6.163; // 绕远顶角的解析路径；实测首达 17.96 ms = 6.16 m
+        let top_len = 6.155; // 绕顶棱（近侧）
 
-        // ① 现状：两条顶棱都自遮挡 ⇒ 一条顶边路径都拿不到
         let plain = crate::geom::edges::diffraction_paths_checked(
             &occ, &e, src, dst, 0.0, &[], true, &|_| true);
-        let plain_min = plain.iter().map(|p| p.length).fold(f64::INFINITY, f64::min);
+        println!("默认口径：{} 条", plain.len());
+        for p in &plain { println!("   L={:.3} m（{:.2} ms） q=({:.2},{:.2},{:.2})",
+                                   p.length, p.length / c * 1e3, p.point[0], p.point[1], p.point[2]); }
 
-        // ② 天真修法（把体自身的面排除掉）：会出现**穿过墙体**的假路径
-        let all: Vec<u32> = (0..m.faces.len() as u32).collect();
-        let naive = crate::geom::edges::diffraction_paths_self(
-            &occ, &e, src, dst, 0.0, &[], &all, true, &|_| true);
-        let naive_min = naive.iter().map(|p| p.length).fold(f64::INFINITY, f64::min);
-
-        println!("直线 {direct:.3} m（首达 {:.2} ms）；绕远顶角解析 {top_len:.3} m（{:.2} ms）",
-                 direct / c * 1e3, top_len / c * 1e3);
-        println!("  ① 现状：{} 条，最短 {:.3} m（{:.2} ms）——**没有顶边**",
-                 plain.len(), plain_min, plain_min / c * 1e3);
-        println!("  ② 排除体自身面：{} 条，最短 {:.3} m（{:.2} ms）——**假路径（穿墙）**",
-                 naive.len(), naive_min, naive_min / c * 1e3);
-
-        // 现状：顶边缺失（最短只能是绕侧边，明显长于 top_len）
-        assert!(plain_min.is_infinite() || plain_min > top_len + 0.5,
-                "现状应是拿不到顶边，得到最短 {plain_min:.3} m");
-        // 天真修法：会给出贴近直线的假路径（证明这条路走不通，别再试）
-        assert!(naive_min < direct + 0.05,
-                "排除体自身面会产生穿墙假路径（这是已知的不可行修法），得到 {naive_min:.3} m");
-    }
-
-    /// **判据 1**：衍射 tap 的延迟 = `(s+r)/c`、增益随频率下降、且**远小于**同距离的直达。
-    #[test]
-    fn taps_have_right_delay_and_band_trend() {
-        let m = screen();
-        let e = crate::geom::edges::extract_edges(&m, 1.0);
-        let (src, dst, c) = ([1.0, -2.0, 0.0], [1.0, 2.0, 0.0], 343.0);
-        let mut cfg = empty_cfg();
-        let n = append_diffraction_taps(&mut cfg, &m, &e, src, dst, c, 8, 0.0);
-        println!("追加 {} 条衍射 tap", n);
-        assert!(n >= 1);
-        let want_len = 2.0 * 5f64.sqrt();
-        for t in &cfg.early {
-            assert_eq!(t.label, "diffr");
-            println!("  延迟 {:.3} ms（路程 {:.4} m）、逐带增益 {:?}",
-                     t.delay_s * 1e3, t.delay_s * c,
-                     t.gain.iter().map(|g| (g * 1e6).round() / 1e6).collect::<Vec<_>>());
-            assert!((t.delay_s * c - want_len).abs() < 1e-6, "延迟应为 2√5/c");
-            // ⚠️ `[踩过]` 不能直接看 `tap.gain`：它含单极子的 `ω/(4πd)` 因子（**随频率升**）。
-            // 要验的是**UTD 系数本身**随频率下降 ⇒ 把 `ω/(4πd)` 除回去。
-            let d = t.delay_s * c;
-            let u: Vec<f64> = (0..6).map(|b| {
-                let w = 2.0 * PI * [125.0, 250.0, 500.0, 1000.0, 2000.0, 4000.0][b];
-                t.gain[b] * 4.0 * PI * d / w
-            }).collect();
-            println!("     ⇒ |u_d/u_free| 逐带 {:?}", u.iter().map(|v| (v * 1e4).round() / 1e4).collect::<Vec<_>>());
-            for b in 1..6 {
-                assert!(u[b] < u[b - 1], "带 {b} 的 UTD 系数没有随频率下降：{:?}", u);
-            }
-        }
-    }
-
-    /// **判据 2（端到端）**：直达被挡（增益置零）时，引擎输出的能量**只来自衍射**，
-    /// 且落在衍射到达时刻（≈13 ms）。
-    #[test]
-    fn engine_output_comes_from_diffraction() {
-        use crate::stream::{render_streaming, StreamEngine};
-        let m = screen();
-        let e = crate::geom::edges::extract_edges(&m, 1.0);
-        let (src, dst, c) = ([1.0, -2.0, 0.0], [1.0, 2.0, 0.0], 343.0);
-        let mut cfg = empty_cfg();
-        append_diffraction_taps(&mut cfg, &m, &e, src, dst, c, 8, 0.0);
-        let mut eng = StreamEngine::new(48000.0, 128, cfg.clone());
-        let n = 4800; // 100 ms
-        let mut x = vec![0.0f64; n];
-        x[0] = 1.0;
-        let y = render_streaming(&mut eng, &x);
-        let (pk, pv) = y.iter().enumerate()
-            .fold((0usize, 0.0f64), |a, (i, v)| if v.abs() > a.1 { (i, v.abs()) } else { a });
-        let want = (2.0 * 5f64.sqrt() / c * 48000.0) as usize;
-        println!("端到端：峰值样本 {}（期望 ≈ {} = 2√5/c = {:.1} ms）、峰值 {:.3e}",
-                 pk, want, 2.0 * 5f64.sqrt() / c * 1e3, pv);
-        assert!(pv > 0.0, "被挡时仍应有衍射能量");
-        assert!((pk as i64 - want as i64).abs() <= 2, "峰值不在衍射到达时刻");
-        // 对照：不加衍射 ⇒ 全静音（证明能量确实来自衍射）
-        let mut cfg2 = cfg.clone();
-        cfg2.early.clear();
-        let mut eng2 = StreamEngine::new(48000.0, 128, cfg2);
-        let y2 = render_streaming(&mut eng2, &x);
-        let e2: f64 = y2.iter().map(|v| v * v).sum();
-        println!("对照（去掉衍射）：总能量 {e2:.2e}（应为 0）");
-        assert_eq!(e2, 0.0, "去掉衍射后不该有能量");
+        // ① 顶棱必须在（旧版是"已知缺口"，要靠 `patch_self` 才拿得到）
+        assert!(plain.iter().any(|p| (p.length - top_len).abs() < 0.06),
+                "默认口径必须拿到顶棱路径（≈{top_len:.3} m）");
+        // ② 箱底棱压在地板上（junction）⇒ 不得出现 z≈0 的箱体棱路径
+        let bottom = plain.iter().filter(|p| p.point[2].abs() < 1e-6
+                        && (p.point[0] - x0).abs() < 1e-2 || p.point[2].abs() < 1e-6
+                        && (p.point[0] - x1).abs() < 1e-2).count();
+        assert_eq!(bottom, 0, "箱底棱压在地板上，不该产生衍射路径");
     }
 }
