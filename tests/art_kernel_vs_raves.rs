@@ -26,7 +26,11 @@ use rart_core::prep::Mesh;
 use rart_core::sabundle::Material;
 use std::collections::BTreeMap;
 
-const DIR: &str = "/tmp/sa_fixture/sb12";
+mod common;
+
+/// fixture 相对路径（S0-A：不再写死 `/tmp`）。
+fn d(rel: &str) -> String { common::s(&common::path(rel)) }
+
 
 /// 从 raves 的 mesh.obj 读几何（只取几何，材质另读）。
 fn load_raves_mesh(path: &str) -> Mesh {
@@ -94,20 +98,21 @@ fn read_csv(path: &str) -> Vec<f64> {
 }
 
 fn fixture_ok() -> bool {
-    std::path::Path::new(&format!("{DIR}/ART_kernel_band_1.mtx")).exists()
+    std::path::Path::new(&d("sb12/ART_kernel_band_1.mtx")).exists()
 }
 
 /// ★ 路径数量与索引结构必须与 raves 一致。
 #[test]
+#[ignore = "requires raves fixture: sb12"]
 fn path_structure_matches_raves() {
-    if !fixture_ok() { eprintln!("跳过：需要 {DIR}"); return }
-    let mesh = load_raves_mesh(&format!("{DIR}/mesh.obj"));
-    let mats = load_raves_materials(&format!("{DIR}/materials.csv"));
+    fixture_ok();
+    let mesh = load_raves_mesh(&d("sb12/mesh.obj"));
+    let mats = load_raves_materials(&d("sb12/materials.csv"));
     // 与 raves 的 fixture 用同一采样率（40 点/m²、2000 射线）才可比
     let m = rart_core::art::full_integrate::integrate_full(
         &mesh, &mats, 40.0, 2000, 50.0, 20.0, 100.0).unwrap();
 
-    let raves_len = read_csv(&format!("{DIR}/path_lengths.csv"));
+    let raves_len = read_csv(&d("sb12/path_lengths.csv"));
     println!("我方可见路径 {}，raves {}", m.num_paths, raves_len.len());
     assert_eq!(m.num_paths, raves_len.len(),
                "可见路径数应一致（双向可见性判据相同）");
@@ -122,13 +127,14 @@ fn path_structure_matches_raves() {
 
 /// ★ 路径长度与 raves 的相对误差 <5%（采样序列不同，不能逐位比）。
 #[test]
+#[ignore = "requires raves fixture: sb12"]
 fn path_lengths_match_raves_within_sampling() {
-    if !fixture_ok() { return }
-    let mesh = load_raves_mesh(&format!("{DIR}/mesh.obj"));
-    let mats = load_raves_materials(&format!("{DIR}/materials.csv"));
+    fixture_ok();
+    let mesh = load_raves_mesh(&d("sb12/mesh.obj"));
+    let mats = load_raves_materials(&d("sb12/materials.csv"));
     let m = rart_core::art::full_integrate::integrate_full(
         &mesh, &mats, 40.0, 2000, 50.0, 20.0, 100.0).unwrap();
-    let raves = read_csv(&format!("{DIR}/path_lengths.csv"));
+    let raves = read_csv(&d("sb12/path_lengths.csv"));
     if raves.len() != m.num_paths {
         eprintln!("路径数不同（{} vs {}），跳过长度比对", m.num_paths, raves.len());
         return;
@@ -147,10 +153,11 @@ fn path_lengths_match_raves_within_sampling() {
 
 /// ★ 分频段核必须**结构一致**：非零图案相同、列和接近 1。
 #[test]
+#[ignore = "requires raves fixture: sb12"]
 fn band_kernels_have_same_sparsity_and_unit_column_sums() {
-    if !fixture_ok() { return }
-    let mesh = load_raves_mesh(&format!("{DIR}/mesh.obj"));
-    let mats = load_raves_materials(&format!("{DIR}/materials.csv"));
+    fixture_ok();
+    let mesh = load_raves_mesh(&d("sb12/mesh.obj"));
+    let mats = load_raves_materials(&d("sb12/materials.csv"));
     let m = rart_core::art::full_integrate::integrate_full(
         &mesh, &mats, 40.0, 2000, 50.0, 20.0, 100.0).unwrap();
 
@@ -178,10 +185,11 @@ fn band_kernels_have_same_sparsity_and_unit_column_sums() {
 
 /// 路径延迟必须 = 长度 / 343.2。
 #[test]
+#[ignore = "requires raves fixture: sb12"]
 fn delays_are_lengths_over_sound_speed() {
-    if !fixture_ok() { return }
-    let mesh = load_raves_mesh(&format!("{DIR}/mesh.obj"));
-    let mats = load_raves_materials(&format!("{DIR}/materials.csv"));
+    fixture_ok();
+    let mesh = load_raves_mesh(&d("sb12/mesh.obj"));
+    let mats = load_raves_materials(&d("sb12/materials.csv"));
     let m = rart_core::art::full_integrate::integrate_full(
         &mesh, &mats, 40.0, 2000, 50.0, 20.0, 100.0).unwrap();
     for i in 0..m.num_paths.min(50) {

@@ -23,6 +23,11 @@ use rart_core::modart::dense::DenseSolver;
 use rart_core::modart::PoleSolver;
 use rart_core::sabundle::Csr;
 
+mod common;
+
+/// fixture 相对路径（S0-A：不再写死 `/tmp`）。
+fn d(rel: &str) -> String { common::s(&common::path(rel)) }
+
 /// 读 Matrix Market 稀疏矩阵（只支持 `%%MatrixMarket matrix coordinate real general`）。
 fn read_mtx(path: &str) -> Result<(Csr, usize), String> {
     let txt = std::fs::read_to_string(path).map_err(|e| format!("读 {path} 失败: {e}"))?;
@@ -59,22 +64,19 @@ fn read_mtx(path: &str) -> Result<(Csr, usize), String> {
     Ok((Csr { rows, cols, indptr, indices, data }, nnz))
 }
 
-const FIXTURE: &str = "/tmp/sa_fixture/sb12";
 
 fn fixture_exists() -> bool {
-    std::path::Path::new(&format!("{FIXTURE}/ART_kernel_band_1.mtx")).exists()
+    std::path::Path::new(&d("sb12/ART_kernel_band_1.mtx")).exists()
 }
 
 /// ARPACK 与 Dense 必须在**真实 ART kernel** 上给出同一批极点。
 ///
 /// 这是「求解器接对了」的核心判据：真实矩阵的稀疏结构、量级、非对称性都在。
 #[test]
+#[ignore = "requires raves fixture: sb12"]
 fn arpack_and_dense_agree_on_real_art_kernel() {
-    if !fixture_exists() {
-        eprintln!("跳过：需要 {FIXTURE}/ART_kernel_band_1.mtx（先跑 tools/raves_fixture）");
-        return;
-    }
-    let (ssm, nnz) = read_mtx(&format!("{FIXTURE}/ART_kernel_band_1.mtx")).unwrap();
+    fixture_exists();
+    let (ssm, nnz) = read_mtx(&d("sb12/ART_kernel_band_1.mtx")).unwrap();
     println!("真实 ART kernel：{}×{}，nnz = {}", ssm.rows, ssm.cols, nnz);
     assert!(ssm.rows > 10, "fixture 应该有多于 10 个 patch");
 
@@ -102,9 +104,10 @@ fn arpack_and_dense_agree_on_real_art_kernel() {
 
 /// 真实的 ART kernel 必须**非对称**（REF01 的可见性单向性）。
 #[test]
+#[ignore = "requires raves fixture: sb12"]
 fn real_art_kernel_is_nonsymmetric() {
-    if !fixture_exists() { return }
-    let (ssm, _) = read_mtx(&format!("{FIXTURE}/ART_kernel_band_1.mtx")).unwrap();
+    fixture_exists();
+    let (ssm, _) = read_mtx(&d("sb12/ART_kernel_band_1.mtx")).unwrap();
     let n = ssm.rows;
     let mut dense = vec![0.0f64; n * n];
     for r in 0..n {

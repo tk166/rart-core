@@ -15,7 +15,11 @@ use rart_core::modart::complex_poles::split;
 use rart_core::modart::PoleSolver;
 use rart_core::sabundle::Csr;
 
-const DIR: &str = "/tmp/sa_fixture";
+mod common;
+
+/// fixture 相对路径（S0-A：不再写死 `/tmp`）。
+fn d(rel: &str) -> String { common::s(&common::path(rel)) }
+
 const FS: f64 = 5000.0;
 
 fn read_mtx(path: &str) -> Csr {
@@ -41,13 +45,13 @@ fn read_mtx(path: &str) -> Csr {
           data: trips.iter().map(|&(_, _, v)| v as f32).collect() }
 }
 
-fn ssm() -> Option<Csr> {
-    let k = format!("{DIR}/sb12/ART_kernel_band_1.mtx");
-    if !std::path::Path::new(&k).exists() { return None }
-    let kernel = read_mtx(&k);
-    let delays: Vec<u32> = std::fs::read_to_string(format!("{DIR}/ssm_delays.csv"))
-        .ok()?.lines().filter_map(|l| l.trim().parse().ok()).collect();
-    Some(rart_core::modart::ssm::build_ssm(&kernel, &delays).unwrap().ssm)
+/// `S0-A`：缺数据 ⇒ **panic**（以前返回 `None`，让 4 个用例假通过）。
+fn ssm() -> Csr {
+    common::require_all(&["sb12/ART_kernel_band_1.mtx", "ssm_delays.csv"]);
+    let kernel = read_mtx(&d("sb12/ART_kernel_band_1.mtx"));
+    let delays: Vec<u32> = common::read("ssm_delays.csv")
+        .lines().filter_map(|l| l.trim().parse().ok()).collect();
+    rart_core::modart::ssm::build_ssm(&kernel, &delays).unwrap().ssm
 }
 
 /// ★★ **极点识别的判据：我方的每个极点都必须在 scipy 的解集里存在**。
@@ -61,8 +65,9 @@ fn ssm() -> Option<Csr> {
 ///
 /// ⇒ 判据：对每个我方极点，在 scipy 集合里找最近的，实部与 |虚部| 都要 < 1e-7。
 #[test]
+#[ignore = "requires raves fixture: sb12/ART_kernel_band_1.mtx + scipy ref"]
 fn every_pole_exists_in_scipy_reference() {
-    let Some(ssm) = ssm() else { return };
+    let ssm = ssm();
     let ref_path = "/tmp/scipy_poles.txt";
     if !std::path::Path::new(ref_path).exists() {
         eprintln!("跳过：需要 {ref_path}（由 scipy `eigs(A,k=40,sigma=1.0)` 生成）");
@@ -98,8 +103,9 @@ fn every_pole_exists_in_scipy_reference() {
 
 /// ★ `PoleRetain::All` 必须真的给出复极点，且频率/|λ| 在 scipy 的实测范围内。
 #[test]
+#[ignore = "requires raves fixture: sb12/ART_kernel_band_1.mtx"]
 fn retain_all_yields_complex_poles() {
-    let Some(ssm) = ssm() else { return };
+    let ssm = ssm();
     let s = ArpackSolver { retain: PoleRetain::All, ..Default::default() }
         .solve(&ssm, 12, 1.0).unwrap();
 
@@ -130,8 +136,9 @@ fn retain_all_yields_complex_poles() {
 /// 这是 `Z` 两列编码解析对不对的直接判据：
 /// 如果只取了实部，向量的虚部会全为 0。
 #[test]
+#[ignore = "requires raves fixture: sb12/ART_kernel_band_1.mtx"]
 fn complex_eigenvector_has_nonzero_imaginary_part() {
-    let Some(ssm) = ssm() else { return };
+    let ssm = ssm();
     let s = ArpackSolver { retain: PoleRetain::All, ..Default::default() }
         .solve(&ssm, 12, 1.0).unwrap();
 
@@ -167,8 +174,9 @@ fn complex_eigenvector_has_nonzero_imaginary_part() {
 /// 1. **防止有人回头去用 `Z`** —— 它看起来有、但值是错的
 /// 2. 如果将来真的修好了 `Z`，这个测试会失败，提醒去更新架构说明
 #[test]
+#[ignore = "requires raves fixture: sb12/ART_kernel_band_1.mtx"]
 fn arpack_z_is_unusable_for_complex_poles() {
-    let Some(ssm) = ssm() else { return };
+    let ssm = ssm();
     let s = ArpackSolver { retain: PoleRetain::All, ..Default::default() }
         .solve(&ssm, 12, 1.0).unwrap();
 

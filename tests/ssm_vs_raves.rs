@@ -21,8 +21,12 @@ use rart_core::modart::ssm::{build_ssm, eig_to_t60};
 use rart_core::modart::PoleSolver;
 use rart_core::sabundle::Csr;
 
-const DIR: &str = "/tmp/sa_fixture";
+mod common;
+
 const ECHOGRAM_FS: f64 = 5000.0;
+
+/// fixture 相对路径（`S0-A`：不再写死 `/tmp`）。
+fn d(rel: &str) -> String { common::s(&common::path(rel)) }
 
 fn read_mtx(path: &str) -> Csr {
     let txt = std::fs::read_to_string(path).unwrap();
@@ -59,19 +63,18 @@ fn read_t60(path: &str) -> Vec<f64> {
         .filter_map(|l| l.trim().parse().ok()).collect()
 }
 
-fn ready() -> bool {
-    std::path::Path::new(&format!("{DIR}/ssm_ref.mtx")).exists()
-        && std::path::Path::new(&format!("{DIR}/ssm_delays.csv")).exists()
-}
+/// `S0-A`：缺数据 ⇒ **panic**（以前是 `return`，让用例假通过）。
+fn ready() { common::require_all(&["ssm_ref.mtx", "ssm_delays.csv"]); }
 
 /// ★ 逐元素对比：与 raves 的 `build_ssm` 完全一致。
 #[test]
+#[ignore = "requires raves fixture: ssm_ref.mtx / ssm_delays.csv"]
 fn ssm_matches_raves_element_wise() {
-    if !ready() { eprintln!("跳过：需要先跑 /tmp/cmp_ssm.py"); return }
-    let kernel = read_mtx(&format!("{DIR}/sb12/ART_kernel_band_1.mtx"));
-    let delays = read_delays(&format!("{DIR}/ssm_delays.csv"));
+    ready();
+    let kernel = read_mtx(&d("sb12/ART_kernel_band_1.mtx"));
+    let delays = read_delays(&d("ssm_delays.csv"));
     let mine = build_ssm(&kernel, &delays).unwrap();
-    let refr = read_mtx(&format!("{DIR}/ssm_ref.mtx"));
+    let refr = read_mtx(&d("ssm_ref.mtx"));
 
     assert_eq!(mine.size, refr.rows, "状态空间维数不一致");
     assert_eq!(mine.size, refr.cols);
@@ -118,12 +121,13 @@ fn ssm_matches_raves_element_wise() {
 /// 判据：前 4 个模态的 T60 相对误差 < 2%。
 /// `[实测]` 延迟取整（truncate）带来约 0.1–1% 的偏差，所以不能要求 1e-6。
 #[test]
+#[ignore = "requires raves fixture: ssm_delays.csv / raves_t60_band1.csv"]
 fn t60_matches_raves_within_rounding() {
-    if !ready() { return }
-    let kernel = read_mtx(&format!("{DIR}/sb12/ART_kernel_band_1.mtx"));
-    let delays = read_delays(&format!("{DIR}/ssm_delays.csv"));
+    ready();
+    let kernel = read_mtx(&d("sb12/ART_kernel_band_1.mtx"));
+    let delays = read_delays(&d("ssm_delays.csv"));
     let mine = build_ssm(&kernel, &delays).unwrap();
-    let raves_t60 = read_t60(&format!("{DIR}/raves_t60_band1.csv"));
+    let raves_t60 = read_t60(&d("raves_t60_band1.csv"));
 
     // 7234 阶：ARPACK 才能做
     let s = ArpackSolver::default().solve(&mine.ssm, 6, 1.0).unwrap();
@@ -146,10 +150,11 @@ fn t60_matches_raves_within_rounding() {
 
 /// 用**平均反射间隔**算 T60 的老判据必须失效 —— 这里证明 SSM 才是对的单位。
 #[test]
+#[ignore = "requires raves fixture: ssm_delays.csv"]
 fn ssm_time_unit_is_echogram_fs_not_free_path() {
-    if !ready() { return }
-    let kernel = read_mtx(&format!("{DIR}/sb12/ART_kernel_band_1.mtx"));
-    let delays = read_delays(&format!("{DIR}/ssm_delays.csv"));
+    ready();
+    let kernel = read_mtx(&d("sb12/ART_kernel_band_1.mtx"));
+    let delays = read_delays(&d("ssm_delays.csv"));
     let mine = build_ssm(&kernel, &delays).unwrap();
     let s = ArpackSolver::default().solve(&mine.ssm, 2, 1.0).unwrap();
     let lam = s.right[0].0.re;

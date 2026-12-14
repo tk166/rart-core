@@ -18,7 +18,11 @@ use rart_core::modart::complex_poles::split;
 use rart_core::modart::PoleSolver;
 use rart_core::sabundle::Csr;
 
-const DIR: &str = "/tmp/sa_fixture";
+mod common;
+
+/// fixture 相对路径（S0-A：不再写死 `/tmp`）。
+fn d(rel: &str) -> String { common::s(&common::path(rel)) }
+
 const ECHOGRAM_FS: f64 = 5000.0;
 
 fn read_mtx(path: &str) -> Csr {
@@ -44,22 +48,20 @@ fn read_mtx(path: &str) -> Csr {
           data: trips.iter().map(|&(_, _, v)| v as f32).collect() }
 }
 
-fn real_ssm() -> Option<Csr> {
-    let k = format!("{DIR}/sb12/ART_kernel_band_1.mtx");
-    if !std::path::Path::new(&k).exists() { return None }
-    let kernel = read_mtx(&k);
-    let delays: Vec<u32> = std::fs::read_to_string(format!("{DIR}/ssm_delays.csv"))
-        .ok()?.lines().filter_map(|l| l.trim().parse().ok()).collect();
-    Some(rart_core::modart::ssm::build_ssm(&kernel, &delays).unwrap().ssm)
+/// `S0-A`：缺数据 ⇒ panic（以前返回 `None` 让用例静默跳过）。
+fn real_ssm() -> Csr {
+    common::require_all(&["sb12/ART_kernel_band_1.mtx", "ssm_delays.csv"]);
+    let kernel = read_mtx(&d("sb12/ART_kernel_band_1.mtx"));
+    let delays: Vec<u32> = common::read("ssm_delays.csv")
+        .lines().filter_map(|l| l.trim().parse().ok()).collect();
+    rart_core::modart::ssm::build_ssm(&kernel, &delays).unwrap().ssm
 }
 
 /// ★ 真实 SSM：复极点必须被正确分离，且共轭配对几乎无遗漏。
 #[test]
+#[ignore = "requires raves fixture: sb12/ART_kernel_band_1.mtx"]
 fn real_ssm_splits_into_real_and_complex() {
-    let Some(ssm) = real_ssm() else {
-        eprintln!("跳过：需要 {DIR}/sb12 与 ssm_delays.csv");
-        return;
-    };
+    let ssm = real_ssm();
     // ⚠️ **k 的上限受 ARPACK 成本限制**（实测曲线，SSM 7234 阶）：
     //
     // | k | 耗时 |
@@ -112,8 +114,9 @@ fn real_ssm_splits_into_real_and_complex() {
 
 /// ★ 复极点的 T60 上界必须远低于实极点（这是"能否忽略"的量化依据）。
 #[test]
+#[ignore = "requires raves fixture: sb12/ART_kernel_band_1.mtx"]
 fn complex_t60_is_much_shorter_than_real() {
-    let Some(ssm) = real_ssm() else { return };
+    let ssm = real_ssm();
     let set = ArpackSolver { retain: PoleRetain::All, ..Default::default() }
         .solve(&ssm, 12, 1.0).unwrap();
     let s = split(&set, ECHOGRAM_FS).unwrap();
@@ -138,8 +141,9 @@ fn complex_t60_is_much_shorter_than_real() {
 
 /// 复模态的 `right`/`left` 残差长度必须与路径数一致。
 #[test]
+#[ignore = "requires raves fixture: sb12/ART_kernel_band_1.mtx"]
 fn complex_residues_have_right_length() {
-    let Some(ssm) = real_ssm() else { return };
+    let ssm = real_ssm();
     let set = ArpackSolver { retain: PoleRetain::All, ..Default::default() }
         .solve(&ssm, 12, 1.0).unwrap();
     let s = split(&set, ECHOGRAM_FS).unwrap();

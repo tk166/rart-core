@@ -18,7 +18,11 @@
 
 use std::path::Path;
 
-const RAVES_DIR: &str = "/tmp/sa_fixture/sb12";
+mod common;
+
+/// fixture 相对路径（S0-A：不再写死 `/tmp`）。
+fn d(rel: &str) -> String { common::s(&common::path(rel)) }
+
 const FS: f64 = 5000.0;
 
 fn read_mtx(path: &str) -> rart_core::sabundle::Csr {
@@ -53,13 +57,11 @@ fn read_csv(path: &str) -> Vec<f64> {
 /// 若这条通过，说明「SSM + 极点」这条链对 raves 数据是**精确复现**的，
 /// 端到端 49% 的偏差全部来自 ART 的 3% 采样差。
 #[test]
+#[ignore = "requires raves fixture: sb12"]
 fn raves_kernel_through_my_ssm_reproduces_raves_t60() {
-    if !Path::new(&format!("{RAVES_DIR}/MoD-ART.csv")).exists() {
-        eprintln!("跳过：需要 {RAVES_DIR}");
-        return;
-    }
+    common::require_all(&["sb12/MoD-ART.csv"]);
     // raves 自己的 T60（真值）
-    let txt = std::fs::read_to_string(format!("{RAVES_DIR}/MoD-ART.csv")).unwrap();
+    let txt = std::fs::read_to_string(d("sb12/MoD-ART.csv")).unwrap();
     let rows: Vec<&str> = txt.lines().filter(|l| !l.trim().is_empty()).collect();
     let mut raves: std::collections::BTreeMap<usize, f64> = Default::default();
     for chunk in rows.chunks(3) {
@@ -71,14 +73,14 @@ fn raves_kernel_through_my_ssm_reproduces_raves_t60() {
         if t > *e { *e = t }
     }
 
-    let delays: Vec<u32> = read_csv(&format!("{RAVES_DIR}/path_delays.csv"))
+    let delays: Vec<u32> = read_csv(&d("sb12/path_delays.csv"))
         .iter().map(|&x| (FS * x) as u32).collect();
 
     println!("{:>7} {:>14} {:>14} {:>9}", "频段", "我的(T60)", "raves(T60)", "偏差");
     let mut worst = 0.0f64;
     for band in 1..=5usize {
-        let kp = format!("{RAVES_DIR}/ART_kernel_band_{band}.mtx");
-        if !Path::new(&kp).exists() { continue }
+        let kp = d(&format!("sb12/ART_kernel_band_{band}.mtx"));
+        if !std::path::Path::new(&kp).exists() { continue }
         let kernel = read_mtx(&kp);
         let ss = rart_core::modart::ssm::build_ssm(&kernel, &delays).unwrap();
         use rart_core::modart::PoleSolver;

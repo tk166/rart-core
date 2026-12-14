@@ -14,8 +14,11 @@
 
 use std::path::Path;
 
-const RAVES_DIR: &str = "/tmp/sa_fixture/sb12";
-const SELF_DIR: &str = "/tmp/sa_selfart";
+mod common;
+
+/// fixture 相对路径（S0-A：不再写死 `/tmp`）。
+fn d(rel: &str) -> String { common::s(&common::path(rel)) }
+
 const FS: f64 = 5000.0;
 
 fn read_mtx(path: &str) -> rart_core::sabundle::Csr {
@@ -61,22 +64,17 @@ fn raves_t60(path: &str) -> std::collections::BTreeMap<usize, Vec<f64>> {
     out
 }
 
-fn ready() -> bool {
-    Path::new(&format!("{RAVES_DIR}/MoD-ART.csv")).exists()
-        && Path::new(&format!("{SELF_DIR}/ART_kernel_band_1.mtx")).exists()
-}
+/// `S0-A`：缺数据 ⇒ panic。
+fn ready() { common::require_all(&["sb12/MoD-ART.csv", "selfart/ART_kernel_band_1.mtx"]); }
 
 /// ★★ 同频段主极点的 T60 必须接近（这是"自研 ART 真的对"的判据）。
 #[test]
+#[ignore = "requires raves fixture: sb12 + selfart"]
 fn self_art_main_pole_matches_raves() {
-    if !ready() {
-        eprintln!("跳过：需要 {RAVES_DIR}/MoD-ART.csv 与 {SELF_DIR}/ART_kernel_band_*.mtx");
-        eprintln!("  生成：sabake art {RAVES_DIR}/mesh.obj --materials {RAVES_DIR}/materials.csv -o {SELF_DIR}");
-        return;
-    }
-    let raves = raves_t60(&format!("{RAVES_DIR}/MoD-ART.csv"));
+    ready();
+    let raves = raves_t60(&d("sb12/MoD-ART.csv"));
     let delays: Vec<u32> = {
-        let d = read_csv(&format!("{SELF_DIR}/path_delays.csv"));
+        let d = read_csv(&d("selfart/path_delays.csv"));
         d.iter().map(|&x| (FS * x) as u32).collect()
     };
 
@@ -84,8 +82,8 @@ fn self_art_main_pole_matches_raves() {
     let mut worst = 0.0f64;
     let mut checked = 0;
     for band in 1..=5usize {
-        let kp = format!("{SELF_DIR}/ART_kernel_band_{band}.mtx");
-        if !Path::new(&kp).exists() { continue }
+        let kp = d(&format!("selfart/ART_kernel_band_{band}.mtx"));
+        if !std::path::Path::new(&kp).exists() { continue }
         let kernel = read_mtx(&kp);
         let ss = rart_core::modart::ssm::build_ssm(&kernel, &delays).unwrap();
         use rart_core::modart::PoleSolver;
@@ -114,11 +112,12 @@ fn self_art_main_pole_matches_raves() {
 
 /// 自研产物的结构必须自洽：路径数一致、索引 1 起。
 #[test]
+#[ignore = "requires raves fixture: sb12 + selfart"]
 fn self_art_artifacts_are_consistent() {
-    if !Path::new(&format!("{SELF_DIR}/path_indexing.mtx")).exists() { return }
-    let pl = read_csv(&format!("{SELF_DIR}/path_lengths.csv"));
-    let pe = read_csv(&format!("{SELF_DIR}/path_etendues.csv"));
-    let pd = read_csv(&format!("{SELF_DIR}/path_delays.csv"));
+    common::require_all(&["selfart/path_indexing.mtx"]);
+    let pl = read_csv(&d("selfart/path_lengths.csv"));
+    let pe = read_csv(&d("selfart/path_etendues.csv"));
+    let pd = read_csv(&d("selfart/path_delays.csv"));
     println!("自研产物：{} 条路径", pl.len());
     assert_eq!(pl.len(), pe.len(), "lengths 与 etendues 长度应一致");
     assert_eq!(pl.len(), pd.len(), "lengths 与 delays 长度应一致");
@@ -126,6 +125,6 @@ fn self_art_artifacts_are_consistent() {
         assert!((l / 343.2 - d).abs() < 1e-9, "第 {i} 条延迟 ≠ 长度/343.2");
     }
     // 每个 patch 的核维度必须等于路径数
-    let k = read_mtx(&format!("{SELF_DIR}/ART_kernel_band_1.mtx"));
+    let k = read_mtx(&d("selfart/ART_kernel_band_1.mtx"));
     assert_eq!(k.rows, pl.len(), "核维度应等于路径数");
 }
