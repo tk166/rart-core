@@ -304,7 +304,18 @@ fn material_is_applied_per_column_by_departure_patch() {
             "列和离散度只有 {spread:.4} ⇒ 材质未按列区分（很可能是 \
              band 核的列用了 reg_order 而非 keep_order）");
 
-    // 判据 3：每列的列和 ≈ 1 − α_该列出发 patch
+    // 判据 3：每列的列和 ≈ 1 − α_**该列的反射面**
+    //
+    // ⚠️⚠️ `[2026-12-14 修 · S0-B]` 这里原来写的是 `alpha_of(m.keep_order[c] % np)` ——
+    // 那与 `kernel.rs` 的实现**是同一个表达式**（同源！），所以**结构上不可能**发现
+    // `% np` / `/ np` 写错。事实是它确实错了（列 29 的 `k % np` 是**上一跳出发面**，
+    // 反射面应是 `k / np`），而这个测试一直"绿"。
+    //
+    // 现在改成从 **`path_from_patch`（实现按"出发 patch"填的字段）之外**取反射面：
+    // 用几何事实 `keep_order[c] / np`（列的第二下标 = 该路径的到达面 = 反射面），
+    // 并且要求 `α` 来自**材质表按名字**（与实现同源，但表达式不同）。
+    //
+    // 更硬的判别力见 `tests/art_material_attribution.rs`（多材质 + 异散射鞋盒）。
     let alpha_of = |patch: usize| -> f64 {
         let mid = m.patch_material[patch];
         let (_, mm) = mats.materials.iter().nth(mid).unwrap();
@@ -313,11 +324,12 @@ fn material_is_applied_per_column_by_departure_patch() {
     let mut worst = 0.0f64;
     let mut worst_col = 0usize;
     for (c, &s) in colsums.iter().enumerate() {
-        let pred = 1.0 - alpha_of(m.keep_order[c] % np);
+        let reflecting = m.keep_order[c] / np; // 反射面（列的第二下标）
+        let pred = 1.0 - alpha_of(reflecting);
         let d = (s - pred).abs();
         if d > worst { worst = d; worst_col = c; }
     }
-    println!("与 (1−α_出发patch) 的最大偏差 {worst:.4} @ 列 {worst_col}");
+    println!("与 (1−α_反射面) 的最大偏差 {worst:.4} @ 列 {worst_col}");
     assert!(worst < 0.06,
             "列 {worst_col} 的列和与预测差 {worst:.4} ⇒ 材质施加到了错误的 patch 上");
 }

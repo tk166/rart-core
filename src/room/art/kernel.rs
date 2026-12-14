@@ -350,7 +350,22 @@ pub fn assemble(
         }
     }
     let nv = keep_idx.len();
-    // `path_indexing` 的编号顺序：**i 优先**（raves `:475-480`）
+
+    // ⚠️⚠️ `[2026-12-14 修 · `S0-B` / `REV-F3-B`]` **`path_indexing` 必须与核共用同一套压缩序**
+    //
+    // 核（`band_kernels` / `diffuse_sub` / `specular_sub` / `path_lengths` / `path_delays`）
+    // 全部按 `keep_idx`（**扁平 `k = i + j·np` 升序**）排布；而从核算出的
+    // `Mode::left` / `Mode::right` 的下标也等于这套顺序。
+    //
+    // 旧实现让 `path_indexing` 另用一套 **i 优先**（`for i { for j }`）的编号。
+    // `[实测]` 在 CR2（194 patch）上两套顺序 **15586/15587 个位置不同** ⇒
+    // `.sabundle` 的 `PathTable` 与特征向量**全局错位**，运行时会把某对 patch
+    // 的模态权重打到另一对上。
+    //
+    // ⚠️ 关于 raves：`NOTE_art_interface §7.6 #7` 记着"raves 用 `path_indexing.data`
+    // （i 优先）去索引 flat 压缩矩阵的列"。**那句话本身就是 raves 的内部不一致**，
+    // 我们**不照抄**——产物必须自洽（`PathTable` 是给运行时用的，不是给 raves 看的）。
+    // `reg_order` 字段保留，但**只作诊断**（raves 的 i 优先遍历顺序），不参与编号。
     let mut reg_order: Vec<usize> = Vec::new();
     for i in 0..np {
         for j in 0..np {
@@ -359,9 +374,13 @@ pub fn assemble(
         }
     }
     debug_assert_eq!(reg_order.len(), nv);
+
     let mut path_indexing = vec![0i32; n2];
-    for (newi, &old) in reg_order.iter().enumerate() {
-        path_indexing[old] = (newi + 1) as i32; // 1 起，0 = 无效
+    for k in 0..n2 {
+        if map[k] != usize::MAX {
+            // 1 起（0 = 无效），与 `PathTable` / raves 的 index 约定一致
+            path_indexing[k] = (map[k] + 1) as i32;
+        }
     }
     let pl: Vec<f64> = keep_idx.iter().map(|&k| mean_len[k]).collect();
     let pe: Vec<f64> = keep_idx.iter().map(|&k| mean_et[k]).collect();
@@ -540,7 +559,7 @@ pub fn build_band_kernels_at(
                 //     板（α=0.41）与泡棉（α=0.20）的材质**从未被用上**。
                 //
                 // ⇒ 必须用 `keep_order`。这也是为什么 T60 之前一直偏长（吸声不足）。
-                let i = model.keep_order[n as usize] % model.num_patches;
+                let i = model.keep_order[n as usize] / model.num_patches;
                 let cd = scat[i] * (1.0 - alpha[i]);
                 let cs = (1.0 - scat[i]) * (1.0 - alpha[i]);
                 let d = model.diffuse_sub.get(m, n as usize);
@@ -573,6 +592,52 @@ mod tests {
         assert_eq!(path_index(0, 1, 3), 3);
         assert_eq!(path_index(2, 2, 3), 8);
     }
+}
+
+/// 把「本地点 id → 材质名」重映射成 **`materials.csv` 的键序下标**。
+///
+/// # 为什么必须有这个函数（`S0-B` / `REV-F4`，2026-12-14）
+///
+/// ART 积分在 [`build_band_kernels_at`] 里用
+/// `materials.materials.iter().nth(mid)` 取材质 —— 那是 **`BTreeMap`（字典序）的全表序**。
+/// 而 baker 的两个 OBJ 解析器（`cmd_art`、`load_raves_obj`）却按
+/// **"该 OBJ 里出现过的材质名"排序**赋下标。
+///
+/// 两者只有在「CSV 恰好只含 OBJ 用到的材质」时才一致。一旦用的是公共材质库
+/// （例如标准建材 8 种、房间只用 3 种），**所有 patch 的 α/s 都会静默错配**，
+/// 而没有任何报错。
+///
+/// # 判据（调用方必须用）
+///
+/// OBJ 里出现、但 `materials.csv` 里没有的材质名 ⇒ **必须报错退出**，
+/// 不能"默认为 0 吸收"（那会让房间变成全刚性面而判据照样出数）。
+pub fn material_ids_in_csv_order(
+    local_names: &[String], materials: &Materials,
+) -> crate::Result<Vec<u32>> {
+    let csv_rank: std::collections::BTreeMap<&str, u32> = materials
+        .materials
+        .keys()
+        .enumerate()
+        .map(|(i, n)| (n.as_str(), i as u32))
+        .collect();
+    let mut out = Vec::with_capacity(local_names.len());
+    let mut missing: Vec<&str> = Vec::new();
+    for n in local_names {
+        match csv_rank.get(n.as_str()) {
+            Some(&r) => out.push(r),
+            None => { missing.push(n.as_str()); out.push(0) }
+        }
+    }
+    if !missing.is_empty() {
+        let have: Vec<&str> = csv_rank.keys().copied().collect();
+        return Err(format!(
+            "OBJ 里有 {} 个材质在 materials.csv 中不存在：{:?}\n\
+             materials.csv 现有：{:?}\n\
+             ⇒ 若放行，这些面会按 α=0（全反射）静默计算",
+            missing.len(), missing, have
+        ));
+    }
+    Ok(out)
 }
 
 /// 从 mesh 提取「每个 patch 的材质下标」（取该 patch 第一个三角形的材质）。
