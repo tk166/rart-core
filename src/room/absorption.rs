@@ -450,3 +450,106 @@ mod energy_split {
         assert!((r.specular[0] - (reflected * 0.6).sqrt()).abs() < 1e-12);
     }
 }
+
+/// **按频率对齐**：把"任意频段中心"的系数表映射到 **6 个标准倍频程槽位**。
+///
+/// # 为什么必须按频率、不许按下标（`S0-D`，2026-12-14）
+///
+/// `[实测]` 现存产物里有 **5 带**的（`[250, 500, 1000, 2000, 4000]`，例如 `cr4v8_release`）。
+/// 若按 `row[b] = coeffs[b]` 直接拷贝：
+///
+/// | 槽位 | 应为 | 5 带按下标塞进去的 | 后果 |
+/// |---|---|---|---|
+/// | 0 | 125 Hz | 250 Hz 的 α | 低频吸收用错 |
+/// | 4 | 2000 Hz | 4000 Hz 的 α | 高频吸收用错 |
+/// | 5 | 4000 Hz | **0.0（全反射！）** | 凭空多出刚性面 |
+///
+/// 而 `StreamSplit` / `LateNoise` / `LateField` **都硬编码 6 带** ⇒ 一旦按下标塞，
+/// **整个分带器 / 晚期噪声带通 / 吸收面积都整体错位一个倍频程**。
+///
+/// # 判据
+///
+/// 按 `|log2(f_slot / f_src)| ≤ 半倍频程` 匹配；匹配不到的槽位填 `fallback`
+/// （由调用方决定填 `alpha_rand` 外推还是 `NaN`），**绝不静默填 0**。
+///
+/// 返回 `(对齐后的 6 带, 实际命中的源频段数, 未命中的槽位)`。
+pub fn align_to_octave_slots(
+    src_centers_hz: &[f64],
+    src_coeffs: &[f64],
+    slot_centers_hz: &[f64; N_BANDS],
+    fallback: f64,
+) -> ([f64; N_BANDS], usize, Vec<usize>) {
+    let mut out = [fallback; N_BANDS];
+    let mut hit = 0usize;
+    let mut missing = Vec::new();
+    for (slot, &fs) in slot_centers_hz.iter().enumerate() {
+        // 找最近的源频段（按 log2 距离）
+        let mut best: Option<(usize, f64)> = None;
+        for (i, &fc) in src_centers_hz.iter().enumerate() {
+            let Some(&v) = src_coeffs.get(i) else { continue };
+            if !v.is_finite() { continue }
+            if fc <= 0.0 || fs <= 0.0 { continue }
+            let d = (fs / fc).log2().abs();
+            if best.map_or(true, |(_, bd)| d < bd) { best = Some((i, d)) }
+        }
+        // 半倍频程（0.5）以内才算命中；否则视为该槽位无数据
+        match best {
+            Some((i, d)) if d <= 0.5 => { out[slot] = src_coeffs[i]; hit += 1 }
+            _ => missing.push(slot),
+        }
+    }
+    (out, hit, missing)
+}
+
+#[cfg(test)]
+mod align_tests {
+    use super::*;
+
+    const SLOTS: [f64; N_BANDS] = [125.0, 250.0, 500.0, 1000.0, 2000.0, 4000.0];
+
+    /// **判据（`S0-D`）**：5 带输入必须落到**正确的频率槽位**，且 125 Hz 槽位**不许**被填 0。
+    #[test]
+    fn five_band_input_lands_on_matching_slots() {
+        let src = [250.0, 500.0, 1000.0, 2000.0, 4000.0];
+        let v = [0.25, 0.50, 0.10, 0.20, 0.40];
+        let (out, hit, missing) = align_to_octave_slots(&src, &v, &SLOTS, -1.0);
+        println!("out={out:?} hit={hit} missing={missing:?}");
+        // 250→槽位1、500→2、1000→3、2000→4、4000→5
+        assert_eq!(out[1], 0.25);
+        assert_eq!(out[2], 0.50);
+        assert_eq!(out[3], 0.10);
+        assert_eq!(out[4], 0.20);
+        assert_eq!(out[5], 0.40);
+        // 125 Hz 无源 ⇒ fallback（**绝不能是 0.0**，那是全反射）
+        assert_eq!(out[0], -1.0, "125 Hz 无数据时必须用 fallback，不许填 0");
+        assert_eq!(hit, 5);
+        assert_eq!(missing, vec![0]);
+        // 逐槽位核对：**不许**出现"按下标塞"的情形（那会让槽位0 = 0.25）
+        assert_ne!(out[0], 0.25, "125 Hz 槽位不许拿到 250 Hz 的 α");
+    }
+
+    /// **判据**：6 带输入必须原样落位（对齐不得改变正常产物）。
+    #[test]
+    fn six_band_input_is_identity() {
+        let v = [0.11, 0.22, 0.33, 0.44, 0.55, 0.66];
+        let (out, hit, missing) = align_to_octave_slots(&SLOTS, &v, &SLOTS, f64::NAN);
+        assert_eq!(out, v, "6 带必须逐槽位不变");
+        assert_eq!(hit, 6);
+        assert!(missing.is_empty());
+    }
+
+    /// **判据**：相隔超过半倍频程的源频段**不许**被误匹配。
+    #[test]
+    fn distant_band_is_not_matched() {
+        let src = [1000.0];
+        let v = [0.9];
+        let (out, hit, missing) = align_to_octave_slots(&src, &v, &SLOTS, f64::NAN);
+        println!("out={out:?} hit={hit} missing={missing:?}");
+        assert_eq!(hit, 1, "只有 1000 Hz 槽位该命中");
+        assert_eq!(out[3], 0.9);
+        assert_eq!(missing.len(), 5);
+        for &s in &missing {
+            assert!(!out[s].is_finite(), "未命中槽位应保持 fallback");
+        }
+    }
+}

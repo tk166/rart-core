@@ -153,7 +153,18 @@ impl SpatialRenderer {
         }
         // ── 模态 / 晚期（扩散场 HRIR）──
         if let Some(m) = &buses.modal {
-            self.refresh(0, true, q);
+            // ⛔⛔ `[S0-D 修，2026-12-14]` **不要**对模态路调用 `refresh(_, true, _)`。
+            //
+            // `refresh(is_aux=true)` 会按 `self.modal.world`（`[0,0,1]` = 头顶）去查 HRTF，
+            // 把 `new()` 里设好的**扩散场 HRIR**（`map.diffuse_hrir()`）覆盖成**定向点源** HRIR，
+            // 并且随头动旋转。
+            //
+            // 而房间模态是**驻波场**，没有单一到达方向 ⇒ 必须用扩散场 HRIR
+            // （本文件模块文档的表格也这么写："低频模态 → 扩散场 HRIR"）。
+            //
+            // `[当前状态]` 模态路已从生产断开（`EngineConfig.modal = None`，见 `rart-spatial`
+            // 的 S0-D 说明），所以这里不会被执行；保留修正是因为**将来**接 FEM 模态时要直接可用，
+            // 不能再把扩散场 HRIR 覆盖掉。
             let sig: Vec<f32> = m.iter().map(|v| *v as f32).collect();
             let (l, r) = self.modal.conv.process(&sig);
             for k in 0..n { lo[k] += l[k]; ro[k] += r[k] }
