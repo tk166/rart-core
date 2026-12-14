@@ -67,6 +67,15 @@ pub enum T60Summary {
 }
 
 impl T60Summary {
+    /// 解析方法名（报告/产物里的字符串）→ 枚举。**未知字符串返回 `None`**。
+    pub fn parse(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "edc" => Some(T60Summary::Edc),
+            "slowest-pole" | "slowest" => Some(T60Summary::SlowestPole),
+            "harmonic-mean" | "harmonic" => Some(T60Summary::HarmonicMean),
+            _ => None,
+        }
+    }
     pub fn name(self) -> &'static str {
         match self {
             T60Summary::Edc => "edc",

@@ -68,7 +68,7 @@ fn shoebox() -> Bundle {
         },
         geometry: g,
         materials: Materials { band_centers_hz: vec![250.0, 500.0, 1000.0, 2000.0, 4000.0], materials },
-        poles: Poles { modes, modes_per_band: BTreeMap::new(), paths: None },
+        poles: Poles { modes, modes_per_band: BTreeMap::new(), band_summary: Vec::new(), paths: None },
         kernels: None,
         topology: Topology { surface_m2: 6.0, volume_m3: 1.0, normals_inward: true, ..Default::default() },
     }

@@ -1108,6 +1108,7 @@ mod pole_level {
                 mk(3, 0.8, vec![1.0], vec![1.0]),
             ],
             modes_per_band: Default::default(),
+            band_summary: Vec::new(),
             paths: None,
         };
         let (got, used) = pole_bands_from_bundle(&poles, 6, fs);
@@ -1145,14 +1146,14 @@ mod pole_level {
             band, t60: 1.2, left: vec![scale], right: vec![1.0],
         };
         let a = crate::bundle::Poles { modes: vec![mode(1, 1.0), mode(4, 8.0)],
-                                  modes_per_band: Default::default(), paths: None };
+                                  modes_per_band: Default::default(), band_summary: Vec::new(), paths: None };
         let (lv, _) = pole_bands_from_bundle(&a, 6, fs);
         let tilt = 10.0 * (lv[3] / lv[0]).log10();
         println!("带3/带0 倾斜 {:+.3} dB（残差比 8 ⇒ 应 {:+.3} dB）", tilt, 20.0 * 8.0f64.log10());
         assert!((tilt - 20.0 * 8.0f64.log10()).abs() < 1e-9);
         // 全局放大 1000× 后倾斜不变
         let b = crate::bundle::Poles { modes: vec![mode(1, 1000.0), mode(4, 8000.0)],
-                                  modes_per_band: Default::default(), paths: None };
+                                  modes_per_band: Default::default(), band_summary: Vec::new(), paths: None };
         let (lv2, _) = pole_bands_from_bundle(&b, 6, fs);
         let tilt2 = 10.0 * (lv2[3] / lv2[0]).log10();
         assert!((tilt2 - tilt).abs() < 1e-9, "全局增益改变了倾斜 ⇒ 判据不成立");

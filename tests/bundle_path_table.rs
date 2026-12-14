@@ -18,6 +18,7 @@ fn poles(n_slots: usize, n_modes: usize) -> Poles {
             })
             .collect(),
         modes_per_band: BTreeMap::new(),
+        band_summary: Vec::new(),
         paths: None,
     }
 }
@@ -140,7 +141,7 @@ fn read_accepts_patch_sized_path_table() {
         poles: Poles { modes: vec![
             Mode { band: 1, t60: 1.0, left: vec![1.0, 0.0], right: vec![1.0, 0.0] },
             Mode { band: 2, t60: 0.8, left: vec![0.0, 1.0], right: vec![0.0, 1.0] },
-        ], modes_per_band: Default::default(), paths: Some(table) },
+        ], modes_per_band: Default::default(), band_summary: Vec::new(), paths: Some(table) },
         kernels: None,
         topology: Topology { open_edges: 0, nonmanifold_edges: 0, degenerate_triangles: 0,
                              surface_m2: 1.0, volume_m3: 1.0, normals_inward: true, mean_absorption: vec![0.2; 6] },

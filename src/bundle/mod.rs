@@ -302,6 +302,20 @@ pub struct Poles {
     /// 每个频段的极点个数（诊断用）
     #[serde(default)]
     pub modes_per_band: BTreeMap<u32, usize>,
+    /// **逐带汇总**（`S1-B`，2026-12-14）：把该带的多个极点汇总成一个 T20/T30/EDT。
+    ///
+    /// # 为什么必须写进产物
+    ///
+    /// `report` / `rart-spatial` 只读 `.sabundle`，而 **EDC 需要 SSM + 整数延迟 + etendues**
+    /// —— 这三样产物里都没有。⇒ 没有本字段时，"生产口径 = EDC"只能在
+    /// `Convention` 的类型层面成立，实际只能降级成最慢极点（`PLAN22_3 §7` 的阻塞 **B-1**）。
+    ///
+    /// # 口径是字段的一部分
+    ///
+    /// 每条都带 `method`（`edc` / `slowest-pole` …）。`serde(default)` ⇒ 旧产物读出空表，
+    /// 下游必须据此**显式降级并标注**，不许假装有 EDC。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub band_summary: Vec<BandSummary>,
     /// ★ **路径表**：把「patch 对 → 路径编号」与「模态向量的槽位」分开。
     ///
     /// 缺省（旧产物）表示「路径编号 = 槽位，无无效对」。
@@ -384,6 +398,38 @@ impl PathTable {
         let num_valid_pairs = pairs.iter().flatten().count();
         Self { pairs, num_slots, num_valid_pairs, planar_slots: 0 }
     }
+}
+
+/// **逐带一个数**，且**必须带口径标签**（`S1-B`）。
+///
+/// ⚠️ 不许出现"没有 `method` 的 T60"——那是过去"同一份产物三个数"的根源。
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct BandSummary {
+    /// 频段中心（Hz）
+    pub band_hz: f64,
+    /// 汇总方法：`edc` / `slowest-pole` / `harmonic-mean`
+    pub method: String,
+    /// 该带用的极点个数
+    #[serde(default)]
+    pub count: usize,
+    /// T30（秒，已按 60 dB 外推）。None = 不可测
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub t30_s: Option<f64>,
+    /// T20（−5…−25 dB）
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub t20_s: Option<f64>,
+    /// EDT（0…−10 dB）
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub edt_s: Option<f64>,
+    /// T30 拟合残差（dB RMS）。判"是不是单指数"用
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fit_rms_db: Option<f64>,
+    /// 记录是否不够（`H6` 的闸 ①）。`true` ⇒ 上面三个 `t*_s` 都应是 `None`
+    #[serde(default)]
+    pub record_short: bool,
+    /// 记录**末端**的原始能量相对峰值（dB）；闸 ① 的观测量
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tail_db: Option<f64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
