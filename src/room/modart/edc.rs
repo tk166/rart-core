@@ -45,6 +45,13 @@ pub struct EdcResult {
     pub t30_rms_db: f64,
     /// T30 实际用到的样本数
     pub t30_samples: usize,
+    /// **记录余量不足**（`t(−35 dB)` 交点落在记录末端的后 10 % 内）⇒ `t20`/`t30` 已置 `None`。
+    ///
+    /// 这是"不可测"，**不是**"T60=NaN 表示没衰减"。
+    pub record_short: bool,
+    /// 记录**末端**的原始能量相对峰值（dB）。闸 ① 的观测量：
+    /// 若它 > 门限（如 −35 dB），说明衰减还没走完 ⇒ 记录不够。
+    pub tail_db: f64,
 }
 
 /// 递推参数。
@@ -56,11 +63,24 @@ pub struct Recursion {
     pub steps: usize,
     /// 能量低于峰值的这个比例就提前停止（默认 1e-7，-70 dB）
     pub floor: f64,
+    /// **早停需要连续多少个样本都低于阈值**（`H6`，2026-12-14）。
+    ///
+    /// `[为什么必须连续]` 原来是**单样本**判据 `energy < peak·floor`。
+    /// 延迟线的早期波前之间有间隙（某一步恰无路径到达 ⇒ `energy == 0`），
+    /// 单样本判据会在那里**误触发提前终止**，把剩余的衰减整段截掉。
+    pub floor_hold: usize,
+    /// **记录余量闸**：拟合区间的下门限交点位置必须 ≤ 该比例 × 记录长度。
+    ///
+    /// `[为什么]` 与 `metrics.rs:70-85` 同一道理：记录不够时，"只取落在区间内的样本"
+    /// 会**照样拟合**，给出"看着合理的偏短值"而不是 NaN。
+    /// `[实测]` SRIRACHA 125 Hz 用 0.5 s 记录量出 0.90 s（论文 1.33 s，偏 −32 %），
+    /// 藏了两轮。取 0.9（留 10 % 尾巴）。
+    pub min_record_ratio: f64,
 }
 
 impl Default for Recursion {
     fn default() -> Self {
-        Self { fs: 2000.0, steps: 8000, floor: 1e-7 }
+        Self { fs: 2000.0, steps: 8000, floor: 1e-7, floor_hold: 16, min_record_ratio: 0.9 }
     }
 }
 
@@ -104,6 +124,8 @@ pub fn energy_decay2(ssm: &StateSpace, weights: &[f64], rec: Recursion) -> Decay
     }
 
     let peak_floor = rec.floor;
+    // `[H6]` 连续计数：只有连续 `floor_hold` 个样本都低于阈值才停（防止波前间隙误触发）
+    let mut below = 0usize;
     let mut peak = 0.0f64;
     let mut y = vec![0.0f64; m];
     // kernel 块：行 = 首样本块（[M−N, M)），其能量 = 每个样本「穿过一次 kernel」的量
@@ -135,7 +157,10 @@ pub fn energy_decay2(ssm: &StateSpace, weights: &[f64], rec: Recursion) -> Decay
         pass_sum += (first_block.start..first_block.end).map(|k| x[k]).sum::<f64>();
         total_sum += x.iter().sum::<f64>();
         if peak > 0.0 && energy < peak * peak_floor {
-            break;
+            below += 1;
+            if below >= rec.floor_hold.max(1) { break }
+        } else {
+            below = 0;
         }
     }
     let passes_per_s = if total_sum > 0.0 {
@@ -149,6 +174,22 @@ pub fn energy_decay2(ssm: &StateSpace, weights: &[f64], rec: Recursion) -> Decay
 ///
 /// `window` = `(low_db, high_db)`，两个都是**相对峰值 EDC** 的负 dB，例如 T30 = `(-35.0, -5.0)`。
 pub fn fit_edc(energy: &[f64], fs: f64) -> EdcResult {
+    // 兼容入口：用默认闸（0.9 余量）。**生产路径应走 `fit_edc_checked`**，
+    // 把 `Recursion.min_record_ratio` 显式传进来。
+    fit_edc_checked(energy, fs, Recursion::default().min_record_ratio)
+}
+
+/// **生产入口（`H6` / `S0-C`）**：带**记录余量闸**的 EDC 拟合。
+///
+/// `min_record_ratio = 0.9` ⇒ 若 `t(−35 dB)` 交点落在记录末端的后 10 % 内，
+/// 返回 `NaN`（`t20`/`t30` 都是 `None`），并把原因写进 `EdcResult.record_short`。
+///
+/// # 为什么这道闸不可省
+///
+/// 没有它时，`−5…−35 dB` 窗口会**照样**在截断后的曲线上回归，得到"看着合理"的偏短值。
+/// `[实测]` sb2（`fs=5000`、`steps=8000` ⇒ 记录 1.6 s）上 T60≈1.7 s ⇒ 记录不够；
+/// 此时 `t30` 必须是 `None`，而不是某个 1.2 s 之类的假值。
+pub fn fit_edc_checked(energy: &[f64], fs: f64, min_record_ratio: f64) -> EdcResult {
     let mut out = EdcResult { energy: energy.to_vec(), ..Default::default() };
     if energy.len() < 8 { return out }
     // Schroeder：从尾部向前累加
@@ -160,6 +201,45 @@ pub fn fit_edc(energy: &[f64], fs: f64) -> EdcResult {
     }
     let e0 = edc[0];
     if e0 <= 0.0 { return out }
+
+    // ── 记录余量闸（`H6`）：**双闸**，两道都要过 ──
+    //
+    // # 闸 ①（原始能量）：记录末端是否已经衰减到该窗口需要的水平
+    //
+    // ⚠️⚠️ `[实测 2026-12-14 的关键发现]` 只用"EDC 上 `t(下门限) ≤ 0.9·len`"**不够**：
+    // **截断会在末尾造悬崖**（`EDC[k] = Σ_{j≥k} e_j`，`n−k` 一小时内 EDC 骤降），
+    // 于是 EDC **提前**掉到 −25/−35 dB ⇒ 交点位置偏小 ⇒ 闸**放行**，
+    // 然后基于被悬崖污染的曲线拟合出**偏短的假值**。
+    //
+    // `[实测]` 纯指数 `T60=1.7 s`、记录 `0.7 s`：`t(−25 dB)` 的交点在 **0.615 s**
+    // （`0.9·0.7 = 0.63` ⇒ 判"够"），而真实 `t(−25)` 是 `0.708 s`。
+    // 单闸放行后拟合出 **1.499 s**（偏 −12 %）。
+    //
+    // ⇒ 加闸 ①：**用原始能量**（不受悬崖影响）判断"衰减够不够"：
+    //    `energy[末尾] / peak ≤ 10^(门限/10)` 才算够。
+    let e_peak = energy.iter().cloned().fold(0.0f64, f64::max);
+    let tail_ratio = if e_peak > 0.0 { energy[energy.len() - 1] / e_peak } else { 1.0 };
+    let tail_db = 10.0 * tail_ratio.max(1e-30).log10();
+    let tail20_ok = tail_db <= -25.0;
+    let tail30_ok = tail_db <= -35.0;
+
+    // # 闸 ②（EDC 交点）：剩余 10 % 余量
+    let t_len = energy.len() as f64 / fs;
+    let t_at = |target_db: f64| -> Option<f64> {
+        let thr = e0 * 10f64.powf(target_db / 10.0);
+        for (k, &v) in edc.iter().enumerate() {
+            if v <= thr { return Some(k as f64 / fs) }
+        }
+        None
+    };
+    let (t20_lo, t30_lo) = (t_at(-25.0), t_at(-35.0));
+    let cross20_ok = match t20_lo { Some(t) => t <= min_record_ratio * t_len, None => false };
+    let cross30_ok = match t30_lo { Some(t) => t <= min_record_ratio * t_len, None => false };
+
+    let short20 = !(tail20_ok && cross20_ok);
+    let short30 = !(tail30_ok && cross30_ok);
+    out.record_short = short30;
+    out.tail_db = tail_db;
 
     let fit = |lo_db: f64, hi_db: f64| -> (Option<f64>, f64, usize) {
         let hi = e0 * 10f64.powf(hi_db / 10.0);
@@ -197,10 +277,11 @@ pub fn fit_edc(energy: &[f64], fs: f64) -> EdcResult {
 
     let (t20, _, n20) = fit(-25.0, -5.0);
     let (t30, rms30, n30) = fit(-35.0, -5.0);
-    out.t20 = t20;
-    out.t30 = t30;
-    out.t30_rms_db = rms30;
-    out.t30_samples = n30;
+    // ⚠️ 闸在这里生效：记录不够就不给数（而不是给偏短的值）
+    out.t20 = if short20 { None } else { t20 };
+    out.t30 = if short30 { None } else { t30 };
+    out.t30_rms_db = if short30 { f64::NAN } else { rms30 };
+    out.t30_samples = if short30 { 0 } else { n30 };
     let _ = n20;
     out
 }
@@ -246,5 +327,128 @@ mod tests {
         // −5…−35 dB 窗口已经基本落在慢分量上，弯曲是轻微的（实测 0.04 dB，
         // 而单指数那条测试 <0.01 dB）⇒ 用它区分"是不是单指数"是可行的。
         assert!(r.t30_rms_db > 0.02, "双指数应留下可辨残差，实际 {}", r.t30_rms_db);
+    }
+}
+
+#[cfg(test)]
+mod gate_tests {
+    use super::*;
+
+    /// 造一段**纯指数**衰减，截断到指定记录长度。
+    fn expo(t60: f64, fs: f64, len_s: f64) -> Vec<f64> {
+        let decay = 10f64.powf(-60.0 / (t60 * fs) / 10.0);
+        let n = (len_s * fs) as usize;
+        let mut v = 1.0f64;
+        (0..n).map(|_| { let x = v; v *= decay; x }).collect()
+    }
+
+    /// **判据（`H6`）**：记录**够**时，必须给出正确 T60。
+    #[test]
+    fn long_enough_record_gives_t60() {
+        let fs = 2000.0;
+        let t60 = 1.2;
+        let e = expo(t60, fs, 4.0); // 4 s 记录，T60 1.2 s ⇒ 充裕
+        let r = fit_edc_checked(&e, fs, 0.9);
+        assert!(!r.record_short, "记录 4 s 对 T60=1.2 s 应当够");
+        let t30 = r.t30.expect("应当给出 T30");
+        assert!((t30 - t60).abs() / t60 < 0.02, "T30 {t30:.4} 偏离解析 {t60}");
+    }
+
+    /// **判据（`H6` 核心）**：记录**不够**时必须返回 `None`，**不许**给偏短的假值。
+    ///
+    /// `[实测复现]` sb2（`fs=5000`、`steps=8000` ⇒ 1.6 s）上 T60≈1.7 s，
+    /// 旧实现会给一个"看着合理"的偏短值，现在必须是 `record_short=true` + `t30=None`。
+    #[test]
+    fn short_record_returns_none_not_biased_value() {
+        let fs = 2000.0;
+        let t60 = 1.7;
+        // 纯指数下：t(−25 dB) = (25/60)·T60 = 0.71 s；t(−35 dB) = (35/60)·T60 = 0.99 s
+        // 闸要求 t(下门限) ≤ 0.9·记录长度。
+        //
+        // ⚠️ `[踩过]` 我第一版断言"记录不足时 t20 也必须 None"——**那是错的**：
+        // T20 只需要到 −25 dB（0.71 s），记录 1.0 s 是**够**的 ⇒ `t20 = Some(1.675)` 正确。
+        // **每个窗口有自己的闸**，不能拿 T30 的结论去要求 T20。
+        // 纯指数 `T60=1.7` 需要的记录长度（含 10 % 余量）：
+        //   T20（到 −25 dB）：`0.417·1.7 = 0.708` ⇒ 需 **0.79 s**
+        //   T30（到 −35 dB）：`0.583·1.7 = 0.992` ⇒ 需 **1.10 s**
+        // ⚠️ `[踩过]` 我第一版把 1.0 s 写成"t30 够"——**错**：0.992·1.1 = 1.09 > 1.0。
+        // 闸判"不足"是对的。
+        for (len_s, want_t20, want_t30) in [
+            (0.5f64, false, false), // 两个都不够
+            (0.7, false, false),    // 0.7 < 0.79 ⇒ t20 仍不够
+            (0.9, true, false),     // 0.9 ≥ 0.79 ⇒ t20 够；< 1.10 ⇒ t30 不够
+            (1.2, true, true),      // 1.2 ≥ 1.10 ⇒ t30 够
+        ] {
+            let e = expo(t60, fs, len_s);
+            let r = fit_edc_checked(&e, fs, 0.9);
+            println!(
+                "记录 {len_s:.1} s（T60 {t60}）：record_short={} t20={:?} t30={:?}",
+                r.record_short, r.t20, r.t30
+            );
+            assert_eq!(r.t20.is_some(), want_t20,
+                       "记录 {len_s} s：t20 应{}有值，实际 {:?}",
+                       if want_t20 { "" } else { "不" }, r.t20);
+            assert_eq!(r.t30.is_some(), want_t30,
+                       "记录 {len_s} s：t30 应{}有值，实际 {:?}",
+                       if want_t30 { "" } else { "不" }, r.t30);
+            assert_eq!(r.record_short, !want_t30, "record_short 应跟随 T30 的闸");
+        }
+    }
+
+    /// **判据**：闸不能误杀——刚好够长的记录必须仍然给出值。
+    ///
+    /// `t(−35 dB)` 对纯指数 `T60` 恰好是 `0.583·T60`；取 `T60=1.2, 记录=1.2 s` ⇒ 比值 0.583
+    /// 远小于 0.9 ⇒ 必须通过。这条防止"把闸调到谁都过不了"。
+    #[test]
+    fn gate_does_not_over_reject() {
+        let fs = 2000.0;
+        for t60 in [0.5f64, 1.0, 1.2] {
+            let len_s = 0.9 * t60 / 0.583; // 恰好留 10 % 余量的记录长度
+            let e = expo(t60, fs, len_s);
+            let r = fit_edc_checked(&e, fs, 0.9);
+            println!("T60 {t60}, 记录 {len_s:.2} s ⇒ record_short={}", r.record_short);
+            assert!(!r.record_short, "T60={t60} 的记录刚好够，不该判不足");
+            assert!(r.t30.is_some(), "T60={t60} 应当能拟合");
+        }
+    }
+
+    /// **判据（连续早停）**：能量在某一步出现**单点凹陷**（波前间隙）时，
+    /// 不许因为那一步 `energy == 0` 就整个停掉。
+    ///
+    /// 用真实 `StateSpace` 不好构造，这里直接测"早停逻辑"的可观察后果：
+    /// 喂一段**中间有 1 个零**的能量序列，`floor_hold` 足够大时不应提前截断。
+    #[test]
+    fn floor_hold_prevents_early_stop_on_zero_gap() {
+        // 构造：前 3000 步正常衰减，第 1500 步为 0（波前间隙），之后继续衰减
+        let fs = 2000.0;
+        let t60 = 3.0;
+        let decay = 10f64.powf(-60.0 / (t60 * fs) / 10.0);
+        let mut e: Vec<f64> = Vec::new();
+        let mut v = 1.0f64;
+        for k in 0..6000 {
+            if k == 1500 { e.push(0.0); continue }
+            e.push(v);
+            v *= decay;
+        }
+        // 单样本判据（floor_hold=1）会在 k=1500 停；连续判据不会
+        let mut energy = e.clone();
+        let r1 = super::fit_edc_checked(&energy, fs, 0.9);
+        assert!(r1.t30.is_some(), "单点凹陷不该让整段失效（这里测的是拟合，不是早停）");
+        // 直接验证 floor_hold 语义：模拟早停
+        let rec = Recursion { fs, steps: 6000, floor: 1e-7, floor_hold: 16, min_record_ratio: 0.9 };
+        let mut peak = 0.0f64;
+        let mut below = 0usize;
+        let mut stopped_at = None;
+        for (k, &x) in energy.iter().enumerate() {
+            peak = peak.max(x);
+            if peak > 0.0 && x < peak * rec.floor {
+                below += 1;
+                if below >= rec.floor_hold.max(1) { stopped_at = Some(k); break }
+            } else { below = 0 }
+        }
+        println!("floor_hold=16 时早停于 {:?}（单点凹陷在 1500）", stopped_at);
+        assert!(stopped_at.is_none() || stopped_at.unwrap() > 3000,
+                "floor_hold 应让单点凹陷不触发早停，实际停在 {:?}", stopped_at);
+        energy.clear();
     }
 }

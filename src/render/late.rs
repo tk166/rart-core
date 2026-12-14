@@ -248,11 +248,29 @@ pub fn energy_gap_db(modal_sq: f64, geometric_sq: f64) -> f64 {
     10.0 * (modal_sq.max(1e-30) / geometric_sq.max(1e-30)).log10()
 }
 
-/// 把「MoD-ART 极点尾」的逐模态 `(band, t60)` 聚成逐带的一个 T60。
+/// 把「MoD-ART 极点尾」的逐模态 `(band, t60)` 聚成逐带的一个 T60 —— **旧接口**。
 ///
-/// 用的是**能量平均衰减率**：模态能量按 `e^{−t/τ_n}` 衰减，`τ_n = T60_n/6.9078`，
-/// 多个模态叠加时取 `⟨1/τ⟩` 的能量加权平均（等价于早期 EDC 斜率的一阶近似）。
-/// 另外返回该带里**最慢**的那个模态的 T60——晚期尾巴实际由它主导。
+/// ⚠️⚠️ `[S0-C / C-L1，2026-12-14]` **不要在新代码里用它**。
+///
+/// # 它的文档曾经是错的（这就是"六处各自为政"的来源）
+///
+/// 旧注释写「用的是**能量平均衰减率**……**等价于早期 EDC 斜率的一阶近似**」。
+/// 实现却是 `t = n / Σ(1/t60)` —— **等权调和平均**，没有任何能量权重，
+/// 也**与 EDC 完全不等价**（CR2 上差 **66.9 %**）。
+///
+/// 而六个消费者各自从这三个返回值里挑：
+///
+/// | 位置 | 取哪个 | CR2 250 Hz |
+/// |---|---|---|
+/// | `report.rs` | 调和平均 | **0.543 s**（官方 1.345，偏 −60 %）|
+/// | `pipeline.rs` | 最慢 | 4.978 s（CR4）/ 1.338 s（CR2）|
+/// | `rart-spatial` 晚期尾 | 调和平均 | 0.543 s |
+/// | `rart-spatial` 模态路 | 最慢 | — |
+///
+/// ⇒ **同一份产物三个数**。新代码一律用 [`band_t60_summary`]，口径由
+/// [`crate::room::convention::Convention`] 决定。
+///
+/// 本函数保留只为：① 与 raves 的逐元素对拍脚本；② 识别旧产物。
 pub fn pole_t60_bands(modes: &[(usize, f64)], n_bands: usize) -> ([f64; N_BANDS], [f64; N_BANDS], [usize; N_BANDS]) {
     let mut rate = [0.0f64; N_BANDS];
     let mut slowest = [0.0f64; N_BANDS];
@@ -268,6 +286,69 @@ pub fn pole_t60_bands(modes: &[(usize, f64)], n_bands: usize) -> ([f64; N_BANDS]
         if count[b] > 0 { t[b] = count[b] as f64 / rate[b] }
     }
     (t, slowest, count)
+}
+
+/// **逐带一个 T60** 的正式结果，**必须带口径标签**（`S0-C / C-L1`）。
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct BandT60 {
+    pub t60: f64,
+    pub count: usize,
+    pub method: crate::room::convention::T60Summary,
+}
+
+impl BandT60 {
+    /// 能否用于验收（只有 `Edc` 可以；见 [`T60Summary::is_acceptable_for_verification`]）。
+    pub fn acceptable(&self) -> bool { self.method.is_acceptable_for_verification() }
+}
+
+/// **统一入口（`C-L1`）**：把逐模态 `(band, t60)` 汇总成逐带一个 T60，
+/// 口径由 [`crate::room::convention::T60Summary`] **显式**决定。
+///
+/// # 三种口径的差别（不是一个"精度"问题，是**定义**问题）
+///
+/// * `Edc` —— 全模态能量和 `E(t)=Σ e^{−t/τ_m}` → Schroeder → 区间回归斜率。
+///   这是 ISO 3382-1 的 T20/T30 同口径，**唯一可验收**。
+/// * `SlowestPole` —— `max(t60_m)`。极值统计量。
+/// * `HarmonicMean` —— `n/Σ(1/t60_m)`。等权，**任何场景都错 60–70 %**。
+///
+/// ⚠️ `Edc` 需要**时域递推**（`modart::edc`），成本高于另两个：
+/// 调用方若只想要"诊断量"，可用 `SlowestPole`，但**报告里必须标 `acceptable=false`**。
+///
+/// `edc_fn`：给定 band，返回该带的 `EdcResult`（`None` = 无数据）。
+/// 传 `None` 时 `Edc` 口径退化为 `SlowestPole` 并**照实标注**方法，
+/// 调用方可用 [`BandT60::acceptable`] 判断。
+pub fn band_t60_summary(
+    modes: &[(usize, f64)],
+    method: crate::room::convention::T60Summary,
+    edc_fn: Option<&dyn Fn(usize) -> Option<crate::modart::edc::EdcResult>>,
+) -> [BandT60; N_BANDS] {
+    use crate::room::convention::T60Summary;
+
+    let (harmonic, slowest, count) = pole_t60_bands(modes, N_BANDS);
+    let mut out = [BandT60 { t60: f64::NAN, count: 0, method }; N_BANDS];
+    for b in 0..N_BANDS {
+        let mut t60 = f64::NAN;
+        let mut used = method;
+        // ⚠️ `[踩过 2026-12-14]` `pole_t60_bands` 的 `slowest` 初始值是 **0.0**（只在有极点时更新），
+        // 所以"空带"必须在这里显式转成 `NaN`。否则 `slowest` 口径会给空带 0.0 s，
+        // 而 0 会被下游误读成"瞬时衰减"（`report.rs` 的测试当场抓到）。
+        if count[b] == 0 { continue }
+        match method {
+            T60Summary::Edc => {
+                // 有 EDC 就用它；没有则**降级并照实标注**
+                match edc_fn.and_then(|f| f(b)) {
+                    Some(r) if r.t30.is_some() => { t60 = r.t30.unwrap() }
+                    Some(r) if r.record_short => { /* 记录不足 ⇒ 保持 NaN，不算降级 */ }
+                    Some(r) => { if let Some(v) = r.t30.or(r.t20) { t60 = v } }
+                    None => { t60 = slowest[b]; used = T60Summary::SlowestPole }
+                }
+            }
+            T60Summary::SlowestPole => { t60 = slowest[b] }
+            T60Summary::HarmonicMean => { t60 = harmonic[b] }
+        }
+        out[b] = BandT60 { t60, count: count[b], method: used };
+    }
+    out
 }
 
 #[cfg(test)]

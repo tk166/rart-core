@@ -54,6 +54,9 @@ pub mod runtime;
 #[cfg(feature = "verify")]
 pub mod verify;
 
+/// 口径模式（ISO / raves）的单一真源。
+pub use room::convention::{Convention, T60Summary};
+
 // ── **长期**兼容层：老 crate 名 → 新模块 ──
 //
 // `[决策]` 这些别名**不删**（用户 2026-12-11 定）：目的是复用已有工作——
