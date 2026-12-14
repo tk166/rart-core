@@ -39,10 +39,9 @@ impl EyringCheck {
         let mut out = Vec::with_capacity(band_centers.len());
         for (i, &fc) in band_centers.iter().enumerate() {
             let a = alpha_bar.get(i).copied().unwrap_or(mean_absorption[i]);
-            // ⚠️ 空气吸收用下边界（raves 口径），见 phys::air
-            let db = crate::phys::air::db_per_m(
-                crate::phys::air::octave_lower_boundary(fc), 50.0, 20.0, 100.0);
-            let m = crate::phys::air::db_per_m_to_m(db);
+            // ⚠️ `[S0-C]` 空气吸收口径必须显式：默认 **中心频率**（BRAS/ISO 拟合口径）。
+            // 旧代码写死"下边界 + 50/20/100.0"，与 `pipeline.rs` 的 101.325 还不一致。
+            let m = crate::phys::air::AirParams::default().m_per_m_at_band(fc);
             let t_ey = crate::phys::analytic::eyring(volume_m3, surface_m2, a, m);
             let dev = (measured_t60[i] - t_ey) / t_ey;
             out.push(BandError {

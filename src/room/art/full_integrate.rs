@@ -212,6 +212,34 @@ pub fn integrate_full(
                         points_per_sqm, rays_per_hemisphere, humidity, temperature, pressure)
 }
 
+/// **生产入口（`S0-C`）**：给定完整的 [`crate::phys::air::AirParams`]。
+///
+/// 与 [`integrate_full`] 的唯一区别是**空气吸收口径显式**：
+/// 后者沿用历史默认（`fc/√2` 下边界，raves 口径），而本函数按 `air_params.band_eval`
+/// 决定用 `fc` 还是 `fc/√2`。**新代码一律用这个**。
+pub fn integrate_full_air(
+    mesh: &Mesh, materials: &crate::bundle::Materials,
+    points_per_sqm: f64, rays_per_hemisphere: usize,
+    air_params: crate::phys::air::AirParams,
+) -> Result<super::kernel::ArtModel> {
+    integrate_full_air_skip(SamplerStyle::from_env(), mesh, materials,
+                            points_per_sqm, rays_per_hemisphere, air_params,
+                            super::full_integrate::SkipMode::PerPatch)
+}
+
+/// 同 [`integrate_full_air`]，可指定共面跳过粒度。
+pub fn integrate_full_air_skip(
+    style: SamplerStyle, mesh: &Mesh, materials: &crate::bundle::Materials,
+    points_per_sqm: f64, rays_per_hemisphere: usize,
+    air_params: crate::phys::air::AirParams, skip: SkipMode,
+) -> Result<super::kernel::ArtModel> {
+    let raw = integrate_raw_skip(style, mesh, points_per_sqm, rays_per_hemisphere, skip)?;
+    let mut model = super::kernel::assemble(&raw, mesh, rays_per_hemisphere, points_per_sqm, 343.2)?;
+    model.patch_material = super::kernel::patch_materials_from_mesh(mesh);
+    super::kernel::build_band_kernels_air(&mut model, materials, air_params)?;
+    Ok(model)
+}
+
 /// 指定采样策略的完整积分。
 pub fn integrate_full_with(
     style: SamplerStyle, mesh: &Mesh, materials: &crate::bundle::Materials,

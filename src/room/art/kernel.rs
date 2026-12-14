@@ -473,13 +473,37 @@ pub fn build_band_kernels(
     model: &mut ArtModel, materials: &Materials,
     humidity: f64, temperature: f64, pressure: f64,
 ) -> Result<()> {
-    build_band_kernels_at(model, materials, humidity, temperature, pressure, std::f64::consts::SQRT_2)
+    // `S0-C`：默认改为中心频率（原来是 `√2` = 下边界，4 kHz 偏 +16.3 %）
+    let p = crate::phys::air::AirParams {
+        temperature_c: temperature, relative_humidity_pct: humidity,
+        pressure_kpa: pressure, band_eval: crate::phys::air::BandFreqEval::Center,
+    };
+    build_band_kernels_air(model, materials, p)
 }
 
 /// 同 `build_band_kernels`，但显式指定空气吸收的取值频率除数（见上表）。
 pub fn build_band_kernels_at(
     model: &mut ArtModel, materials: &Materials,
     humidity: f64, temperature: f64, pressure: f64, air_at: f64,
+) -> Result<()> {
+    // 兼容入口：`air_at = √2` ⇒ 下边界（raves 口径），`1.0` ⇒ 中心。
+    // ⚠️ `S0-C` 起**生产路径**应改用 [`build_band_kernels_air`]，默认中心频率。
+    let band_eval = if (air_at - 1.0).abs() < 1e-12 {
+        crate::phys::air::BandFreqEval::Center
+    } else {
+        crate::phys::air::BandFreqEval::LowerBoundary
+    };
+    let p = crate::phys::air::AirParams {
+        temperature_c: temperature, relative_humidity_pct: humidity,
+        pressure_kpa: pressure, band_eval,
+    };
+    build_band_kernels_air(model, materials, p)
+}
+
+/// **生产入口**（`S0-C`）：空气吸收由 [`crate::phys::air::AirParams`] 单一决定。
+pub fn build_band_kernels_air(
+    model: &mut ArtModel, materials: &Materials,
+    air_params: crate::phys::air::AirParams,
 ) -> Result<()> {
     let nv = model.num_paths;
     if nv == 0 { return Err("没有可见路径".into()) }
@@ -510,12 +534,14 @@ pub fn build_band_kernels_at(
             scat[p] = materials.scattering_of(m).get(bi).copied().unwrap_or(0.0);
         }
 
-        // 空气吸收（**频段下边界** fc/√2，与 raves 口径一致）
+        // 空气吸收：口径由 `AirParams.band_eval` 决定。
+        //
+        // ⚠️ `[S0-C]` 默认 **Center**（`fc`）——BRAS 的 `fitted_estimates` 就是按中心拟合的；
+        // 用 `fc/√2`（raves 口径）在 4 kHz 上会让 T20 偏 **+16.3 %**。
         let fc = materials.band_centers_hz[bi];
+        let db = air_params.db_per_m_at_band(fc);
         let mut air = vec![0.0f64; nv];
         for n in 0..nv {
-            let db = crate::phys::air::db_per_m(
-                fc / air_at, humidity, temperature, pressure);
             // 能量增益 = 10^(-dB·L / 10)
             air[n] = 10f64.powf(-db * model.path_lengths[n] / 10.0);
         }
