@@ -143,6 +143,63 @@ impl SparseKernel {
         empty.len()
     }
 
+    /// **用"平均列"填充空列**（`[B-8 实验，2026-12-15]`）。
+    ///
+    /// # 为什么需要
+    ///
+    /// `fill_empty_columns_from` 只给 **specular** 补空列（拿 diffuse 的同列填），
+    /// 而 **diffuse 自己的空列没人管**。并集口径下这些列 100 % 是空的：
+    ///
+    /// | 口径 | 全零列占比 |
+    /// |---|---|
+    /// | 交集（现默认）| 0 % |
+    /// | 并集 pillar @1.0 点/m² | **15.4 %** |
+    /// | 并集 pillar @0.02 | 36.3 % |
+    /// | 并集 CR4 @1.2 | **38.1 %** |
+    ///
+    /// 全零列 = 该路径是**能量黑洞**（进去的能量 100 % 消失）⇒ T 偏短
+    /// （CR4 并集的 T/Eyring = 0.58–0.63，而按 MFP 应给 0.86）。
+    ///
+    /// # 填法
+    ///
+    /// 取**所有非空列的平均**作为该列的值。物理含义：这条路径的转移方向未知
+    /// （只被单向采到），就按"该场景典型的方向分布"补 —— 保能量（列和不变），
+    /// 且不引入方向偏置。比"填 0"（黑洞）与"填均一"（各方向等权）都更接近真实。
+    ///
+    /// ⚠️ 这是**近似**，不是严格解。严格解要定向补射（从 j 朝 i 的方向重采样）。
+    pub fn fill_empty_columns_with_mean(&mut self) -> usize {
+        let n = self.n;
+        if n == 0 { return 0 }
+        let mut sums = vec![0.0f64; n];
+        for r in &self.rows { for &(j, v) in r { sums[j as usize] += v } }
+        let empty: Vec<usize> = (0..n).filter(|&j| sums[j].abs() < 1e-12).collect();
+        if empty.is_empty() { return 0 }
+        let nonempty = n - empty.len();
+        if nonempty == 0 { return 0 }
+        // 平均列：把所有非空列的 (row, val) 累加后除以非空列数
+        let mut acc: Vec<(u32, f64)> = Vec::new();
+        {
+            // 反向索引：其它核不可用（这里要 self 自己的非空列）
+            let mut col_rows: Vec<Vec<(u32, f64)>> = vec![Vec::new(); n];
+            for (r, row) in self.rows.iter().enumerate() {
+                for &(c, v) in row { col_rows[c as usize].push((r as u32, v)) }
+            }
+            let mut tmp: std::collections::BTreeMap<u32, f64> = Default::default();
+            for j in 0..n {
+                if empty.binary_search(&j).is_ok() { continue }
+                for &(r, v) in &col_rows[j] { *tmp.entry(r).or_insert(0.0) += v / nonempty as f64 }
+            }
+            acc = tmp.into_iter().collect();
+        }
+        for &j in &empty {
+            for &(r, v) in &acc {
+                if v != 0.0 { self.rows[r as usize].push((j as u32, v)) }
+            }
+        }
+        for r in self.rows.iter_mut() { r.sort_unstable_by_key(|e| e.0) }
+        empty.len()
+    }
+
     pub fn get(&self, i: usize, j: usize) -> f64 {
         self.rows[i].binary_search_by_key(&(j as u32), |e| e.0)
             .map(|k| self.rows[i][k].1).unwrap_or(0.0)
@@ -437,6 +494,14 @@ pub fn assemble(
     }
     // ⚠️ 顺序很重要：先补空列，再归一化。全零列归一化会被跳过（`s.abs() > 1e-12`
     // 那道保护），补完才有意义。
+    // `[B-8]` diffuse 的空列（并集口径下 15–38 %）用"平均列"补，保能量。
+    // 默认关闭；`RART_FILL_EMPTY_DIFFUSE=1` 开启。
+    let d_filled = if std::env::var("RART_FILL_EMPTY_DIFFUSE").map(|v| v == "1" || v == "true").unwrap_or(false) {
+        d_sub.fill_empty_columns_with_mean()
+    } else { 0 };
+    if d_filled > 0 {
+        println!("  ⚠️ diffuse 有 {d_filled} 列整列为零（能量黑洞）⇒ 已用平均列填充");
+    }
     let s_filled = s_sub.fill_empty_columns_from(&d_sub);
     let col_sum_dev = d_sub.normalize_columns().max(s_sub.normalize_columns());
     if s_filled > 0 {
