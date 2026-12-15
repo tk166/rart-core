@@ -186,6 +186,10 @@ pub struct ArtModel {
     pub raw_visible: Vec<bool>,
     /// 诊断：列和的偏差（应接近 1）
     pub column_sum_max_dev: f64,
+    /// `[EVAL18 §4quinquies]` etendue 加权平均自由程，**双向可见取交集**口径（raves 原样）
+    pub mfp_intersect: f64,
+    /// 同上，**并集**口径（互易性；缺向用单向值填）
+    pub mfp_union: f64,
     /// **压缩顺序**（扁平 k 升序）—— 压缩核的行列都用它
     pub keep_order: Vec<usize>,
     /// `path_indexing` 编号顺序（i 优先）—— raves 用它做「出射路径号」
@@ -303,21 +307,50 @@ pub fn assemble(
         }
     }
 
-    // ── 双向可见性取交集 + 长度/etendue 取双向平均（raves `:411-441`）──
+    // ── 可见性筛选 + 长度/etendue 双向合并（raves `:411-441` 原本是 `a && b` + 平均）──
+    //
+    // ⚠️⚠️ `[2026-12-15，EVAL18 §4quinquies]` **`a && b` 不是几何判据，是采样噪声过滤器**：
+    // 几何可见性**互易**（i 看得见 j ⇔ j 看得见 i），所以"只有一个方向被采到"纯粹是采样不足
+    // （小 patch 立体角小、掠射角度易被共面跳过），把它当成"不可见"会丢掉真实路径。
+    //
+    // `[实测 CR4]` 48 311 个有命中的对里只有 7 754 个双向都被采到 ⇒ 砍掉 **84 %**，且
+    // MFP 从 **5.294 m** 抬到 **6.127 m**（+16 %），再经双向平均抬到 **6.473 m**（+22 %）；
+    // 而该网格的真实 MFP（独立 MC 余弦加权弦长）= **5.689 m**、`4V_mesh/S` = **5.694 m**。
+    // ⇒ 这就是 CR4 上 T 偏长（uniform-α 下 T/Eyring = 1.263）的**主因**。
+    //
+    // `RART_VISIBILITY=union` 改为并集，并对缺向用单向值填补（互易性）。
+    // **默认仍是 `intersect`**（与 raves 对拍时口径必须一致），但两种口径的 MFP 都会打印出来。
+    let vis_mode = std::env::var("RART_VISIBILITY").unwrap_or_else(|_| "intersect".into());
+    let use_union = vis_mode.eq_ignore_ascii_case("union");
     let mut visible = vec![false; n2];
     for j in 0..np { for i in 0..np {
         let a = path_lengths[path_index(i, j, np)] != 0.0;
         let b = path_lengths[path_index(j, i, np)] != 0.0;
-        visible[path_index(i, j, np)] = a && b;
+        visible[path_index(i, j, np)] = if use_union { a || b } else { a && b };
     }}
     let mut mean_len = vec![0.0f64; n2];
     let mut mean_et = vec![0.0f64; n2];
     for j in 0..np { for i in 0..np {
         let k = path_index(i, j, np);
         let kr = path_index(j, i, np);
-        mean_len[k] = (path_lengths[k] + path_lengths[kr]) / 2.0;
-        mean_et[k] = (path_etendues[k] + path_etendues[kr]) / 2.0;
+        let (la, lb) = (path_lengths[k], path_lengths[kr]);
+        let (ea, eb) = (path_etendues[k], path_etendues[kr]);
+        if la != 0.0 && lb != 0.0 {
+            mean_len[k] = (la + lb) / 2.0;
+            mean_et[k] = (ea + eb) / 2.0;
+        } else if la != 0.0 {
+            // 互易性：几何上 i↔j 是同一条路径，缺的那一向用这一向的值
+            mean_len[k] = la; mean_et[k] = ea;
+        } else {
+            mean_len[k] = lb; mean_et[k] = eb;
+        }
     }}
+    // 诊断：两种可见性口径下的 etendue 加权平均自由程（只在并集口径下才有意义地不同）
+    let mfp_of = |vis: &[bool], len: &[f64], et: &[f64]| -> f64 {
+        let (mut n, mut d) = (0.0f64, 0.0f64);
+        for k in 0..n2 { if vis[k] && et[k] > 0.0 { n += et[k] * len[k]; d += et[k] } }
+        if d > 0.0 { n / d } else { f64::NAN }
+    };
 
     // ── 抽出有效路径、压缩成 num_paths × num_paths ──
     //
@@ -444,6 +477,16 @@ pub fn assemble(
         raw_stats,
         raw_visible: visible,
         column_sum_max_dev: col_sum_dev,
+        mfp_intersect: mfp_of(&{ let mut v = vec![false; n2];
+            for j in 0..np { for i in 0..np {
+                let a = path_lengths[path_index(i, j, np)] != 0.0;
+                let b = path_lengths[path_index(j, i, np)] != 0.0;
+                v[path_index(i, j, np)] = a && b; } } v }, &mean_len, &mean_et),
+        mfp_union: mfp_of(&{ let mut v = vec![false; n2];
+            for j in 0..np { for i in 0..np {
+                let a = path_lengths[path_index(i, j, np)] != 0.0;
+                let b = path_lengths[path_index(j, i, np)] != 0.0;
+                v[path_index(i, j, np)] = a || b; } } v }, &mean_len, &mean_et),
     })
 }
 
