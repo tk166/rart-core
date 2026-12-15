@@ -206,6 +206,70 @@ impl SparseKernel {
     }
 }
 
+/// **可见性口径**（`assemble` 用）。
+///
+/// ⚠️ `[2026-12-15，`PLAN22_4` 的 I4]` 这原本是环境变量 `RART_VISIBILITY`。
+/// 核心库不该读隐式物理环境变量（`S1-C` 原则）：同一份输入必须给出同一份产物，
+/// 与环境无关。现在它是显式字段，由 CLI 层负责映射。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Visibility {
+    /// 双向都被采到才算可见（**raves 原样**；与 raves 对拍时必须用它）
+    #[default]
+    Intersect,
+    /// 任一向被采到即算可见，缺向按**互易性**用单向值填补。
+    ///
+    /// `[实测]` CR4 上砍掉的 84 % 命中对里有大量真实路径（几何可见性互易）；
+    /// 但它会让路径数 ×4.2 并冒出 30 %+ 空列 ⇒ **不是默认值**。
+    Union,
+}
+
+impl Visibility {
+    /// 从 CLI 字符串解析；未知值返回 `None`（**不猜**）。
+    pub fn parse(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "intersect" | "and" => Some(Self::Intersect),
+            "union" | "or" => Some(Self::Union),
+            _ => None,
+        }
+    }
+    pub fn name(self) -> &'static str {
+        match self { Self::Intersect => "intersect", Self::Union => "union" }
+    }
+}
+
+/// **ART 的显式选项**（取代此前三个隐式环境变量）。
+///
+/// | 字段 | 原环境变量 | 作用 |
+/// |---|---|---|
+/// | `visibility` | `RART_VISIBILITY` | 可见性口径（见 [`Visibility`]）|
+/// | `fill_empty_diffuse` | `RART_FILL_EMPTY_DIFFUSE` | 用"平均列"填 diffuse 的空列（保能量）|
+/// | `dump_rays` | `RART_DUMP_RAYS` | 把前 N 条命中打到 stdout（**只观测，不改结果**）|
+///
+/// ⚠️ `default()` 必须与"不设环境变量"的旧行为**逐位一致**：
+/// `Intersect` + `fill_empty_diffuse: false` + `dump_rays: None`。
+#[derive(Debug, Clone, Copy, Default)]
+pub struct ArtOpts {
+    pub visibility: Visibility,
+    pub fill_empty_diffuse: bool,
+    /// `Some(n)` ⇒ dump 前 n 条命中（诊断用；**不影响产物**）
+    pub dump_rays: Option<usize>,
+}
+
+impl ArtOpts {
+    /// 从"旧环境变量"构造 —— **仅供过渡期的 CLI 兼容层使用**。
+    ///
+    /// 新代码一律显式构造 [`ArtOpts`]；核心库内部不再读环境变量。
+    pub fn from_env_compat() -> Self {
+        Self {
+            visibility: std::env::var("RART_VISIBILITY").ok()
+                .and_then(|v| Visibility::parse(&v)).unwrap_or_default(),
+            fill_empty_diffuse: std::env::var("RART_FILL_EMPTY_DIFFUSE").ok()
+                .map(|v| v == "1" || v == "true").unwrap_or(false),
+            dump_rays: std::env::var("RART_DUMP_RAYS").ok().and_then(|v| v.parse().ok()),
+        }
+    }
+}
+
 /// 完整 ART 模型（对应 raves 的 `ART_kernel_*` + `path_*` 文件）。
 #[derive(Debug, Clone, Default)]
 pub struct ArtModel {
@@ -273,6 +337,26 @@ pub fn assemble(
     raw: &RawAccum, mesh: &Mesh, rays_per_hemisphere: usize, points_per_sqm: f64,
     sound_speed: f64,
 ) -> Result<ArtModel> {
+    // 默认口径 = 与旧行为（未设任何环境变量）**逐位一致**
+    assemble_with(raw, mesh, rays_per_hemisphere, points_per_sqm, sound_speed,
+                  &ArtOpts::default())
+}
+
+impl ArtOpts {
+    /// 见 [`assemble`]；这里只是把方法挂到 opts 上方便调用。
+    pub fn assemble(
+        &self, raw: &RawAccum, mesh: &Mesh, rays_per_hemisphere: usize,
+        points_per_sqm: f64, sound_speed: f64,
+    ) -> Result<ArtModel> {
+        assemble_with(raw, mesh, rays_per_hemisphere, points_per_sqm, sound_speed, self)
+    }
+}
+
+/// 带显式选项的版本（真正实现）。
+pub fn assemble_with(
+    raw: &RawAccum, mesh: &Mesh, rays_per_hemisphere: usize, points_per_sqm: f64,
+    sound_speed: f64, opts: &ArtOpts,
+) -> Result<ArtModel> {
     let np = raw.points_per_patch.len();
     if raw.hits.len() != np || raw.distances.len() != np || raw.cosines.len() != np {
         return Err(format!(
@@ -327,31 +411,20 @@ pub fn assemble(
             for &h in &nz_of_row[i] {
                 let hi = path_index(h, i, np);
                 // diffuse：不需要因子 2（每条射线既算 main 又算 specular）
-                // ⚠️⚠️ **`diffuse` 的行列方向：已知未完全对上（见 NOTE_art_interface §8）**
                 //
-                // `[实测]` 两个互相矛盾的观察：
+                // ✅ `[2026-12-15 清理，`PLAN22_4` 的 I4]` 这里原来留着一大段
+                // 「diffuse 的行列方向：已知未完全对上（见 NOTE_art_interface §8）」
+                // 的**过时**注释，声称"`[ij,hi]` 与 `[hi,ij]` 两者都不完整、
+                // 端到端 T60 因此差 35%"。
                 //
-                // | 布局 | 非零图案 | 值 |
-                // |---|---|---|
-                // | `[ij, hi]` | 与 raves 的**共同非零只 120/1200** | 行内全相同 |
-                // | `[hi, ij]` | **共同 1200/1200** ✅ | 列内全相同（归一化后摊平）|
-                //
-                // raves 的实际数据：**同一行的非零值全相同**（row20 的 5 个都是
-                // 0.318477），同一列不同（col0 是 0.318/0.141/0.119…）。
-                //
-                // ⇒ 值只依赖 `j`（`cum_cosines[j]`）而 raves 是**按列归一化**
-                // （`:462` `sum(axis=0)`）—— 若同一行相同，归一化后同一列内不变，
-                // 这与"同列不同"矛盾。
-                //
-                // **未解决**：`ij`/`hi` 与压缩后编号的对应仍有错位。
-                // 当前用 `[ij, hi]`（与 numpy 字面一致），图案差 10 倍但值分布正确；
-                // 换成 `[hi, ij]` 图案对但值摊平。两者都不完整。
-                //
-                // ⚠️ 影响：端到端 T60 因此差 35%（`tests/sampler_comparison.rs`）。
-                // **根因不在 ART 的物理公式**（路径长度、etendue、specular 统计量
-                // 都与 raves 一致），而在这两个矩阵索引的排列组合。
-                //
-                // 详见 `doc/NOTE_art_interface.md` §8「已知未解决」。
+                // 那个结论**已被 `S0-B` 解决**（`PLAN22_3 §1` 的 B-1/B-2）：
+                //   * 真因是 `% np` 取错了反射面（`kernel.rs:543`，应是 `/ np`）；
+                //   * 以及 `path_indexing` 与压缩核用了**两套排列**。
+                // 现在的排布是 `[ij, hi]`（`ij` = 出发对、`hi` = 到达对），
+                // 与 `keep_idx`（扁平 `k = i + j·np` 升序）**同一套压缩序**，
+                // 相关 0.999981、|偏差|中位 0.00228（多材质异散射测试见
+                // `tests/art_material_attribution.rs`）。
+                // ⛔ 不要再按那段旧注释去"换排列"——换了才会退回到 10 % 共同非零。
                 // 存成 (ij, hi, D 值, S 值)；可见性确定后再过滤/映射
                 triples.push((
                     ij, hi,
@@ -377,8 +450,8 @@ pub fn assemble(
     //
     // `RART_VISIBILITY=union` 改为并集，并对缺向用单向值填补（互易性）。
     // **默认仍是 `intersect`**（与 raves 对拍时口径必须一致），但两种口径的 MFP 都会打印出来。
-    let vis_mode = std::env::var("RART_VISIBILITY").unwrap_or_else(|_| "intersect".into());
-    let use_union = vis_mode.eq_ignore_ascii_case("union");
+    let use_union = opts.visibility == Visibility::Union;
+    let vis_mode = opts.visibility.name();
     let mut visible = vec![false; n2];
     for j in 0..np { for i in 0..np {
         let a = path_lengths[path_index(i, j, np)] != 0.0;
@@ -496,7 +569,7 @@ pub fn assemble(
     // 那道保护），补完才有意义。
     // `[B-8]` diffuse 的空列（并集口径下 15–38 %）用"平均列"补，保能量。
     // 默认关闭；`RART_FILL_EMPTY_DIFFUSE=1` 开启。
-    let d_filled = if std::env::var("RART_FILL_EMPTY_DIFFUSE").map(|v| v == "1" || v == "true").unwrap_or(false) {
+    let d_filled = if opts.fill_empty_diffuse {
         d_sub.fill_empty_columns_with_mean()
     } else { 0 };
     if d_filled > 0 {

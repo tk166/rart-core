@@ -113,6 +113,15 @@ pub fn integrate_raw_skip(
     style: SamplerStyle, mesh: &Mesh, points_per_sqm: f64, rays_per_hemisphere: usize,
     skip: SkipMode,
 ) -> Result<RawAccum> {
+    integrate_raw_opts(style, mesh, points_per_sqm, rays_per_hemisphere, skip,
+                       &crate::room::art::kernel::ArtOpts::default())
+}
+
+/// 带显式选项的版本（`PLAN22_4` 的 I4：取代环境变量 `RART_DUMP_RAYS`）。
+pub fn integrate_raw_opts(
+    style: SamplerStyle, mesh: &Mesh, points_per_sqm: f64, rays_per_hemisphere: usize,
+    skip: SkipMode, opts: &crate::room::art::kernel::ArtOpts,
+) -> Result<RawAccum> {
     let np = mesh.num_patches();
     if np == 0 { return Err("没有 patch".into()) }
     let mut patch_tris: Vec<Vec<usize>> = vec![Vec::new(); np];
@@ -122,10 +131,11 @@ pub fn integrate_raw_skip(
 
     // ⚠️ 全部按出发 patch `i` 分开（见 RawAccum 的文档）
     // `[EVAL18 §4quater，2026-12-15]` **只观测、不改变结果**的逐射线 dump：
-    // `RART_DUMP_RAYS=<N>` ⇒ 把前 N 条命中的 (i, j, dist, cos, origin, dir, beam) 打到 stdout，
+    // `opts.dump_rays = Some(N)` ⇒ 把前 N 条命中的 (i, j, dist, cos, origin, dir, beam) 打到 stdout，
     // 用**与实现无关**的暴力求交核对 `closest_hit` 返回的距离。
-    let dump_n: usize = std::env::var("RART_DUMP_RAYS").ok()
-        .and_then(|v| v.parse().ok()).unwrap_or(0);
+    //
+    // `[PLAN22_4 的 I4]` 这原本是环境变量 `RART_DUMP_RAYS`；核心库不读隐式环境变量。
+    let dump_n: usize = opts.dump_rays.unwrap_or(0);
     let mut dumped = 0usize;
     if dump_n > 0 {
         println!("#RAYS i j dist cos beam ox oy oz dx dy dz");
@@ -290,8 +300,21 @@ pub fn integrate_full_at_skip(
     points_per_sqm: f64, rays_per_hemisphere: usize,
     humidity: f64, temperature: f64, pressure: f64, air_at: f64, skip: SkipMode,
 ) -> Result<super::kernel::ArtModel> {
-    let raw = integrate_raw_skip(style, mesh, points_per_sqm, rays_per_hemisphere, skip)?;
-    let mut model = super::kernel::assemble(&raw, mesh, rays_per_hemisphere, points_per_sqm, 343.2)?;
+    integrate_full_opts(style, mesh, materials, points_per_sqm, rays_per_hemisphere,
+                        humidity, temperature, pressure, air_at, skip,
+                        &super::kernel::ArtOpts::default())
+}
+
+/// 带显式 [`super::kernel::ArtOpts`] 的版本（`PLAN22_4` 的 I4）。
+pub fn integrate_full_opts(
+    style: SamplerStyle, mesh: &Mesh, materials: &crate::bundle::Materials,
+    points_per_sqm: f64, rays_per_hemisphere: usize,
+    humidity: f64, temperature: f64, pressure: f64, air_at: f64, skip: SkipMode,
+    opts: &super::kernel::ArtOpts,
+) -> Result<super::kernel::ArtModel> {
+    let raw = integrate_raw_opts(style, mesh, points_per_sqm, rays_per_hemisphere, skip, opts)?;
+    let mut model = super::kernel::assemble_with(
+        &raw, mesh, rays_per_hemisphere, points_per_sqm, 343.2, opts)?;
     model.patch_material = super::kernel::patch_materials_from_mesh(mesh);
     super::kernel::build_band_kernels_at(&mut model, materials, humidity, temperature, pressure, air_at)?;
     Ok(model)
