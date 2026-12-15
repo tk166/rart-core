@@ -121,6 +121,15 @@ pub fn integrate_raw_skip(
     }
 
     // ⚠️ 全部按出发 patch `i` 分开（见 RawAccum 的文档）
+    // `[EVAL18 §4quater，2026-12-15]` **只观测、不改变结果**的逐射线 dump：
+    // `RART_DUMP_RAYS=<N>` ⇒ 把前 N 条命中的 (i, j, dist, cos, origin, dir, beam) 打到 stdout，
+    // 用**与实现无关**的暴力求交核对 `closest_hit` 返回的距离。
+    let dump_n: usize = std::env::var("RART_DUMP_RAYS").ok()
+        .and_then(|v| v.parse().ok()).unwrap_or(0);
+    let mut dumped = 0usize;
+    if dump_n > 0 {
+        println!("#RAYS i j dist cos beam ox oy oz dx dy dz");
+    }
     let mut escaped: usize = 0;
     let mut raw = RawAccum {
         points_per_patch: vec![0; np],
@@ -179,12 +188,24 @@ pub fn integrate_raw_skip(
                 let cos = hemi[k].1 as f64;
                 if hit_h[k] != usize::MAX {
                     let j = hit_h[k];
+                    if dumped < dump_n {
+                        dumped += 1;
+                        println!("{} {} {:.9} {:.9} H {:.6} {:.6} {:.6} {:.9} {:.9} {:.9}",
+                                 i, j, dist_h[k], cos, origin[0], origin[1], origin[2],
+                                 hemi[k].0[0], hemi[k].0[1], hemi[k].0[2]);
+                    }
                     raw.hits[i][j] += 1.0;
                     raw.distances[i][j] += dist_h[k] as f64;
                     raw.cosines[i][j] += cos;
                 }
                 if hit_s[k] != usize::MAX {
                     let j = hit_s[k];
+                    if dumped < dump_n {
+                        dumped += 1;
+                        println!("{} {} {:.9} {:.9} S {:.6} {:.6} {:.6} {:.9} {:.9} {:.9}",
+                                 i, j, dist_s[k], cos, origin[0], origin[1], origin[2],
+                                 spec[k][0], spec[k][1], spec[k][2]);
+                    }
                     raw.hits[i][j] += 1.0;
                     raw.distances[i][j] += dist_s[k] as f64;
                     raw.cosines[i][j] += cos;
