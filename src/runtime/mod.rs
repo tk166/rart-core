@@ -27,6 +27,10 @@
 //! ⇒ **位姿延迟 ≠ 音频延迟**：音频延迟靠"少缓冲"压，位姿靠"固定插入缓冲"抗抖，
 //! 两者相加才是 motion-to-sound。本模块把这两项**分开上报**，不许混成一个数。
 
+use std::cell::UnsafeCell;
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::Arc;
+
 use crate::pose::math::Quat;
 use crate::hrtf::conv::BinauralConvolver;
 use crate::hrtf::{dir_from_az_el, Map};
@@ -47,12 +51,20 @@ pub struct PoseQueue {
 
 impl PoseQueue {
     pub fn new(cap: usize) -> Self {
-        Self { buf: Vec::with_capacity(cap), cap: cap.max(4) }
+        let cap = cap.max(4);
+        Self { buf: Vec::with_capacity(cap), cap }
     }
 
     /// 入队（保持按时间排序；乱序帧插到正确位置，重复时间戳丢弃）。
+    ///
+    /// **零堆分配保证**：满容时先淘汰最旧帧再写入，绝不触发 `Vec` 扩容。
     pub fn push(&mut self, t_us: u64, q: Quat) {
         if self.buf.last().map(|s| s.t_us == t_us).unwrap_or(false) { return }
+        if self.buf.len() >= self.cap {
+            // 满容且新帧比队头还旧 ⇒ 直接丢弃，避免覆盖较新帧
+            if self.buf.first().map(|s| t_us <= s.t_us).unwrap_or(false) { return }
+            self.buf.remove(0);
+        }
         if self.buf.last().map(|s| t_us > s.t_us).unwrap_or(true) {
             self.buf.push(PoseStamp { t_us, q });
         } else {
@@ -60,7 +72,6 @@ impl PoseQueue {
             let pos = self.buf.iter().position(|s| s.t_us > t_us).unwrap_or(self.buf.len());
             self.buf.insert(pos, PoseStamp { t_us, q });
         }
-        if self.buf.len() > self.cap { self.buf.remove(0); }
     }
 
     pub fn newest(&self) -> Option<PoseStamp> { self.buf.last().copied() }
@@ -91,6 +102,173 @@ impl PoseQueue {
             (Some(a), Some(b)) => b.t_us.saturating_sub(a.t_us),
             _ => 0,
         }
+    }
+}
+
+// ─────────────────────────────────────────────────────────────
+// 无锁 SPSC 位姿环形通道（PLAN21 §4.1 #2 / PLAN22_6 Phase 4）
+// ─────────────────────────────────────────────────────────────
+
+struct PoseRingInner {
+    slots: Box<[UnsafeCell<PoseStamp>]>,
+    mask: usize,
+    /// 消费者独占写（Release），生产者读（Acquire）。
+    head: AtomicUsize,
+    /// 生产者独占写（Release），消费者读（Acquire）。
+    tail: AtomicUsize,
+    dropped: AtomicU64,
+}
+
+// 安全性：单生产者（PoseProducer）仅写 `tail` 与 `slots[tail & mask]`，
+// 单消费者（PoseConsumer）仅读 `slots[head & mask]` 与写 `head`，
+// 通过 Acquire/Release 建立严格的 happens-before 关系。
+unsafe impl Sync for PoseRingInner {}
+
+/// 无锁单生产者端（运行在 IMU / 回放 / UI 线程；禁止 `Clone` 以静态保证 SPSC）。
+pub struct PoseProducer {
+    inner: Arc<PoseRingInner>,
+}
+
+/// 无锁单消费者端（运行在音频回调线程；无锁、零分配、禁止 `Clone`）。
+pub struct PoseConsumer {
+    inner: Arc<PoseRingInner>,
+}
+
+/// 创建容量为 2 的幂（向上取整，至少 16）的无锁 SPSC 位姿通道。
+pub fn pose_channel(min_capacity: usize) -> (PoseProducer, PoseConsumer) {
+    let cap = min_capacity.max(16).next_power_of_two();
+    let default_stamp = PoseStamp { t_us: 0, q: Quat::IDENTITY };
+    let slots: Vec<UnsafeCell<PoseStamp>> = (0..cap)
+        .map(|_| UnsafeCell::new(default_stamp))
+        .collect();
+    let inner = Arc::new(PoseRingInner {
+        slots: slots.into_boxed_slice(),
+        mask: cap - 1,
+        head: AtomicUsize::new(0),
+        tail: AtomicUsize::new(0),
+        dropped: AtomicU64::new(0),
+    });
+    (PoseProducer { inner: Arc::clone(&inner) }, PoseConsumer { inner })
+}
+
+impl PoseProducer {
+    /// 非阻塞入队（零分配、无锁）。满时返回 `false` 并累加 `dropped_count`。
+    pub fn try_push(&mut self, stamp: PoseStamp) -> bool {
+        let tail = self.inner.tail.load(Ordering::Relaxed);
+        let head = self.inner.head.load(Ordering::Acquire);
+        let cap = self.inner.mask + 1;
+        if tail.wrapping_sub(head) >= cap {
+            self.inner.dropped.fetch_add(1, Ordering::Relaxed);
+            return false;
+        }
+        let idx = tail & self.inner.mask;
+        // SAFETY: `tail - head < cap`，该槽位当前归生产者独占。
+        unsafe { *self.inner.slots[idx].get() = stamp; }
+        self.inner.tail.store(tail.wrapping_add(1), Ordering::Release);
+        true
+    }
+
+    /// 通道满导致的丢帧计数。
+    pub fn dropped_count(&self) -> u64 {
+        self.inner.dropped.load(Ordering::Relaxed)
+    }
+
+    /// 通道环形容量。
+    pub fn capacity(&self) -> usize {
+        self.inner.mask + 1
+    }
+}
+
+impl PoseConsumer {
+    /// 非阻塞出队（零分配、无锁）。
+    pub fn try_pop(&mut self) -> Option<PoseStamp> {
+        let head = self.inner.head.load(Ordering::Relaxed);
+        let tail = self.inner.tail.load(Ordering::Acquire);
+        if head == tail {
+            return None;
+        }
+        let idx = head & self.inner.mask;
+        // SAFETY: `head != tail` 且经过 Acquire 同步，该槽位已完成生产者写入。
+        let stamp = unsafe { *self.inner.slots[idx].get() };
+        self.inner.head.store(head.wrapping_add(1), Ordering::Release);
+        Some(stamp)
+    }
+
+    /// 一次性把当前已到达的所有位姿帧排空到音频线程私有的 `PoseQueue` 中（零分配、无锁）。
+    pub fn drain_into(&mut self, queue: &mut PoseQueue) -> usize {
+        let mut count = 0usize;
+        while let Some(s) = self.try_pop() {
+            queue.push(s.t_us, s.q);
+            while queue.span_us() > 4_000_000 && queue.len() > 2 {
+                queue.drop_oldest();
+            }
+            count += 1;
+        }
+        count
+    }
+
+    /// 通道满导致的丢帧计数。
+    pub fn dropped_count(&self) -> u64 {
+        self.inner.dropped.load(Ordering::Relaxed)
+    }
+}
+
+/// 零分配实时位姿跟踪器（固定插入缓冲 + slerp 插值 + slew 限幅）。
+///
+/// 供音频回调线程独占使用：每块先 `consumer.drain_into(&mut tracker.queue)`，
+/// 再调 `tracker.sample_at(now_us)` 获取平滑后的当前头部位姿。
+#[derive(Debug, Clone)]
+pub struct PoseTracker {
+    pub queue: PoseQueue,
+    pub pose_buffer_us: u64,
+    pub max_turn_dps: f64,
+    pose_smoothed: Option<Quat>,
+    last_pose_t_us: Option<u64>,
+    fallback: Quat,
+}
+
+impl PoseTracker {
+    pub fn new(cap: usize, pose_buffer_us: u64, max_turn_dps: f64, fallback: Quat) -> Self {
+        Self {
+            queue: PoseQueue::new(cap),
+            pose_buffer_us,
+            max_turn_dps,
+            pose_smoothed: None,
+            last_pose_t_us: None,
+            fallback,
+        }
+    }
+
+    /// 采样 `now_us` 时刻对应的目标位姿（实际查询 `now_us - pose_buffer_us` 并施加 slew 限幅）。
+    ///
+    /// 若队列尚无任何帧，返回构造时指定的 `fallback` 姿态。全程零堆分配。
+    pub fn sample_at(&mut self, now_us: u64) -> Quat {
+        let target = now_us.saturating_sub(self.pose_buffer_us);
+        let Some(q_raw) = self.queue.pose_at(target) else {
+            return self.fallback;
+        };
+        let q = match (self.pose_smoothed, self.last_pose_t_us) {
+            (Some(prev), Some(t_prev)) => {
+                let dt = target.saturating_sub(t_prev) as f64 * 1e-6;
+                let max_step = self.max_turn_dps * dt;
+                let ang = prev.angle_to(q_raw);
+                if ang > max_step {
+                    let t = if ang > 1e-9 { max_step / ang } else { 1.0 };
+                    prev.slerp(q_raw, t)
+                } else {
+                    q_raw
+                }
+            }
+            _ => q_raw,
+        };
+        self.pose_smoothed = Some(q);
+        self.last_pose_t_us = Some(target);
+        q
+    }
+
+    /// 最近一次输出的有效姿态（尚未收到帧时为 `fallback`）。
+    pub fn current(&self) -> Quat {
+        self.pose_smoothed.unwrap_or(self.fallback)
     }
 }
 
@@ -496,5 +674,67 @@ mod queue_cost {
             println!("cap {cap:>5}：{:.3} µs/次 ⇒ 1000 Hz 时占一个核 {:.4}%",
                      per * 1e6, per * 1000.0 * 100.0);
         }
+    }
+
+    #[test]
+    fn spsc_channel_transfers_poses_across_threads() {
+        let (mut tx, mut rx) = pose_channel(64);
+        assert_eq!(tx.capacity(), 64);
+
+        // 先测满载溢出计数
+        for i in 0..70u64 {
+            let ok = tx.try_push(PoseStamp { t_us: i, q: Quat::IDENTITY });
+            if i < 64 { assert!(ok); } else { assert!(!ok); }
+        }
+        assert_eq!(tx.dropped_count(), 6);
+        assert_eq!(rx.dropped_count(), 6);
+        let mut q = PoseQueue::new(128);
+        assert_eq!(rx.drain_into(&mut q), 64);
+        assert_eq!(q.len(), 64);
+
+        // 跨线程并发 20_000 帧严格保序校验
+        let n = 20_000u64;
+        let producer = std::thread::spawn(move || {
+            for i in 1..=n {
+                let s = PoseStamp {
+                    t_us: i * 1000,
+                    q: Quat::from_ypr_deg((i % 360) as f64, 0.0, 0.0),
+                };
+                while !tx.try_push(s) {
+                    std::hint::spin_loop();
+                }
+            }
+        });
+        let mut received = 0u64;
+        let mut last_t = 0u64;
+        while received < n {
+            if let Some(s) = rx.try_pop() {
+                assert_eq!(s.t_us, last_t + 1000, "SPSC 乱序或丢帧");
+                last_t = s.t_us;
+                received += 1;
+            } else {
+                std::hint::spin_loop();
+            }
+        }
+        producer.join().unwrap();
+        assert_eq!(received, n);
+    }
+
+    #[test]
+    fn pose_tracker_interpolates_and_slew_limits() {
+        let mut tracker = PoseTracker::new(128, 3000, 800.0, Quat::IDENTITY);
+        // 尚无帧时返回 fallback
+        assert!(tracker.sample_at(10_000).angle_to(Quat::IDENTITY) < 1e-9);
+
+        tracker.queue.push(0, Quat::IDENTITY);
+        tracker.queue.push(10_000, Quat::from_ypr_deg(1.0, 0.0, 0.0));
+        // now=8_000, buffer=3_000 => target=5_000 => 0.5°
+        let mid = tracker.sample_at(8_000).to_ypr_deg().0;
+        assert!((mid - 0.5).abs() < 1e-4, "expected 0.5°, got {mid}");
+
+        // 瞬时 90° 阶跃应被 slew 限幅（dt = 3 ms, 800°/s => max +2.4°）
+        tracker.queue.push(13_000, Quat::from_ypr_deg(90.0, 0.0, 0.0));
+        let limited = tracker.sample_at(11_000).to_ypr_deg().0;
+        assert!(limited > 0.5 && limited <= 3.1, "slew 限幅异常: {limited}");
     }
 }
