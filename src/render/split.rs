@@ -70,8 +70,10 @@ impl Biquad2 {
     #[inline]
     fn tick(&mut self, x: f64) -> f64 {
         let y = self.b0 * x + self.z1;
-        self.z1 = self.b1 * x - self.a1 * y + self.z2;
-        self.z2 = self.b2 * x - self.a2 * y;
+        let z1 = self.b1 * x - self.a1 * y + self.z2;
+        let z2 = self.b2 * x - self.a2 * y;
+        self.z1 = if z1.abs() < 1e-30 || !z1.is_finite() { 0.0 } else { z1 };
+        self.z2 = if z2.abs() < 1e-30 || !z2.is_finite() { 0.0 } else { z2 };
         y
     }
 

@@ -44,6 +44,8 @@ extern "C" {
         work: *mut f64,
         lwork: *const i32,
         info: *mut i32,
+        jobvl_len: usize,
+        jobvr_len: usize,
     );
 }
 
@@ -102,7 +104,7 @@ impl PoleSolver for DenseSolver {
             dgeev_(&job, &job, &ni, a.as_mut_ptr(), &lda,
                    wr.as_mut_ptr(), wi.as_mut_ptr(),
                    vl.as_mut_ptr(), &ldv, vr.as_mut_ptr(), &ldv,
-                   &mut wkopt, &lwork_q, &mut info);
+                   &mut wkopt, &lwork_q, &mut info, 1, 1);
         }
         if info != 0 {
             return Err(format!("dgeev workspace 查询失败，info = {info}"));
@@ -115,7 +117,7 @@ impl PoleSolver for DenseSolver {
             dgeev_(&job, &job, &ni, a.as_mut_ptr(), &lda,
                    wr.as_mut_ptr(), wi.as_mut_ptr(),
                    vl.as_mut_ptr(), &ldv, vr.as_mut_ptr(), &ldv,
-                   work.as_mut_ptr(), &lwork, &mut info);
+                   work.as_mut_ptr(), &lwork, &mut info, 1, 1);
         }
         if info < 0 {
             return Err(format!("dgeev 参数 {} 非法", -info));

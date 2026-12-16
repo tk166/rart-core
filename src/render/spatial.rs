@@ -79,6 +79,11 @@ pub struct SpatialRenderer {
 
 impl SpatialRenderer {
     pub fn new(map: &Map, room_cfg: EngineConfig, cfg: SpatialConfig) -> Self {
+        let map = if (map.fs as f64 - cfg.fs).abs() > 0.5 {
+            map.resample_to(cfg.fs as f32)
+        } else {
+            map.clone()
+        };
         // 晚期尾巴出**两个正交独立通道**（扩散场两耳去相关）
         let room = StreamEngine::with_late_channels(cfg.fs, cfg.block, room_cfg, 2);
         let d = map.diffuse_hrir();
@@ -99,7 +104,7 @@ impl SpatialRenderer {
             });
         }
         Self {
-            cfg, map: map.clone(), room,
+            cfg, map, room,
             paths,
             modal: Path { conv: BinauralConvolver::new(cfg.block, &il, &ir), world: [0.0, 0.0, 1.0],
                           pose: None, last_gain: (0.0, 0.0) },
@@ -120,6 +125,13 @@ impl SpatialRenderer {
 
     pub fn latency_samples(&self) -> usize { self.cfg.block }
     pub fn n_paths(&self) -> usize { self.paths.len() }
+    /// 只读诊断：返回直达声延迟（秒）与全部一阶早期反射延迟（秒）。
+    pub fn direct_and_early_delays_s(&self) -> (f64, Vec<f64>) {
+        (
+            self.room.cfg.direct.delay_s,
+            self.room.cfg.early.iter().map(|t| t.delay_s).collect(),
+        )
+    }
 
     /// 按需更新某一路的 HRIR（方向 = `q⁻¹ · world`；全程零堆分配）。
     fn refresh(&mut self, idx: usize, is_aux: bool, q: Quat) {
@@ -166,7 +178,10 @@ impl SpatialRenderer {
         assert_eq!(out_l.len(), n, "左耳输出块长必须等于 block");
         assert_eq!(out_r.len(), n, "右耳输出块长必须等于 block");
 
-        for k in 0..n { self.xd[k] = x[k] as f64 }
+        for k in 0..n {
+            let v = x[k];
+            self.xd[k] = if v.is_finite() { v as f64 } else { 0.0 };
+        }
         self.room.process_block_into(&self.xd);
 
         out_l.fill(0.0);

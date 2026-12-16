@@ -41,12 +41,8 @@ pub mod resonator;
 
 #[cfg(feature = "native-solvers")]
 use std::os::raw::{c_char, c_double, c_int, c_long, c_void};
-#[cfg(feature = "native-solvers")]
-use std::sync::Mutex;
 
-/// ARPACK 是非线程安全全局状态机（见 `modart::arpack` 的说明），这里共用一把锁。
-#[cfg(feature = "native-solvers")]
-static ARPACK_LOCK: Mutex<()> = Mutex::new(());
+// 共用 `modart::arpack::ARPACK_LOCK`（唯一全局互斥锁，PLAN23_1 C-P0-2）。
 
 // ─────────────────────────────────────────────────────────────
 // 网格
@@ -515,7 +511,12 @@ impl SuperLuF64 {
     }
 
     pub fn solve(&self, b: &[f64]) -> Result<Vec<f64>, String> {
-        debug_assert_eq!(b.len(), self.n);
+        if b.len() != self.n {
+            return Err(format!("SuperLuF64::solve 输入长度 {} ≠ 矩阵阶数 {}", b.len(), self.n));
+        }
+        if b.iter().any(|v| !v.is_finite()) {
+            return Err("SuperLuF64::solve 输入包含 NaN/Inf".into());
+        }
         let mut x = vec![0.0f64; self.n];
         let rc = unsafe {
             superlu_ffi::sa_superlu_solve(self.handle, self.n as c_long, b.as_ptr(), x.as_mut_ptr())
@@ -591,9 +592,9 @@ mod arpack_ffi {
             nev: *const c_int, tol: *const f64, resid: *mut f64, ncv: *const c_int,
             v: *mut f64, ldv: *const c_int, iparam: *mut c_int, ipntr: *mut c_int,
             workd: *mut f64, workl: *mut f64, lworkl: *const c_int, info: *mut c_int,
+            bmat_len: usize, which_len: usize,
         );
-        /// ARPACK 3.9 的对称提取子程序签名（**没有 B 矩阵参数**，因为
-        /// `BMAT='I'` 时标准问题已经足够；见 `dsaupd` 的 `BMAT` 说明）。
+        /// ARPACK 3.9 的对称提取子程序签名（末尾附 gfortran 隐式字符长度 `(howmny_len=1, bmat_len=1, which_len=2)`）。
         pub fn dseupd_(
             rvec: *const c_int, howmny: *const c_char, select: *mut c_int,
             d: *mut f64, z: *mut f64, ldz: *const c_int, sigmar: *const f64,
@@ -601,6 +602,7 @@ mod arpack_ffi {
             nev: *const c_int, tol: *const f64, resid: *mut f64, ncv: *const c_int,
             v: *mut f64, ldv: *const c_int, iparam: *mut c_int, ipntr: *mut c_int,
             workd: *mut f64, workl: *mut f64, lworkl: *const c_int, info: *mut c_int,
+            howmny_len: usize, bmat_len: usize, which_len: usize,
         );
     }
 }
@@ -647,7 +649,7 @@ pub fn smallest_eigenpairs(
     let mut nev_found: c_int = 0;
     let mut iters = 0;
 
-    let _guard = ARPACK_LOCK.lock().map_err(|_| "ARPACK 锁中毒")?;
+    let _guard = crate::room::modart::arpack::ARPACK_LOCK.lock().map_err(|_| "ARPACK 锁中毒")?;
     while iters < 4000 {
         iters += 1;
         unsafe {
@@ -655,6 +657,7 @@ pub fn smallest_eigenpairs(
                 &mut ido, &bmat, &nn, which.as_ptr(), &nev_i, &tol, resid.as_mut_ptr(), &ncv_i,
                 v.as_mut_ptr(), &nn, iparam.as_mut_ptr(), ipntr.as_mut_ptr(),
                 workd.as_mut_ptr(), workl.as_mut_ptr(), &lworkl, &mut info,
+                1, 2,
             )
         };
         if ido == -1 || ido == 1 {
@@ -695,6 +698,7 @@ pub fn smallest_eigenpairs(
             &sigmar, &bmat, &nn, which.as_ptr(), &nev_i, &tol, resid.as_mut_ptr(), &ncv_i,
             v.as_mut_ptr(), &nn, iparam.as_mut_ptr(), ipntr.as_mut_ptr(),
             workd.as_mut_ptr(), workl.as_mut_ptr(), &lworkl, &mut info,
+            1, 1, 2,
         )
     };
     if info != 0 { return Err(format!("dseupd 返回 info={info}")) }

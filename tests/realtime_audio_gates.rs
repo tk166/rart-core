@@ -426,3 +426,106 @@ fn zero_heap_allocations_steady_state_and_head_turn_crossfade() {
     assert_eq!(deallocs, 0, "热路径（含 HRIR crossfade）发生了 {deallocs} 次堆释放！");
     assert!(ol.iter().chain(or.iter()).all(|v| v.is_finite()), "输出含 NaN/Inf");
 }
+
+/// **Phase A 门禁 7 (`S-P0-5`)**：启用 `LateTransition: Some(...)` 时，6 带逐带 FDN 输出总能量
+/// 必须与无过渡基准及目标 `level_sq` 保持校准（`< 1.0 dB`），即使在短 T60 / 低频长延迟线场景也不得飙升或坍缩。
+#[test]
+fn fdn_late_transition_energy_calibrated_all_bands() {
+    use rart_core::render::late::FdnLate;
+
+    // 涵盖短 T60（0.3s 低频、高衰减）与长 T60（1.5s），测试 6 个倍频程各自独立能量
+    let t60s = [0.30, 0.45, 0.65, 0.90, 1.20, 0.50];
+    let target_e = [0.04, 0.06, 0.08, 0.10, 0.09, 0.05];
+    let win = Some((0.0375, 0.0625)); // 与 CR4 典型 LateTransition 一致
+    let block = 128usize;
+    let n_blocks = (3.5 * FS) as usize / block;
+
+    for b in 0..N_BANDS {
+        let mut level_sq = [0.0f64; N_BANDS];
+        level_sq[b] = target_e[b];
+        let tail = LateTail {
+            t60: t60s,
+            tau: std::array::from_fn(|i| t60s[i] / (1e6f64).ln()),
+            level_sq,
+            from_poles: [true; N_BANDS],
+        };
+        let mut fdn_ref = FdnLate::new(&tail, FS, 1, 20.0, None);
+        let mut fdn_pre = FdnLate::new(&tail, FS, 1, 20.0, win);
+
+        let mut band_in = vec![vec![0.0f64; block]; N_BANDS];
+        let mut out_ref = vec![vec![0.0f64; block]; 1];
+        let mut out_pre = vec![vec![0.0f64; block]; 1];
+        let (mut e_ref, mut e_pre) = (0.0f64, 0.0f64);
+        for blk in 0..n_blocks {
+            band_in[b].fill(0.0);
+            if blk == 0 {
+                band_in[b][0] = 1.0;
+            }
+            fdn_ref.process_bands_into(&band_in, block, &mut out_ref);
+            fdn_pre.process_bands_into(&band_in, block, &mut out_pre);
+            e_ref += out_ref[0].iter().map(|v| v * v).sum::<f64>();
+            e_pre += out_pre[0].iter().map(|v| v * v).sum::<f64>();
+        }
+        let err_ref_db = 10.0 * (e_ref / target_e[b]).log10();
+        let err_pre_db = 10.0 * (e_pre / target_e[b]).log10();
+        let gap_db = 10.0 * (e_pre / e_ref.max(1e-30)).log10();
+        println!(
+            "带 {b} ({:4.0} Hz, T60={:.2}s): target={:.4}, ref={:.4} ({:+.2} dB), pre={:.4} ({:+.2} dB), pre/ref={:+.2} dB",
+            OCTAVE_CENTERS_HZ[b], t60s[b], target_e[b], e_ref, err_ref_db, e_pre, err_pre_db, gap_db
+        );
+        assert!(
+            err_pre_db.abs() < 1.0,
+            "带 {b} 启用 LateTransition 后能量偏离目标 {err_pre_db:+.2} dB ≥ 1.0 dB"
+        );
+        assert!(
+            gap_db.abs() < 1.0,
+            "带 {b} 启用 LateTransition 相对无过渡基准偏离 {gap_db:+.2} dB ≥ 1.0 dB"
+        );
+    }
+}
+
+/// **Phase A 门禁 8 (`S-P0-7`)**：向实时渲染管线注入 `NaN` / `±Inf` 后，
+/// 当块与后续块输出必须全部有限，且正常信号能够无污染恢复。
+#[test]
+fn nan_injection_recovers_to_finite() {
+    let m = hrtf_map();
+    let block = 128usize;
+    let cfg = full_room_cfg(
+        [0.8; N_BANDS],
+        Some(LateTransition { transition_s: 0.04, overlap_fraction: 0.5 }),
+        false,
+    );
+    let mut sp = SpatialRenderer::new(
+        &m,
+        cfg,
+        SpatialConfig { block, fs: FS, ir_update_deg: 2.0, diffuse_coherence: 0.3 },
+    );
+    let mut ol = vec![0.0f32; block];
+    let mut or = vec![0.0f32; block];
+
+    let mut bad = vec![0.0f32; block];
+    bad[0] = f32::NAN;
+    bad[1] = f32::INFINITY;
+    bad[2] = f32::NEG_INFINITY;
+    bad[3] = 0.5;
+    sp.process_into(&bad, Quat::IDENTITY, &mut ol, &mut or);
+    assert!(
+        ol.iter().chain(or.iter()).all(|v| v.is_finite()),
+        "注入 NaN/Inf 的当块输出出现非有限值"
+    );
+
+    // 后续持续输入正弦信号，必须全有限且输出非零
+    let sine: Vec<f32> = (0..block).map(|k| (k as f32 * 0.1).sin() * 0.2).collect();
+    let mut peak = 0.0f32;
+    for _ in 0..16 {
+        sp.process_into(&sine, Quat::IDENTITY, &mut ol, &mut or);
+        assert!(
+            ol.iter().chain(or.iter()).all(|v| v.is_finite()),
+            "注入 NaN 后的恢复块出现非有限值"
+        );
+        for &v in ol.iter().chain(or.iter()) {
+            peak = peak.max(v.abs());
+        }
+    }
+    assert!(peak > 1e-4, "NaN 注入后引擎锁死为静音 (peak={peak})");
+}

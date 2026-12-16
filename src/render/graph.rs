@@ -448,7 +448,7 @@ impl Tap {
 #[derive(Debug, Clone)]
 pub struct DiffuseTap {
     pub delay_s: f64,
-    /// 从反射点指向听点的单位矢量
+    /// 从听点指向漫射虚源的单位矢量（世界系，与 `Tap::direction` 同口径：朝向反射面）
     pub direction: [f64; 3],
     /// 逐带振幅增益（已含 `1/√(d₁d₂)` 的面元几何因子）
     pub gain: [f64; 6],
@@ -496,7 +496,8 @@ pub fn diffuse_taps(
         for b in 0..6 {
             gain[b] = geo * (refl.scattered[b] / n as f64).sqrt();
         }
-        out.push(DiffuseTap { delay_s: tap.delay, direction: d, gain });
+        // `d` 是沿面法向射向房间的传播方向；`DiffuseTap::direction` 与 `Tap::direction` 统一取听点→虚源（`-d`）
+        out.push(DiffuseTap { delay_s: tap.delay, direction: [-d[0], -d[1], -d[2]], gain });
     }
     out
 }
@@ -536,7 +537,7 @@ impl ModalPath {
     /// 零分配处理（一阶差分 + 并联谐振器组），写入 `out`。
     pub fn process_into(&mut self, x: &[f64], fs: f64, out: &mut [f64]) {
         for k in 0..x.len() {
-            let v = x[k];
+            let v = if x[k].is_finite() { x[k] } else { 0.0 };
             let d = (v - self.prev) * fs;
             self.prev = v;
             let mut acc = 0.0;
@@ -904,14 +905,14 @@ mod three_paths {
         }
         println!("Σ散射能量 = {:.6}，期望 {:.6}", e_sum, refl.scattered[2]);
         assert!((e_sum - refl.scattered[2]).abs() < 1e-9, "散射能量不守恒");
-        // ② Lambert：E[cosθ] = 2/3
+        // ② Lambert：E[cosθ] = 2/3（`direction` 指向反射面 = 传播方向取反，故 `(-direction)·n = cosθ`）
         let mean_cos: f64 = lobes.iter().map(|l| {
-            l.direction[0]*n[0] + l.direction[1]*n[1] + l.direction[2]*n[2]
+            -(l.direction[0]*n[0] + l.direction[1]*n[1] + l.direction[2]*n[2])
         }).sum::<f64>() / lobes.len() as f64;
         println!("E[cosθ] = {:.4}（Lambert 应为 2/3 ≈ 0.667）", mean_cos);
         assert!((mean_cos - 2.0 / 3.0).abs() < 0.03, "方向分布不符合 Lambert：{mean_cos:.3}");
-        // ③ 全部在法向半球内
-        assert!(lobes.iter().all(|l| l.direction[0]*n[0]+l.direction[1]*n[1]+l.direction[2]*n[2] > -1e-9));
+        // ③ 全部指向法向反半球（朝向反射面）
+        assert!(lobes.iter().all(|l| -(l.direction[0]*n[0]+l.direction[1]*n[1]+l.direction[2]*n[2]) > -1e-9));
     }
 
     /// **模态路判据**：只有 `f < f_x` 的带被驱动；且驱动前做了微分（+6 dB/oct 倾斜）。

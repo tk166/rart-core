@@ -53,7 +53,8 @@ use std::sync::Mutex;
 ///
 /// ⇒ 所有 ARPACK 调用必须串行化。这把锁同时也是未来多线程烘焙的瓶颈，
 /// 若要并行，应改成**每线程一个进程**或改用 LAPACK 的 `dgeev` 分块。
-static ARPACK_LOCK: Mutex<()> = Mutex::new(());
+/// 全局唯一 ARPACK 互斥锁（`PLAN23_1 C-P0-2`：`modart::arpack` 与 `fem` 共用同一把锁）。
+pub(crate) static ARPACK_LOCK: Mutex<()> = Mutex::new(());
 
 #[allow(non_snake_case)]
 mod ffi {
@@ -61,7 +62,7 @@ mod ffi {
 
     extern "C" {
         /// `MODE=3`（shift-invert）时的反向通信。参数个数见 ARPACK 3.9.1
-        /// 源码 `SRC/dnaupd.f:406-408`。
+        /// 源码 `SRC/dnaupd.f:406-408`；末尾附 gfortran C-interop 隐式 `CHARACTER` 长度 `(bmat_len=1, which_len=2)`。
         pub fn dnaupd_(
             ido: *mut i32,
             bmat: *const c_char,
@@ -79,8 +80,10 @@ mod ffi {
             workl: *mut f64,
             lworkl: *const i32,
             info: *mut i32,
+            bmat_len: usize,
+            which_len: usize,
         );
-        /// 提取特征对。原型见 `SRC/dneupd.f:302-305`。
+        /// 提取特征对。原型见 `SRC/dneupd.f:302-305`；末尾附隐式长度 `(howmny_len=1, bmat_len=1, which_len=2)`。
         pub fn dneupd_(
             rvec: *const i32,
             howmny: *const c_char,
@@ -107,14 +110,18 @@ mod ffi {
             workl: *mut f64,
             lworkl: *const i32,
             info: *mut i32,
+            howmny_len: usize,
+            bmat_len: usize,
+            which_len: usize,
         );
-        /// 对称实算（仅用于「库是否可达」的探针）。
+        /// 对称实算（仅用于「库是否可达」的探针）；末尾附隐式长度 `(bmat_len=1, which_len=2)`。
         #[allow(dead_code)]
         pub fn dsaupd_(
             ido: *mut i32, bmat: *const c_char, n: *const i32, which: *const c_char,
             nev: *const i32, tol: *const f64, resid: *mut f64, ncv: *const i32,
             v: *mut f64, ldv: *const i32, iparam: *mut i32, ipntr: *mut i32,
             workd: *mut f64, workl: *mut f64, lworkl: *const i32, info: *mut i32,
+            bmat_len: usize, which_len: usize,
         );
         // LAPACK（来自 Accelerate，由 build.rs 链接）
         pub fn dgetrf_(
@@ -125,6 +132,7 @@ mod ffi {
             trans: *const c_char, n: *const i32, nrhs: *const i32,
             a: *const f64, lda: *const i32, ipiv: *const i32,
             b: *mut f64, ldb: *const i32, info: *mut i32,
+            trans_len: usize,
         );
     }
 }
@@ -324,14 +332,8 @@ impl PoleSolver for ArpackSolver {
                 // ⚠️ ③ 的 sqrt 拆分很重要：全压到一侧会放大舍入误差。
                 // ⚠️ ② 是最容易漏的一步 —— `[实测]` 漏掉后残差量级差约 5000 倍
                 //    （fs = 5000），声音出不来（RAC 的 residue 太小 ⇒ 输出为零）。
-                let dot: f64 = v.iter().zip(&w).map(|(a, b)| a.re * b.re).sum();
-                let cal = dot / self.sample_rate;
-                if cal.abs() > 1e-30 {
-                    let sr = cal.abs().sqrt();
-                    let sign = if cal < 0.0 { -1.0 } else { 1.0 };
-                    for x in v.iter_mut() { x.re /= sign * sr }
-                    for x in w.iter_mut() { x.re /= sr }
-                }
+                // ── 双正交标定（兼容实特征向量与复特征向量，PLAN23_1 C-P0-6）──
+                super::biorthogonal_scale(&mut v, &mut w, self.sample_rate);
                 set.right.push((lam, v));
                 set.left.push((lam, w));
             }
@@ -410,6 +412,7 @@ impl ArpackSolver {
                     resid.as_mut_ptr(), &ncv_i32, v.as_mut_ptr(), &n_i32,
                     iparam.as_mut_ptr(), ipntr.as_mut_ptr(),
                     workd.as_mut_ptr(), workl.as_mut_ptr(), &workl_len, &mut info,
+                    1, 2,
                 );
             }
             if info < 0 {
@@ -482,6 +485,7 @@ impl ArpackSolver {
                 resid.as_mut_ptr(), &ncv_i32, v.as_mut_ptr(), &n_i32,
                 iparam.as_mut_ptr(), ipntr.as_mut_ptr(),
                 workd.as_mut_ptr(), workl.as_mut_ptr(), &workl_len, &mut info,
+                1, 1, 2,
             );
         }
         if info != 0 {
@@ -817,7 +821,7 @@ pub unsafe fn lapack_dgetrs(
     ipiv: *const i32, b: *mut f64, ldb: *const i32, info: *mut i32,
 ) {
     let trans = b'N' as c_char;
-    ffi::dgetrs_(&trans, n, nrhs, a, lda, ipiv, b, ldb, info)
+    ffi::dgetrs_(&trans, n, nrhs, a, lda, ipiv, b, ldb, info, 1)
 }
 
 /// ARPACK 库可达性探针（**环境自证**）。
@@ -847,6 +851,7 @@ pub fn probe_library() -> Result<String> {
             resid.as_mut_ptr(), &ncv, v.as_mut_ptr(), &ldv,
             iparam.as_mut_ptr(), ipntr.as_mut_ptr(),
             workd.as_mut_ptr(), workl.as_mut_ptr(), &lworkl, &mut info,
+            1, 2,
         );
     }
     if info >= 0 {

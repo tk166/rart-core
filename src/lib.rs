@@ -98,21 +98,19 @@ pub use room::prep::{Grid, Mesh};
 pub type Error = String;
 pub type Result<T> = std::result::Result<T, Error>;
 
-/// 从 `.sabundle` 目录读出 RAC 需要的一维布局。
+/// 从 `.sabundle` 目录读出 RAC 需要的一维布局（`PLAN23_1 C-P0-5 / H5-4`）。
 ///
-/// 这是「烘焙」与「运行时」之间的唯一衔接点。
+/// 这是「烘焙」与「运行时」之间的唯一衔接点；必须使用产物自带的真实 `PathTable`，
+/// 缺少 `paths` 时显式报错，绝不伪造取模索引。
 #[cfg(feature = "bundle")]
 pub fn load_rac_layout(dir: impl AsRef<std::path::Path>) -> Result<bundle::RacModartLayout> {
     let b = bundle::Bundle::read(dir)?;
-    // ⚠️ 节点数是 **patch 数**（RAC 的 path_indexing 是 patch×patch），不是三角形数
-    let n_nodes = b.geometry.num_patches();
-    // `bundle` 的 poles 里没有 path_indexing（它属于 kernels 的一部分），
-    // 这里从 topology 的 recipe 反推：patches 数 = num_patches
-    // ⚠️ 暂时用「全填满」的索引（与真实路径数一致），
-    //    真正的 path_indexing 要在 kernels 里存 —— 见 TODO
-    let np = b.poles.modes.first().map_or(0, |m| m.left.len());
-    let idx: Vec<i32> = (0..n_nodes * n_nodes).map(|i| (i % np.max(1)) as i32).collect();
-    b.poles.to_rac_layout(&idx, n_nodes)
+    let table = b
+        .poles
+        .paths
+        .as_ref()
+        .ok_or_else(|| "产物 poles.json 缺少 path_table（paths），无法构建真实 RAC 布局".to_string())?;
+    b.poles.to_rac_layout_from_table(table)
 }
 
 

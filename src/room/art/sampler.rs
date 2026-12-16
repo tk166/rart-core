@@ -109,7 +109,10 @@ fn hemisphere_raves(normal: [f32; 3], count: usize) -> Vec<([f32; 3], f32)> {
     rotate_to(dirs, normal)
 }
 
-/// 余弦加权黄金螺旋（我原来的实现，方差更小但与 raves 不同源）。
+/// 均匀立体角黄金螺旋半球采样（`PLAN23_1 C-P0-7`：修正旧版余弦采样再乘 cos 的双重余弦加权）。
+///
+/// 与 `hemisphere_raves` 一样按均匀立体角 `z = 1 - (i + 0.5)/n` 抽样（`pdf = 1/(2π)`），
+/// 使下游对返回的 `cos θ` 求和并乘 `2π/N` 时精确积分 `∫ cos θ dΩ = π`（`E[cos θ] = 0.5`）。
 fn hemisphere_golden(mut normal: [f32; 3], count: usize) -> Vec<([f32; 3], f32)> {
     let ln = (normal[0]*normal[0]+normal[1]*normal[1]+normal[2]*normal[2]).sqrt();
     if ln > 1e-12 { for c in normal.iter_mut() { *c /= ln } }
@@ -121,10 +124,9 @@ fn hemisphere_golden(mut normal: [f32; 3], count: usize) -> Vec<([f32; 3], f32)>
     let n = count.max(1);
     let mut out = Vec::with_capacity(n);
     for i in 0..n {
-        let u = ((i as f64 + 0.5) / n as f64) as f32;
-        let r = u.sqrt();
+        let z = (1.0 - (i as f64 + 0.5) / n as f64) as f32;
+        let r = (1.0 - z * z).max(0.0).sqrt();
         let ang = 2.0 * std::f32::consts::PI * ((i as f64 * (1.0 / GOLDEN)) % 1.0) as f32;
-        let z = (1.0 - u).max(0.0).sqrt();
         let d = [t[0]*r*ang.cos() + b[0]*r*ang.sin() + normal[0]*z,
                  t[1]*r*ang.cos() + b[1]*r*ang.sin() + normal[1]*z,
                  t[2]*r*ang.cos() + b[2]*r*ang.sin() + normal[2]*z];
@@ -350,6 +352,19 @@ mod tests {
         let same = a.iter().zip(&b).all(|(x, y)|
             (x.0[0]-y.0[0]).abs() < 1e-9 && (x.0[2]-y.0[2]).abs() < 1e-9);
         assert!(!same, "两种采样器不应给出相同方向");
+    }
+
+    /// `C-P0-7` 回归：两种半球采样器均应按均匀立体角抽样，`E[cos θ] = 0.5`（而非余弦双重加权的 2/3）。
+    #[test]
+    fn golden_hemisphere_mean_cosine_is_half() {
+        for style in [SamplerStyle::Raves, SamplerStyle::GoldenSpiral] {
+            let d = hemisphere(style, [0.0, 0.0, 1.0], 2048);
+            let mean_cos: f64 = d.iter().map(|(_, c)| *c as f64).sum::<f64>() / d.len() as f64;
+            assert!(
+                (mean_cos - 0.5).abs() < 1e-3,
+                "{style:?} 半球平均 cos 应为 0.5，实际 {mean_cos:.6}"
+            );
+        }
     }
 
     /// 三角采样：raves 风格的点必须都在三角形内（重心坐标 ≥ -ε）。

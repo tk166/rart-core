@@ -559,8 +559,8 @@ pub fn append_diffraction_taps_checked(
     let centers = [125.0f64, 250.0, 500.0, 1000.0, 2000.0, 4000.0];
     let mut added = 0;
     for p in paths.iter().take(max_paths) {
-        // 到达方向：从衍射点指向听点（世界系）——逐路空间化用它
-        let mut dir = [dst[0] - p.point[0], dst[1] - p.point[1], dst[2] - p.point[2]];
+        // 到达方向：从听点指向衍射点（世界系，与 Tap::direction 同口径）
+        let mut dir = [p.point[0] - dst[0], p.point[1] - dst[1], p.point[2] - dst[2]];
         let n = (dir[0] * dir[0] + dir[1] * dir[1] + dir[2] * dir[2]).sqrt();
         if n < 1e-12 { continue }
         dir = [dir[0] / n, dir[1] / n, dir[2] / n];
@@ -624,7 +624,7 @@ fn append_one(
     let centers = [125.0f64, 250.0, 500.0, 1000.0, 2000.0, 4000.0];
     let mut added = 0;
     for p in paths.iter().take(max_paths) {
-        let mut dir = [dst[0] - p.point[0], dst[1] - p.point[1], dst[2] - p.point[2]];
+        let mut dir = [p.point[0] - dst[0], p.point[1] - dst[1], p.point[2] - dst[2]];
         let n = (dir[0] * dir[0] + dir[1] * dir[1] + dir[2] * dir[2]).sqrt();
         if n < 1e-12 { continue }
         dir = [dir[0] / n, dir[1] / n, dir[2] / n];

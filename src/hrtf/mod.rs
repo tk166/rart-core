@@ -141,6 +141,100 @@ impl Map {
 
     pub fn n_dirs(&self) -> usize { self.dirs.len() }
 
+    /// 按目标采样率重采样整张 HRTF 表（加载期一次性调用，音频热路径零开销）。
+    ///
+    /// - 采用 Hann 窗控 sinc 核（半宽 `16 / min(1, r)`）并在降采样时自动施加抗混叠低通；
+    /// - 冲激响应幅度按 `min(1, 1/r)` 缩放，保持连续时间传递函数（直流与通带幅度 1:1）；
+    /// - 同步缩放 `align_target` 与每方向 `(delay_l, delay_r)`，保持物理 ITD（秒）不变；
+    /// - 若目标采样率与当前相差 ≤ 0.5 Hz，直接返回克隆。
+    pub fn resample_to(&self, target_fs: f32) -> Self {
+        if !target_fs.is_finite() || target_fs <= 0.0 || (self.fs - target_fs).abs() <= 0.5 {
+            return self.clone();
+        }
+        let r = target_fs as f64 / self.fs as f64;
+        let new_n_taps = ((self.n_taps as f64 * r).round() as usize).max(16);
+        let new_align = (self.align_target as f64 * r) as f32;
+        let new_delay: Vec<[f32; 2]> = self
+            .delay
+            .iter()
+            .map(|d| [(d[0] as f64 * r) as f32, (d[1] as f64 * r) as f32])
+            .collect();
+
+        // 抗混叠截止（周期/源样本）与卷积直流增益归一化因子
+        let fc = r.min(1.0);
+        let amp = fc / r; // r <= 1 时为 1.0；r > 1 时为 1/r
+        let half = (DELAY_HALF as f64 / fc).ceil();
+
+        let n_dirs = self.dirs.len();
+        let old_n = self.n_taps;
+        let mut f64_taps = vec![0.0f64; n_dirs * 2 * new_n_taps];
+        let mut max_abs = 0.0f64;
+
+        // 预计算每个目标样本 k 对应的源采样核，避免对所有方向重复算 sin/cos
+        let mut kernels: Vec<Vec<(usize, f64)>> = Vec::with_capacity(new_n_taps);
+        for k in 0..new_n_taps {
+            let x_src = k as f64 / r;
+            let lo = (x_src - half).ceil().max(0.0) as i64;
+            let hi = (x_src + half).floor().min(old_n as f64 - 1.0) as i64;
+            let mut row = Vec::new();
+            if lo <= hi {
+                row.reserve((hi - lo + 1) as usize);
+                for m in lo..=hi {
+                    let u = x_src - m as f64;
+                    let arg = fc * u;
+                    let sinc = if arg.abs() < 1e-12 {
+                        1.0
+                    } else {
+                        (PI64 * arg).sin() / (PI64 * arg)
+                    };
+                    let win = 0.5 * (1.0 + (PI64 * u / half).cos());
+                    let c = amp * sinc * win;
+                    if c.abs() > 1e-15 {
+                        row.push((m as usize, c));
+                    }
+                }
+            }
+            kernels.push(row);
+        }
+
+        let scale = self.scale as f64;
+        for d in 0..n_dirs {
+            for ear in 0..2 {
+                let src_base = (d * 2 + ear) * old_n;
+                let dst_base = (d * 2 + ear) * new_n_taps;
+                for (k, kern) in kernels.iter().enumerate() {
+                    let mut acc = 0.0f64;
+                    for &(m, c) in kern {
+                        acc += (self.taps[src_base + m] as f64 * scale) * c;
+                    }
+                    f64_taps[dst_base + k] = acc;
+                    let a = acc.abs();
+                    if a > max_abs {
+                        max_abs = a;
+                    }
+                }
+            }
+        }
+
+        let new_scale = if max_abs > 0.0 { (max_abs / 32767.0) as f32 } else { 1.0 };
+        let inv_scale = 1.0 / new_scale as f64;
+        let taps: Vec<i16> = f64_taps
+            .into_iter()
+            .map(|v| (v * inv_scale).round().clamp(-32767.0, 32767.0) as i16)
+            .collect();
+
+        Self {
+            fs: target_fs,
+            align_target: new_align,
+            flags: self.flags,
+            n_taps: new_n_taps,
+            scale: new_scale,
+            dirs: self.dirs.clone(),
+            delay: new_delay,
+            taps,
+        }
+    }
+
     /// `[dir][ear][tap]` 的原始 i16（未乘 `scale`）。
     #[inline]
     fn raw(&self, dir: usize, ear: usize, tap: usize) -> i16 {
@@ -847,6 +941,47 @@ mod frac_delay_tests {
             let db = 10.0 * (e_out / e_in).log10();
             println!("延迟 {d}：能量变化 {db:+.3} dB");
             assert!(db.abs() < 0.1, "能量不守恒：{db:+.3} dB");
+        }
+    }
+
+    /// **Phase A 门禁 (`S-P0-4`)**：48 kHz HRTF 重采样至 44.1 kHz 与 96 kHz，
+    /// 必须保持物理 ITD（秒）与通带（直流 / 1 kHz / 4 kHz）幅度不变。
+    #[test]
+    fn resample_preserves_itd_seconds_and_passband_gain() {
+        let base = Map::parse(include_bytes!("../assets/sadie2_d1_az30_el15.sahrf")).unwrap();
+        assert!((base.fs - 48000.0).abs() < 0.5);
+
+        let dir_right = dir_from_az_el(-90.0, 0.0);
+        let h0 = base.interp(dir_right);
+        let itd0_us = h0.itd_samples() as f64 / base.fs as f64 * 1e6;
+        let mag = |taps: &[f32], f: f64, fs: f64| -> f64 {
+            let w = 2.0 * std::f64::consts::PI * f / fs;
+            let (mut re, mut im) = (0.0f64, 0.0f64);
+            for (k, &v) in taps.iter().enumerate() {
+                re += v as f64 * (w * k as f64).cos();
+                im -= v as f64 * (w * k as f64).sin();
+            }
+            (re * re + im * im).sqrt()
+        };
+
+        for target_fs in [44100.0f32, 96000.0f32] {
+            let rm = base.resample_to(target_fs);
+            assert!((rm.fs - target_fs).abs() < 1e-3);
+            let hr = rm.interp(dir_right);
+            let itdr_us = hr.itd_samples() as f64 / rm.fs as f64 * 1e6;
+            assert!(
+                (itdr_us - itd0_us).abs() < 1.0,
+                "fs={target_fs}: ITD 漂移 {itdr_us:.2} us vs {itd0_us:.2} us"
+            );
+            for f in [0.0f64, 1000.0, 4000.0] {
+                let m0 = mag(&h0.taps_r, f, base.fs as f64);
+                let mr = mag(&hr.taps_r, f, rm.fs as f64);
+                let err_db = 20.0 * (mr / m0.max(1e-12)).log10();
+                assert!(
+                    err_db.abs() < 0.15,
+                    "fs={target_fs}, f={f} Hz: 通带幅度偏差 {err_db:+.3} dB"
+                );
+            }
         }
     }
 }

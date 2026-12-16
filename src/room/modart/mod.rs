@@ -138,22 +138,65 @@ pub fn poles_t60(lambda_real: f64, energy_fs: f64) -> crate::Result<f64> {
     Ok(-6.0 / (a.log10() * energy_fs))
 }
 
+/// 将一对右/左特征向量 `(v, w)` 按双正交标定 `wᵀ v = sample_rate` 归一化（支持实/复特征向量，`PLAN23_1 C-P0-6`）。
+#[cfg(feature = "native-solvers")]
+pub(crate) fn biorthogonal_scale(
+    v: &mut [num_complex::Complex64],
+    w: &mut [num_complex::Complex64],
+    sample_rate: f64,
+) {
+    if !(sample_rate > 0.0) || !sample_rate.is_finite() {
+        return;
+    }
+    // 非共轭双正交内积 wᵀv（因左特征向量满足 Aᵀw = λw）
+    let mut dot = num_complex::Complex64::new(0.0, 0.0);
+    for (a, b) in v.iter().zip(w.iter()) {
+        dot = dot + (*a * *b);
+    }
+    let cal = dot * num_complex::Complex64::new(1.0 / sample_rate, 0.0);
+    let mag = cal.norm();
+    if mag <= 1e-30 {
+        return;
+    }
+    if cal.im.abs() <= 1e-12 * cal.re.abs() {
+        // 实数特征对：保持实部纯净，按 sign 拆到 v，sqrt(|cal|) 均分两侧
+        let sr = cal.re.abs().sqrt();
+        let sign = if cal.re < 0.0 { -1.0 } else { 1.0 };
+        let inv_v = 1.0 / (sign * sr);
+        let inv_w = 1.0 / sr;
+        for x in v.iter_mut() {
+            x.re *= inv_v;
+            x.im *= inv_v;
+        }
+        for x in w.iter_mut() {
+            x.re *= inv_w;
+            x.im *= inv_w;
+        }
+    } else {
+        // 复数特征对：取主平方根 s = √cal，两侧同除以 s 使 (w/s)ᵀ(v/s) = sample_rate
+        let r = mag.sqrt();
+        let half_ang = 0.5 * cal.im.atan2(cal.re);
+        let s = num_complex::Complex64::new(r * half_ang.cos(), r * half_ang.sin());
+        let denom = s.re * s.re + s.im * s.im;
+        let inv_s = num_complex::Complex64::new(s.re / denom, -s.im / denom);
+        for x in v.iter_mut() {
+            *x = *x * inv_s;
+        }
+        for x in w.iter_mut() {
+            *x = *x * inv_s;
+        }
+    }
+}
+
 #[cfg(feature = "native-solvers")]
 impl PoleSet {
-    /// 用**反迭代**重新计算所有特征向量（替换 ARPACK 的 `Z`）。
-    ///
-    /// # 为什么必须有这个
-    ///
-    /// `[实测]` ARPACK 的 `dneupd` 给出的 `Z` 在**复极点**上不可用
-    /// （`A·v = λ·v` 偏差 0.09–1.8），而反迭代能到 **3e-15**。
-    ///
-    /// ⇒ 生产用法：`solve()` 拿极点 → `refine_eigenvectors()` 拿向量。
-    ///
-    /// # 代价
-    ///
-    /// 每个极点一次**复数**稀疏 LU（`(A − λI)`）。
-    /// `[实测]` 7234 阶约 0.1 s/极点 ⇒ 12 个极点约 1.2 s，离线烘焙可接受。
-    pub fn refine_eigenvectors(&mut self, a: &crate::bundle::Csr, iterations: usize) -> crate::Result<()> {
+    /// 用反迭代精修全部特征向量，并按 `sample_rate` 重新执行 `wᵀv = sample_rate` 双正交标定（`PLAN23_1 C-P0-6`）。
+    pub fn refine_eigenvectors_calibrated(
+        &mut self,
+        a: &crate::bundle::Csr,
+        iterations: usize,
+        sample_rate: f64,
+    ) -> crate::Result<()> {
         for i in 0..self.right.len() {
             let lam = self.right[i].0;
             let v = eigenvector::inverse_iteration(a, lam, iterations, 0x5A17 + i as u64)?;
@@ -184,6 +227,29 @@ impl PoleSet {
             let lam = self.left[i].0;
             let w = eigenvector::inverse_iteration(&at, lam, iterations, 0xBEEF + i as u64)?;
             self.left[i].1 = w;
+        }
+        let n_pairs = self.right.len().min(self.left.len());
+        for i in 0..n_pairs {
+            biorthogonal_scale(&mut self.right[i].1, &mut self.left[i].1, sample_rate);
+        }
+        Ok(())
+    }
+
+    /// 用**反迭代**重新计算所有特征向量，并保持原有 `wᵀv` 标定尺度（若原无标定则按 1.0 双正交）。
+    pub fn refine_eigenvectors(&mut self, a: &crate::bundle::Csr, iterations: usize) -> crate::Result<()> {
+        let prev_scales: Vec<f64> = self.right.iter().zip(&self.left)
+            .map(|((_, v), (_, w))| {
+                let mut dot = num_complex::Complex64::new(0.0, 0.0);
+                for (a, b) in v.iter().zip(w.iter()) { dot = dot + (*a * *b); }
+                let m = dot.norm();
+                if m > 1e-12 { m } else { 1.0 }
+            })
+            .collect();
+        self.refine_eigenvectors_calibrated(a, iterations, 1.0)?;
+        for (i, &target) in prev_scales.iter().enumerate() {
+            if (target - 1.0).abs() > 1e-12 && i < self.right.len() && i < self.left.len() {
+                biorthogonal_scale(&mut self.right[i].1, &mut self.left[i].1, target);
+            }
         }
         Ok(())
     }

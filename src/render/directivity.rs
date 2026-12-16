@@ -127,7 +127,8 @@ pub fn to_local_angles(dir_world: [f64; 3], aim_world: [f64; 3]) -> (f64, f64) {
     let dotfz = f[2];
     z = [z[0] - f[0] * dotfz, z[1] - f[1] * dotfz, z[2] - f[2] * dotfz];
     if norm(z) < 1e-6 { z = [1.0, 0.0, 0.0] } else { z = unit(z) }
-    let y = [f[1] * z[2] - f[2] * z[1], f[2] * z[0] - f[0] * z[2], f[0] * z[1] - f[1] * z[0]];
+    // 右手系（X 前 / Y 左 / Z 上）：y = z × f
+    let y = [z[1] * f[2] - z[2] * f[1], z[2] * f[0] - z[0] * f[2], z[0] * f[1] - z[1] * f[0]];
     let xc = d[0] * f[0] + d[1] * f[1] + d[2] * f[2];
     let yc = d[0] * y[0] + d[1] * y[1] + d[2] * y[2];
     let zc = d[0] * z[0] + d[1] * z[1] + d[2] * z[2];
@@ -162,9 +163,9 @@ mod tests {
         assert!(az.abs() < 1e-9 && el.abs() < 1e-9);
         let (az2, _) = to_local_angles([0.0, 1.0, 0.0], [0.0, 1.0, 0.0]);
         assert!(az2.abs() < 1e-9, "转向后正前方仍是 0°，实际 {az2}");
-        // 朝 +x 看时，+y 在 −90°（右手系，az = atan2(y_local, x_local)）
+        // 朝 +x 看时，+y（左侧）在 +90°（右手系 X 前 / Y 左 / Z 上，az = atan2(y_local, x_local)）
         let (az3, el3) = to_local_angles([0.0, 1.0, 0.0], [1.0, 0.0, 0.0]);
-        assert!((az3 + 90.0).abs() < 1e-6, "az={az3} el={el3}");
+        assert!((az3 - 90.0).abs() < 1e-6, "az={az3} el={el3}");
     }
 
     #[test]

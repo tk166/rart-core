@@ -88,7 +88,8 @@ pub fn read_wav(bytes: &[u8]) -> Result<Audio, String> {
             let v = match (tag, bits) {
                 (1, 16) => i16::from_le_bytes([bytes[o], bytes[o + 1]]) as f32 / 32768.0,
                 (1, 24) => {
-                    let b = [bytes[o], bytes[o + 1], bytes[o + 2], 0];
+                    // 小端 24-bit 有符号补码：左移到高位做算术右移 8 位，保留全部 24 bit 精度与符号位
+                    let b = [0, bytes[o], bytes[o + 1], bytes[o + 2]];
                     (i32::from_le_bytes(b) >> 8) as f32 / 8_388_608.0
                 }
                 (1, 32) => {
@@ -211,5 +212,43 @@ mod tests {
         assert_eq!(m.len(), 3);
         let want0: f64 = chans.iter().map(|c| c[0] as f64).sum::<f64>() / 6.0;
         assert!((m[0] - want0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn wav_pcm24_sign_extension_and_full_scale_exact() {
+        // 覆盖 0、+1、-1（0xFFFFFF）、正满量程（+8388607）、负满量程（-8388608）、中等正负值
+        let samples_i24: [i32; 7] = [0, 1, -1, 8_388_607, -8_388_608, 4_194_304, -2_097_152];
+        let frames = samples_i24.len();
+        let data_len = frames * 3;
+        let mut bytes = Vec::with_capacity(44 + data_len);
+        bytes.extend_from_slice(b"RIFF");
+        bytes.extend_from_slice(&((36 + data_len) as u32).to_le_bytes());
+        bytes.extend_from_slice(b"WAVEfmt ");
+        bytes.extend_from_slice(&16u32.to_le_bytes());
+        bytes.extend_from_slice(&1u16.to_le_bytes()); // PCM
+        bytes.extend_from_slice(&1u16.to_le_bytes()); // mono
+        bytes.extend_from_slice(&48000u32.to_le_bytes());
+        bytes.extend_from_slice(&(48000u32 * 3).to_le_bytes());
+        bytes.extend_from_slice(&3u16.to_le_bytes());
+        bytes.extend_from_slice(&24u16.to_le_bytes());
+        bytes.extend_from_slice(b"data");
+        bytes.extend_from_slice(&(data_len as u32).to_le_bytes());
+        for &s in &samples_i24 {
+            let le = s.to_le_bytes();
+            bytes.extend_from_slice(&le[0..3]);
+        }
+
+        let back = read_wav(&bytes).unwrap();
+        assert_eq!(back.fs, 48000.0);
+        assert_eq!(back.n_ch(), 1);
+        assert_eq!(back.frames(), frames);
+        for (i, (&s, &got)) in samples_i24.iter().zip(&back.channels[0]).enumerate() {
+            let want = s as f32 / 8_388_608.0;
+            let err = (got - want).abs();
+            assert!(err < 2e-7, "24-bit sample[{i}] s={s}: got={got}, want={want}, err={err}");
+        }
+        // 特别断言 -1 为负值、-8388608 精确等于 -1.0
+        assert!(back.channels[0][2] < 0.0, "-1 解码必须为负值");
+        assert_eq!(back.channels[0][4], -1.0);
     }
 }

@@ -1044,6 +1044,12 @@ const FDN_BASE_PRIMES_48K: [[usize; FDN_LINES]; N_BANDS] = [
     [337, 379,  853,  941, 563,  613, 1217, 1297, 433, 491, 1021, 1109,  691,  761, 1429, 1531],
 ];
 
+/// 刷新非正规数与非有限值，防止低电平衰减尾拖慢实时回调或在反馈回路扩散 `NaN`。
+#[inline(always)]
+fn flush_denormal(v: f64) -> f64 {
+    if v.abs() < 1e-30 || !v.is_finite() { 0.0 } else { v }
+}
+
 /// 单二阶节（Direct Form II Transposed，固定栈布局、零堆分配）。
 #[derive(Clone, Copy)]
 struct FdnBiquad {
@@ -1071,8 +1077,8 @@ impl FdnBiquad {
     #[inline(always)]
     fn step(&mut self, x: f64) -> f64 {
         let y = self.b0 * x + self.z1;
-        self.z1 = self.b1 * x - self.a1 * y + self.z2;
-        self.z2 = self.b2 * x - self.a2 * y;
+        self.z1 = flush_denormal(self.b1 * x - self.a1 * y + self.z2);
+        self.z2 = flush_denormal(self.b2 * x - self.a2 * y);
         y
     }
 }
@@ -1202,20 +1208,54 @@ impl FdnBand {
                 let mut gains = [[0.0f64; PRE_TAPS]; FDN_LINES];
                 let mut max_off = 0usize;
                 if span > 0 {
-                    // 精确反卷积 LTI 起振核（64 点交错分配到 16 条线，覆盖 [s0, s1]）：
-                    // FDN 输出能量包络 E(t) = e^{-t/τ} ∫_{t0}^t p(s)·e^{s/τ} ds，
-                    // 取 p(u) ∝ sin(πu)·e^{-u·span/τ} 即可令 E(t) ≡ w_late²(t)·e^{-t/τ} 严格等于升余弦交叉包络，
-                    // 且全程线性时不变（无全局计时器、不静音早场）。
+                    // 精确反卷积 LTI 起振核（64 点按延迟线长度适配分配到 16 条线，覆盖 [s0, s1]）：
+                    // 1. 优先分配到 `bufs[i].len() <= target` 且剩余槽位最多的线，避免短窗口在长延迟线上
+                    //    因 `saturating_sub` 在 `off = 0` 处相干堆叠/反相抵消；
+                    // 2. 若所有剩余线均长于 `target`，强制递增 `off` 保证同线各 tap 绝不重叠；
+                    // 3. 归一化到 `Σ (w · fb_gain[i])² == (1/N) Σ fb_gain[i]²`，与 `compute_out_gain` 口径严格一致。
                     let tau_s = if t60.is_finite() && t60 > 1e-6 { t60 / (1e6f64).ln() } else { f64::INFINITY };
                     let total = FDN_LINES * PRE_TAPS;
+                    let mut line_order: [usize; FDN_LINES] = std::array::from_fn(|i| i);
+                    line_order.sort_by_key(|&i| bufs[i].len());
+                    let mut line_used = [0usize; FDN_LINES];
+                    let mut line_last_off = [None::<usize>; FDN_LINES];
                     let mut norm_sq = 0.0f64;
                     for slot in 0..total {
-                        let i = slot % FDN_LINES;
-                        let t = slot / FDN_LINES;
                         let u = (slot as f64 + 0.5) / total as f64;
                         let dt_s = (span as f64 * u) / fs;
                         let target = s0 + (span as f64 * u).round() as usize;
-                        let off = target.saturating_sub(bufs[i].len());
+                        // 在 `bufs[i].len() <= target` 且未满的线里挑已用槽位最少的一条（同槽位轮转）；
+                        // 若不存在则挑最短的未满线。
+                        let mut chosen = None;
+                        let mut best_used = usize::MAX;
+                        for step in 0..FDN_LINES {
+                            let idx = line_order[(slot + step) % FDN_LINES];
+                            if line_used[idx] < PRE_TAPS
+                                && bufs[idx].len() <= target
+                                && line_used[idx] < best_used
+                            {
+                                best_used = line_used[idx];
+                                chosen = Some(idx);
+                            }
+                        }
+                        let i = match chosen {
+                            Some(idx) => idx,
+                            None => line_order
+                                .iter()
+                                .copied()
+                                .filter(|&idx| line_used[idx] < PRE_TAPS)
+                                .min_by_key(|&idx| (bufs[idx].len(), line_used[idx]))
+                                .unwrap(),
+                        };
+                        let t = line_used[i];
+                        line_used[i] += 1;
+                        let mut off = target.saturating_sub(bufs[i].len());
+                        if let Some(prev) = line_last_off[i] {
+                            if off <= prev {
+                                off = prev + 1;
+                            }
+                        }
+                        line_last_off[i] = Some(off);
                         offs[i][t] = off;
                         max_off = max_off.max(off);
                         let sin_w = (std::f64::consts::PI * u).sin().max(0.0);
@@ -1226,7 +1266,12 @@ impl FdnBand {
                         gains[i][t] = w;
                         norm_sq += (w * fb_gain[i]).powi(2);
                     }
-                    let inv = 1.0 / norm_sq.sqrt().max(1e-12);
+                    let mean_g2 = fb_gain.iter().map(|g| g * g).sum::<f64>() / FDN_LINES as f64;
+                    let inv = if norm_sq > 1e-24 && mean_g2 > 0.0 {
+                        (mean_g2 / norm_sq).sqrt()
+                    } else {
+                        0.0
+                    };
                     for i in 0..FDN_LINES {
                         for t in 0..PRE_TAPS { gains[i][t] *= inv; }
                     }
@@ -1278,20 +1323,16 @@ impl FdnBand {
     }
 
     /// 精确功率平衡输出增益：
-    /// 首回声即乘 `g_i` 后，单位冲激经 16 路酉 Hadamard FDN 的单耳总输出能量
-    /// `≈ (1/N²) Σ_i g_i² / (1 - g_i²)`，令 `G² · E_raw = e_diff` ⇒ 临界距离 `r_c = √(A/16π)` 处
-    /// 直达与晚期能量严格相等。
+    /// 单位冲激注入 16 路酉 Hadamard FDN 时，每次反馈都会经酉矩阵均匀混入全部 16 条延迟线，
+    /// 故第 k 次弹跳的期望总能量为 `mean(g_i²)^k`，单耳总输出能量严格等于
+    /// `E_raw = (1/N) · mean(g_i²) / (1 - mean(g_i²))`（避免逐线 `mean(g_i²/(1-g_i²))` 因 Jensen 不等式高估 +1 dB）。
+    /// 令 `G² · E_raw = e_diff` ⇒ 临界距离 `r_c = √(A/16π)` 处直达与晚期能量严格相等。
     fn compute_out_gain(fb_gain: &[f64; FDN_LINES], e_diff: f64) -> f64 {
         if !e_diff.is_finite() || e_diff <= 0.0 {
             return 0.0;
         }
-        let mut loop_sum = 0.0f64;
-        for &g in fb_gain {
-            let g2 = g * g;
-            let denom = (1.0 - g2).max(1e-6);
-            loop_sum += g2 / denom;
-        }
-        let raw_energy = loop_sum / ((FDN_LINES * FDN_LINES) as f64);
+        let mean_g2 = fb_gain.iter().map(|&g| g * g).sum::<f64>() / (FDN_LINES as f64);
+        let raw_energy = (mean_g2 / (1.0 - mean_g2).max(1e-6)) / (FDN_LINES as f64);
         (e_diff / raw_energy.max(1e-12)).sqrt()
     }
 
@@ -1333,7 +1374,7 @@ impl FdnBand {
                 }
                 acc
             };
-            let next_val = self.fb_gain[i] * (fb[i] + inj);
+            let next_val = flush_denormal(self.fb_gain[i] * (fb[i] + inj));
             let p = self.pos[i];
             self.bufs[i][p] = next_val;
             self.pos[i] = if p + 1 == self.bufs[i].len() { 0 } else { p + 1 };
@@ -1395,7 +1436,7 @@ impl AllpassSection {
     #[inline(always)]
     fn step(&mut self, x: f64) -> f64 {
         let d = self.buf[self.pos];
-        let v = x + self.g * d;
+        let v = flush_denormal(x + self.g * d);
         self.buf[self.pos] = v;
         self.pos += 1;
         if self.pos == self.buf.len() { self.pos = 0; }
@@ -1461,7 +1502,8 @@ impl FdnLate {
             } else {
                 0.0
             };
-            let xb = self.splitter.step(x[k]);
+            let x_safe = if x[k].is_finite() { x[k] } else { 0.0 };
+            let xb = self.splitter.step(x_safe);
             let mut s0 = 0.0f64;
             let mut s1 = 0.0f64;
             for b in 0..N_BANDS {
@@ -1502,7 +1544,8 @@ impl FdnLate {
             let mut s1 = 0.0f64;
             for b in 0..N_BANDS {
                 let g = self.bands[b].out_gain_to * (1.0 - a) + self.bands[b].out_gain_now * a;
-                let (y0, y1) = self.bands[b].step(band_inputs[b][k], g);
+                let x_b = band_inputs[b][k];
+                let (y0, y1) = self.bands[b].step(if x_b.is_finite() { x_b } else { 0.0 }, g);
                 s0 += y0;
                 s1 += y1;
             }

@@ -233,6 +233,8 @@ pub struct StreamEngine {
     /// 已处理样本数（诊断计数；不再用于静音早场！）
     pub n_samples: u64,
     // ── 预分配热路径缓冲（`PLAN22_6 Phase 1` 零堆分配）──
+    /// 非有限值（NaN/Inf）清洗后的输入块缓冲
+    in_clean: Vec<f64>,
     /// 复用的 tap 读取缓冲
     read_buf: Vec<f64>,
     /// 模态临时缓冲
@@ -291,6 +293,7 @@ impl StreamEngine {
             fx_enabled,
             late_chans,
             f_x, modal, late, trans, n_samples: 0,
+            in_clean: vec![0.0f64; block],
             read_buf: vec![0.0f64; block],
             modal_tmp: vec![0.0f64; block],
             out_paths,
@@ -319,8 +322,13 @@ impl StreamEngine {
         assert_eq!(x.len(), self.block, "块长必须与构造时一致");
         let n = self.block;
 
+        for k in 0..n {
+            let v = x[k];
+            self.in_clean[k] = if v.is_finite() { v } else { 0.0 };
+        }
+
         // ── ① 分带 + 入历史环（零分配、零 clone）──
-        self.split.process_into(x);
+        self.split.process_into(&self.in_clean);
         {
             let bands = self.split.bands();
             for b in 0..6 {
@@ -357,7 +365,7 @@ impl StreamEngine {
 
         // ── ③ 模态（低通支）──
         if let (Some(mp), Some(bus)) = (self.modal.as_mut(), self.out_modal.as_mut()) {
-            mp.process_into(x, self.fs, &mut self.modal_tmp);
+            mp.process_into(&self.in_clean, self.fs, &mut self.modal_tmp);
             if self.fx_enabled {
                 for k in 0..n { bus[k] = self.fx_lp.step(self.modal_tmp[k]) }
             } else {
@@ -367,7 +375,7 @@ impl StreamEngine {
 
         // ── ④ 晚期（输入驱动多带正交 FDN + f_x 高通）──
         if let (Some(lr), Some(out)) = (self.late.as_mut(), self.out_late.as_mut()) {
-            lr.process_mono_into(x, out);
+            lr.process_mono_into(&self.in_clean, out);
             if self.fx_enabled {
                 let nc = self.late_chans;
                 let base = self.fx_hp.len().saturating_sub(nc);
