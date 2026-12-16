@@ -411,10 +411,30 @@ impl Tap {
         Self { delay_s, gain, direction: [1.0, 0.0, 0.0], label: label.into() }
     }
 
-    /// 带方向的单极子（**逐路空间化**要用这个）。
+    /// 带方向的单极子（**逐路空间化**要用这个；`Q=1` 体积速度口径，含 `ω/(4πr)`）。
     pub fn monopole_dir(delay_s: f64, dist: f64, reflect: [f64; 6],
                         direction: [f64; 3], label: impl Into<String>) -> Self {
         let mut t = Self::monopole(delay_s, dist, reflect, label);
+        let n = (direction[0].powi(2) + direction[1].powi(2) + direction[2].powi(2)).sqrt();
+        t.direction = if n > 1e-12 { [direction[0]/n, direction[1]/n, direction[2]/n] } else { [1.0, 0.0, 0.0] };
+        t
+    }
+
+    /// **声压参考口径（1 m 自由场参考 `p_1m = 1`）**：`amp = |R_b| / dist`（6 频带平直响应）。
+    ///
+    /// 用于真实音频文件/声压波形的房间渲染（与 [`LateTail::build_pressure`] 配对）：
+    /// 消除了 `Q=1` 体积速度口径引入的 `ω = 2πf`（+6 dB/oct 高频抬升与 +40 dB 过载），
+    /// 同时在临界距离 `r_c = √(A/16π)` 处严格保持直达与扩散尾 1:1 能量平衡。
+    pub fn pressure(delay_s: f64, dist: f64, reflect: [f64; 6], label: impl Into<String>) -> Self {
+        let inv_d = 1.0 / dist.max(1e-6);
+        let gain = std::array::from_fn(|b| inv_d * reflect[b]);
+        Self { delay_s, gain, direction: [1.0, 0.0, 0.0], label: label.into() }
+    }
+
+    /// 带方向的声压参考口径（1 m 自由场参考 `p_1m = 1`，供 `rart-spatial` 逐路空间化使用）。
+    pub fn pressure_dir(delay_s: f64, dist: f64, reflect: [f64; 6],
+                        direction: [f64; 3], label: impl Into<String>) -> Self {
+        let mut t = Self::pressure(delay_s, dist, reflect, label);
         let n = (direction[0].powi(2) + direction[1].powi(2) + direction[2].powi(2)).sqrt();
         t.direction = if n > 1e-12 { [direction[0]/n, direction[1]/n, direction[2]/n] } else { [1.0, 0.0, 0.0] };
         t

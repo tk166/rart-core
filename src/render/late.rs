@@ -160,6 +160,28 @@ impl LateTail {
         Self { level_sq, t60, tau, from_poles }
     }
 
+    /// **声压参考口径（1 m 自由场参考 `p_1m = 1`）**的晚期场组装：
+    /// `|H_late(b)|² = 16π / A_b`（与 `Tap::pressure` / `Tap::pressure_dir` 配对）。
+    ///
+    /// 等价于将 `Q=1` 口径的 `ω²/(πA_b)` 除以 1 m 自由场直达功率 `(ω/(4π·1m))²`：
+    /// - 消除 `ω = 2πf` 对音乐/语音干声造成的 +6 dB/oct 倾斜与 +40 dB 过载；
+    /// - 在临界距离 `r_c = √(A_b / 16π)` 处严格满足 `|H_direct|² = 1/r_c² = 16π/A_b = |H_late|²`。
+    pub fn build_pressure(late: &LateField, pole_t60: [f64; N_BANDS]) -> Self {
+        let mut level_sq = [0.0f64; N_BANDS];
+        let mut t60 = [0.0f64; N_BANDS];
+        let mut tau = [0.0f64; N_BANDS];
+        let mut from_poles = [false; N_BANDS];
+        for b in 0..N_BANDS {
+            let a = late.absorption_area[b];
+            level_sq[b] = if a > 1e-12 { 16.0 * std::f64::consts::PI / a } else { 0.0 };
+            let use_pole = pole_t60[b].is_finite() && pole_t60[b] > 0.0;
+            from_poles[b] = use_pole;
+            t60[b] = if use_pole { pole_t60[b] } else { late.t60[b] };
+            tau[b] = if t60[b].is_finite() && t60[b] > 0.0 { t60[b] / (1e6f64).ln() } else { f64::INFINITY };
+        }
+        Self { level_sq, t60, tau, from_poles }
+    }
+
     /// 某带某时刻的瞬时功率（`e^{−t/τ}`）。
     pub fn level_at(&self, band: usize, t: f64) -> f64 {
         if !self.tau[band].is_finite() { return 0.0 }
@@ -396,6 +418,25 @@ mod tests {
         println!("d1=1 d2=9：镜像幅值 {p:.4e}，1/√(d1d2) 口径 {:.4e}（差 {:.2} dB）",
                  spread * w / (4.0 * std::f64::consts::PI),
                  20.0 * ((spread) / (1.0 / (d1 + d2))).log10());
+    }
+
+    /// 声压参考口径（1 m 自由场 `p_1m = 1`）：直达 6 带平直，且临界距离 `r_c = √(A/16π)` 处
+    /// 直达能量 `1/r_c²` 与晚期扩散能量 `16π/A` 严格 1:1 相等，无 `ω = 2πf` +6 dB/oct 倾斜。
+    #[test]
+    fn pressure_reference_is_flat_and_matches_critical_distance() {
+        let ab = Absorber::new(vec!["wall".into()], vec![[0.2; N_BANDS]]);
+        let lf = LateField::new(1000.0, 600.0, &[600.0], &ab, 343.0);
+        let tail = LateTail::build_pressure(&lf, [f64::NAN; N_BANDS]);
+        let a = lf.absorption_area[0];
+        let rc = critical_distance(a);
+        let direct = crate::render::Tap::pressure_dir(0.0, rc, [1.0; N_BANDS], [1.0, 0.0, 0.0], "d");
+        for b in 0..N_BANDS {
+            let direct_sq = direct.gain[b] * direct.gain[b];
+            assert!((direct_sq / tail.level_sq[b] - 1.0).abs() < 1e-12,
+                    "band {b}: direct²={direct_sq} vs diffuse²={}", tail.level_sq[b]);
+            assert!((direct.gain[b] - direct.gain[0]).abs() < 1e-12,
+                    "band {b} 不平直: {} vs {}", direct.gain[b], direct.gain[0]);
+        }
     }
 }
 
