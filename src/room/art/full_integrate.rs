@@ -151,6 +151,28 @@ pub fn integrate_raw_opts(
         total_rays: 0,
     };
 
+    // `[PLAN22_6 Phase 0]` 检测「非共面 patch + PerPatch」冲突：
+    // 若单个 patch 内存在法向夹角 > ~2.5°（dot < 0.999）的三角形，PerPatch 会整块跳过
+    // 同 patch 内其它平面上的真实命中并用首三角形法向替代共面判据。
+    if skip == SkipMode::PerPatch {
+        let mut non_coplanar = 0usize;
+        for tris in &patch_tris {
+            if tris.len() <= 1 { continue }
+            let Some(n0) = mesh.tri_normal(tris[0]) else { continue };
+            if tris[1..].iter().any(|&t| {
+                mesh.tri_normal(t).map_or(false, |n| n0[0]*n[0] + n0[1]*n[1] + n0[2]*n[2] < 0.999)
+            }) {
+                non_coplanar += 1;
+            }
+        }
+        if non_coplanar > 0 {
+            eprintln!(
+                "  ⚠️ 检测到 {non_coplanar}/{np} 个非共面 patch 但共面跳过为 PerPatch \
+                 ⇒ 同 patch 内跨平面命中会被跳过，建议传 --skip-coplanar per-tri"
+            );
+        }
+    }
+
     for i in 0..np {
         if patch_tris[i].is_empty() { continue }
         // 每个三角形单独采样（raves 的 sample_triangle 是按三角形的）
@@ -253,9 +275,10 @@ pub fn integrate_full_air(
     points_per_sqm: f64, rays_per_hemisphere: usize,
     air_params: crate::phys::air::AirParams,
 ) -> Result<super::kernel::ArtModel> {
-    integrate_full_air_skip(SamplerStyle::from_env(), mesh, materials,
+    integrate_full_air_opts(SamplerStyle::Raves, mesh, materials,
                             points_per_sqm, rays_per_hemisphere, air_params,
-                            super::full_integrate::SkipMode::PerPatch)
+                            super::full_integrate::SkipMode::PerPatch,
+                            &super::kernel::ArtOpts::default())
 }
 
 /// 同 [`integrate_full_air`]，可指定共面跳过粒度。
@@ -264,8 +287,23 @@ pub fn integrate_full_air_skip(
     points_per_sqm: f64, rays_per_hemisphere: usize,
     air_params: crate::phys::air::AirParams, skip: SkipMode,
 ) -> Result<super::kernel::ArtModel> {
-    let raw = integrate_raw_skip(style, mesh, points_per_sqm, rays_per_hemisphere, skip)?;
-    let mut model = super::kernel::assemble(&raw, mesh, rays_per_hemisphere, points_per_sqm, 343.2)?;
+    integrate_full_air_opts(style, mesh, materials, points_per_sqm, rays_per_hemisphere,
+                            air_params, skip, &super::kernel::ArtOpts::default())
+}
+
+/// **完整显式生产入口（`S0-C` + `I4` + `PLAN22_6`）**：
+/// 采样器、空气吸收参数（[`crate::phys::air::AirParams`]）、共面跳过粒度、[`super::kernel::ArtOpts`]
+/// 全部显式传入，核心库内零环境变量读取。
+#[allow(clippy::too_many_arguments)]
+pub fn integrate_full_air_opts(
+    style: SamplerStyle, mesh: &Mesh, materials: &crate::bundle::Materials,
+    points_per_sqm: f64, rays_per_hemisphere: usize,
+    air_params: crate::phys::air::AirParams, skip: SkipMode,
+    opts: &super::kernel::ArtOpts,
+) -> Result<super::kernel::ArtModel> {
+    let raw = integrate_raw_opts(style, mesh, points_per_sqm, rays_per_hemisphere, skip, opts)?;
+    let mut model = super::kernel::assemble_with(
+        &raw, mesh, rays_per_hemisphere, points_per_sqm, 343.2, opts)?;
     model.patch_material = super::kernel::patch_materials_from_mesh(mesh);
     super::kernel::build_band_kernels_air(&mut model, materials, air_params)?;
     Ok(model)

@@ -128,6 +128,14 @@ impl SparseKernel {
             for &j in &empty { m[j] = true }
             m
         };
+        // ⚠️ `[PLAN22_6 Phase 0 修]` 先移除空列在各行里可能残留的显式 `(j, 0.0)` 项。
+        // 旧实现直接 `push((j, v))` + `sort_unstable_by_key`，导致行内出现重复列号
+        // `[(j, 0.0), (j, v)]` ⇒ `SparseKernel::get()` 的 `binary_search_by_key` 命中
+        // `(j, 0.0)` 返回 0，整列丢失 `(1-s)(1-α)` 的镜面能量（CR4 P5 上 815 列掉到 0.046，
+        // 直接制造了 `U-5` 10× 散射异常与 `U-6` −14% 偏差）。
+        for r in self.rows.iter_mut() {
+            r.retain(|&(c, _)| !is_empty[c as usize]);
+        }
         // 反向索引：other 的每一列由哪些 (row, val) 组成
         let mut col_rows: Vec<Vec<(u32, f64)>> = vec![Vec::new(); n];
         for (r, row) in other.rows.iter().enumerate() {
@@ -139,7 +147,7 @@ impl SparseKernel {
             }
         }
         for r in self.rows.iter_mut() { r.sort_unstable_by_key(|e| e.0) }
-        let _ = is_empty;
+        debug_assert!(self.validate_strictly_sorted().is_ok(), "fill_empty_columns_from 后出现重复或乱序列号");
         empty.len()
     }
 
@@ -177,8 +185,7 @@ impl SparseKernel {
         let nonempty = n - empty.len();
         if nonempty == 0 { return 0 }
         // 平均列：把所有非空列的 (row, val) 累加后除以非空列数
-        let mut acc: Vec<(u32, f64)> = Vec::new();
-        {
+        let acc: Vec<(u32, f64)> = {
             // 反向索引：其它核不可用（这里要 self 自己的非空列）
             let mut col_rows: Vec<Vec<(u32, f64)>> = vec![Vec::new(); n];
             for (r, row) in self.rows.iter().enumerate() {
@@ -189,7 +196,13 @@ impl SparseKernel {
                 if empty.binary_search(&j).is_ok() { continue }
                 for &(r, v) in &col_rows[j] { *tmp.entry(r).or_insert(0.0) += v / nonempty as f64 }
             }
-            acc = tmp.into_iter().collect();
+            tmp.into_iter().collect()
+        };
+        let mut is_empty = vec![false; n];
+        for &j in &empty { is_empty[j] = true }
+        // 同 `fill_empty_columns_from`：先清掉空列残留的显式 `(j, 0.0)`，禁止产生重复列号
+        for r in self.rows.iter_mut() {
+            r.retain(|&(c, _)| !is_empty[c as usize]);
         }
         for &j in &empty {
             for &(r, v) in &acc {
@@ -197,7 +210,27 @@ impl SparseKernel {
             }
         }
         for r in self.rows.iter_mut() { r.sort_unstable_by_key(|e| e.0) }
+        debug_assert!(self.validate_strictly_sorted().is_ok(), "fill_empty_columns_with_mean 后出现重复或乱序列号");
         empty.len()
+    }
+
+    /// 校验每一行的列号**严格递增**（既有序又无重复键）。
+    ///
+    /// `[PLAN22_6 Phase 0]` `SparseKernel::get()` 依赖 `binary_search_by_key`；
+    /// 一旦行内出现重复键（例如 `(j, 0.0)` 与 `(j, v)` 并存），二分可能命中 `0.0`
+    /// 造成静默能量黑洞。此不变量必须在 `assemble_with` 末尾强制校验。
+    pub fn validate_strictly_sorted(&self) -> Result<()> {
+        for (ri, row) in self.rows.iter().enumerate() {
+            for w in row.windows(2) {
+                if w[0].0 >= w[1].0 {
+                    return Err(format!(
+                        "SparseKernel 第 {ri} 行存在重复或乱序列号：{} vs {}",
+                        w[0].0, w[1].0
+                    ));
+                }
+            }
+        }
+        Ok(())
     }
 
     pub fn get(&self, i: usize, j: usize) -> f64 {
@@ -253,21 +286,6 @@ pub struct ArtOpts {
     pub fill_empty_diffuse: bool,
     /// `Some(n)` ⇒ dump 前 n 条命中（诊断用；**不影响产物**）
     pub dump_rays: Option<usize>,
-}
-
-impl ArtOpts {
-    /// 从"旧环境变量"构造 —— **仅供过渡期的 CLI 兼容层使用**。
-    ///
-    /// 新代码一律显式构造 [`ArtOpts`]；核心库内部不再读环境变量。
-    pub fn from_env_compat() -> Self {
-        Self {
-            visibility: std::env::var("RART_VISIBILITY").ok()
-                .and_then(|v| Visibility::parse(&v)).unwrap_or_default(),
-            fill_empty_diffuse: std::env::var("RART_FILL_EMPTY_DIFFUSE").ok()
-                .map(|v| v == "1" || v == "true").unwrap_or(false),
-            dump_rays: std::env::var("RART_DUMP_RAYS").ok().and_then(|v| v.parse().ok()),
-        }
-    }
 }
 
 /// 完整 ART 模型（对应 raves 的 `ART_kernel_*` + `path_*` 文件）。
@@ -451,7 +469,6 @@ pub fn assemble_with(
     // `RART_VISIBILITY=union` 改为并集，并对缺向用单向值填补（互易性）。
     // **默认仍是 `intersect`**（与 raves 对拍时口径必须一致），但两种口径的 MFP 都会打印出来。
     let use_union = opts.visibility == Visibility::Union;
-    let vis_mode = opts.visibility.name();
     let mut visible = vec![false; n2];
     for j in 0..np { for i in 0..np {
         let a = path_lengths[path_index(i, j, np)] != 0.0;
@@ -558,8 +575,9 @@ pub fn assemble_with(
     for &(ij, hi, vd, vs) in &triples {
         let (mi, mj) = (map[ij], map[hi]);
         if mi == usize::MAX || mj == usize::MAX { continue }
-        d_sub.rows[mi].push((mj as u32, vd));
-        s_sub.rows[mi].push((mj as u32, vs));
+        // 仅存非零项：避免 `(mj, 0.0)` 污染稀疏结构或在补空列后与 `(mj, v)` 形成重复键
+        if vd != 0.0 { d_sub.rows[mi].push((mj as u32, vd)); }
+        if vs != 0.0 { s_sub.rows[mi].push((mj as u32, vs)); }
     }
     // 行内按列号排序（band kernel 组装与 mtx 输出都假定升序）
     for k in [&mut d_sub, &mut s_sub] {
@@ -577,6 +595,8 @@ pub fn assemble_with(
     }
     let s_filled = s_sub.fill_empty_columns_from(&d_sub);
     let col_sum_dev = d_sub.normalize_columns().max(s_sub.normalize_columns());
+    d_sub.validate_strictly_sorted()?;
+    s_sub.validate_strictly_sorted()?;
     if s_filled > 0 {
         println!("  ⚠️ 镜面子核有 {s_filled} 列整列为零（镜面联合直方图欠采样）⇒ 已用漫射同列填充");
     }
@@ -743,7 +763,7 @@ pub fn build_band_kernels_air(
             cand.sort_unstable();
             cand.dedup();
             for n in cand {
-                // 列 n 的出发 patch = `keep_order[n] % np`
+                // 列 n 对应到达路径 `hi = h + i·np`（反射发生在 patch `i = keep_order[n] / np`）
                 //
                 // ⚠️⚠️⚠️ **这里曾经用错过两套顺序，代价很大**：
                 //
@@ -798,6 +818,158 @@ mod tests {
         assert_eq!(path_index(1, 0, 3), 1);
         assert_eq!(path_index(0, 1, 3), 3);
         assert_eq!(path_index(2, 2, 3), 8);
+    }
+
+    /// **判据（`PLAN22_6 Phase 0`）**：`SparseKernel` 补空列时绝不许留下重复列号。
+    ///
+    /// 复现 `U-5 / U-6` 根因：行内先有显式 `(j, 0.0)`，补空列再写入 `(j, v)`；
+    /// 必须做到严格有序无重复，且 `get(r, c)` 与遍历全行累加逐位一致。
+    #[test]
+    fn sparse_kernel_fill_has_no_duplicate_keys() {
+        let mut d = SparseKernel::new(4);
+        let mut s = SparseKernel::new(4);
+        for r in 0..4 {
+            for c in 0..4 {
+                d.rows[r].push((c as u32, (r + c + 1) as f64));
+                // 列 1、3 是空列，但预先塞入显式 0.0（模拟旧 assemble_with 行为）
+                let sv = if c == 1 || c == 3 { 0.0 } else { (r + 1) as f64 };
+                s.rows[r].push((c as u32, sv));
+            }
+        }
+        let filled = s.fill_empty_columns_from(&d);
+        assert_eq!(filled, 2, "列 1 与列 3 应被识别为空列");
+        s.validate_strictly_sorted().expect("fill_empty_columns_from 后不许有重复键");
+        s.normalize_columns();
+
+        // 逐元素校验：get(r, c) 必须与直接扫描该行该列的和一致
+        for r in 0..4 {
+            for c in 0..4 {
+                let scan: f64 = s.rows[r].iter().filter(|e| e.0 == c as u32).map(|e| e.1).sum();
+                let got = s.get(r, c);
+                assert!((got - scan).abs() < 1e-15, "row {r} col {c}: get={got} ≠ scan={scan}");
+                assert!(got > 0.0, "补齐并归一化后 ({r},{c}) 不应为 0");
+            }
+        }
+
+        // 同样验证 fill_empty_columns_with_mean
+        let mut dm = SparseKernel::new(3);
+        for r in 0..3 {
+            dm.rows[r].push((0, 1.0));
+            dm.rows[r].push((1, 0.0)); // 显式零项
+            dm.rows[r].push((2, 2.0));
+        }
+        let f2 = dm.fill_empty_columns_with_mean();
+        assert_eq!(f2, 1);
+        dm.validate_strictly_sorted().expect("fill_empty_columns_with_mean 后不许有重复键");
+        for r in 0..3 {
+            assert!(dm.get(r, 1) > 0.0, "均列填充后 ({r},1) 不应被 (1,0.0) 遮蔽");
+        }
+    }
+
+    /// 构造一个 24 patch（每面 2×2 切分）的闭合鞋盒，朝内法向，两种低散射材质。
+    fn subdivided_box_mesh() -> Mesh {
+        let mut vertices = Vec::new();
+        let mut triangles = Vec::new();
+        let mut patch_ids = Vec::new();
+        let mut material_ids = Vec::new();
+        let mut add_quad = |p0: [f32; 3], p1: [f32; 3], p2: [f32; 3], p3: [f32; 3], pid: u32, mid: u32| {
+            let base = (vertices.len() / 3) as u32;
+            for p in [p0, p1, p2, p3] { vertices.extend_from_slice(&p); }
+            triangles.extend_from_slice(&[base, base + 1, base + 2, base, base + 2, base + 3]);
+            patch_ids.push(pid); patch_ids.push(pid);
+            material_ids.push(mid); material_ids.push(mid);
+        };
+        let (lx, ly, lz) = (8.0f32, 6.0f32, 4.0f32);
+        let mut pid = 0u32;
+        for u in 0..2 {
+            for v in 0..2 {
+                let (u0, u1) = (u as f32 * 0.5, (u + 1) as f32 * 0.5);
+                let (v0, v1) = (v as f32 * 0.5, (v + 1) as f32 * 0.5);
+                // z=0 (+z 内法向)
+                add_quad([u0*lx, v0*ly, 0.0], [u1*lx, v0*ly, 0.0], [u1*lx, v1*ly, 0.0], [u0*lx, v1*ly, 0.0], pid, 0); pid += 1;
+                // z=lz (-z 内法向)
+                add_quad([u0*lx, v0*ly, lz], [u0*lx, v1*ly, lz], [u1*lx, v1*ly, lz], [u1*lx, v0*ly, lz], pid, 1); pid += 1;
+                // y=0 (+y 内法向)
+                add_quad([u0*lx, 0.0, v0*lz], [u0*lx, 0.0, v1*lz], [u1*lx, 0.0, v1*lz], [u1*lx, 0.0, v0*lz], pid, 0); pid += 1;
+                // y=ly (-y 内法向)
+                add_quad([u0*lx, ly, v0*lz], [u1*lx, ly, v0*lz], [u1*lx, ly, v1*lz], [u0*lx, ly, v1*lz], pid, 1); pid += 1;
+                // x=0 (+x 内法向)
+                add_quad([0.0, u0*ly, v0*lz], [0.0, u1*ly, v0*lz], [0.0, u1*ly, v1*lz], [0.0, u0*ly, v1*lz], pid, 0); pid += 1;
+                // x=lx (-x 内法向)
+                add_quad([lx, u0*ly, v0*lz], [lx, u0*ly, v1*lz], [lx, u1*ly, v1*lz], [lx, u1*ly, v0*lz], pid, 1); pid += 1;
+            }
+        }
+        Mesh { vertices, triangles, patch_ids, material_ids }
+    }
+
+    /// **端到端能量守恒守卫（`PLAN22_6 Phase 0`）**：
+    /// 在低射线密度（故意触发镜面空列补齐）+ 低散射（`s=0.05`）下，
+    /// 逐频段反射核 `A` 的**每一列列和**必须精确等于 `(1 - α_i) · air[n]`（误差 `< 1e-4`）。
+    ///
+    /// 只要 `SparseKernel` 出现重复键，低散射补齐列就会崩到 `0.05·(1-α)`，本测试立刻红灯。
+    #[test]
+    fn band_kernel_column_sums_match_absorption_and_air() {
+        use crate::bundle::{Material, Materials};
+        use crate::phys::air::{AirParams, BandFreqEval};
+        use crate::room::art::full_integrate::{integrate_full_air_opts, SkipMode};
+        use crate::room::art::sampler::SamplerStyle;
+
+        let mesh = subdivided_box_mesh();
+        let mut map = std::collections::BTreeMap::new();
+        map.insert("a_concrete".to_string(), Material {
+            absorption: vec![0.08, 0.07, 0.07, 0.06, 0.05, 0.05],
+            scattering: vec![0.05, 0.05, 0.05, 0.05, 0.06, 0.08],
+            transmission_loss: vec![],
+        });
+        map.insert("b_panel".to_string(), Material {
+            absorption: vec![0.15, 0.20, 0.25, 0.22, 0.18, 0.16],
+            scattering: vec![0.05, 0.10, 0.15, 0.20, 0.25, 0.30],
+            transmission_loss: vec![],
+        });
+        let mats = Materials {
+            band_centers_hz: vec![125.0, 250.0, 500.0, 1000.0, 2000.0, 4000.0],
+            materials: map,
+        };
+        let air = AirParams {
+            temperature_c: 20.9,
+            relative_humidity_pct: 37.5,
+            pressure_kpa: 101.325,
+            band_eval: BandFreqEval::Center,
+        };
+        // 低采样刻意制造大量镜面空列
+        let model = integrate_full_air_opts(
+            SamplerStyle::Raves, &mesh, &mats, 0.25, 8, air,
+            SkipMode::PerPatch, &ArtOpts::default(),
+        ).expect("ART 积分失败");
+        assert!(model.num_paths > 50, "路径数过少: {}", model.num_paths);
+        model.diffuse_sub.validate_strictly_sorted().expect("diffuse_sub 应无重复键");
+        model.specular_sub.validate_strictly_sorted().expect("specular_sub 应无重复键");
+
+        let mat_list: Vec<&Material> = mats.materials.values().collect();
+        for (bi, bk) in model.band_kernels.iter().enumerate() {
+            let db = air.db_per_m_at_band(bk.center_hz);
+            let mut col_sums = vec![0.0f64; model.num_paths];
+            for r in 0..bk.kernel.rows {
+                let s = bk.kernel.indptr[r] as usize;
+                let e = bk.kernel.indptr[r + 1] as usize;
+                for k in s..e {
+                    col_sums[bk.kernel.indices[k] as usize] += bk.kernel.data[k] as f64;
+                }
+            }
+            for n in 0..model.num_paths {
+                let reflect_patch = model.keep_order[n] / model.num_patches;
+                let mid = model.patch_material[reflect_patch];
+                let a = mat_list[mid].absorption[bi];
+                let air_g = 10f64.powf(-db * model.path_lengths[n] / 10.0);
+                let want = (1.0 - a) * air_g;
+                let err = (col_sums[n] - want).abs();
+                assert!(
+                    err < 1e-4,
+                    "band {} ({} Hz) col {n}: 列和 {:.6} ≠ 理论 {:.6}（差 {:.2e}）",
+                    bi, bk.center_hz, col_sums[n], want, err
+                );
+            }
+        }
     }
 }
 

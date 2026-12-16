@@ -11,7 +11,8 @@
 //!   （`PLAN22_5 §5.1` 的教训）。
 //!
 //! ⇒ `ArtOpts` 现在是**显式字段**（`rart-core::room::art::kernel::ArtOpts`），
-//! 核心库内部不再读这三个变量；只有 CLI 兼容层 `ArtOpts::from_env_compat()` 会读。
+//! 核心库内部完全不再读这三个变量（`PLAN22_6` 已移除未用的 `from_env_compat`）；
+//! 过渡期环境变量回落仅存在于 CLI 层（`rart-baker`）。
 //!
 //! 本测试用**源码扫描**守住这条边界（不是行为测试——行为测试没法证明"不存在别的读取点"）。
 
@@ -20,10 +21,7 @@ use std::path::Path;
 
 /// 允许出现 `env::var` 的位置（都**不影响物理结果**）。
 const ALLOWED: &[(&str, &str)] = &[
-    // 兼容层与已废弃的便捷函数（过渡期用，明确标注）
-    ("src/room/art/kernel.rs", "RART_VISIBILITY"),
-    ("src/room/art/kernel.rs", "RART_FILL_EMPTY_DIFFUSE"),
-    ("src/room/art/kernel.rs", "RART_DUMP_RAYS"),
+    // 已废弃的便捷函数（过渡期用，明确标注）
     ("src/room/art/sampler.rs", "SACORE_SAMPLER"),
     // 纯调试打印 / 数据目录 / 进度显示：都不改变计算结果
     ("src/room/fem/damping.rs", "SA_DAMP_DEBUG"),
