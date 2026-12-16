@@ -37,16 +37,21 @@ pub fn cross(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
 }
 pub fn norm(a: [f64; 3]) -> f64 { (a[0] * a[0] + a[1] * a[1] + a[2] * a[2]).sqrt() }
 
-/// 读 OBJ。`usemtl` 里解析 `Patch_<k>_Mat_<name>`。
-pub fn load_obj(path: &Path) -> Result<MeshData, String> {
-    let txt = std::fs::read_to_string(path)
-        .map_err(|e| format!("读 {} 失败: {e}", path.display()))?;
-    let mut m = MeshData::default();
-    let mut cur_patch: u32 = 0;
-    let mut cur_mat = String::from("unknown");
-    // patch 名 → 编号（保持首次出现顺序，与 Python 的 set/字典序无关，便于对拍）
-    let mut patch_ids: BTreeMap<String, u32> = BTreeMap::new();
+/// 原始 OBJ 解析结果：保留每个三角形的 `usemtl` 原始字符串，供 `MeshData` 与 `prep::Mesh` 共用。
+#[derive(Debug, Clone, Default)]
+pub struct RawObj {
+    pub verts: Vec<[f64; 3]>,
+    /// 每个三角形的三个顶点索引（0 起）
+    pub faces: Vec<[u32; 3]>,
+    /// 每个三角形对应的原始 `usemtl` 名称（未声明时为 `"default"`）
+    pub raw_mtls: Vec<String>,
+}
 
+/// 唯一 OBJ 文本解析器（`PLAN22_6 Phase 3 / S1-C` 统一入口）：
+/// 解析 `v`、`usemtl` 与 `f`（支持 `v/vt/vn`、负索引与多边形扇形三角化）。
+pub fn parse_obj_raw(txt: &str) -> Result<RawObj, String> {
+    let mut out = RawObj::default();
+    let mut cur_mtl = String::from("default");
     for line in txt.lines() {
         let l = line.split('#').next().unwrap_or("").trim();
         if l.is_empty() { continue }
@@ -54,45 +59,72 @@ pub fn load_obj(path: &Path) -> Result<MeshData, String> {
         match it.next() {
             Some("v") => {
                 let mut c = [0.0f64; 3];
-                for k in 0..3 {
-                    c[k] = it.next().ok_or("顶点坐标不足")?
+                for coord in &mut c {
+                    *coord = it.next().ok_or("顶点坐标不足 3 个")?
                         .parse().map_err(|e| format!("顶点解析失败: {e}"))?;
                 }
-                m.verts.push(c);
+                out.verts.push(c);
             }
             Some("usemtl") => {
-                let raw = it.next().unwrap_or("default");
-                // Patch_<k>_Mat_<mat>
-                if let Some(rest) = raw.strip_prefix("Patch_") {
-                    if let Some((k, tail)) = rest.split_once("_Mat_") {
-                        cur_patch = k.parse::<u32>().unwrap_or(1).saturating_sub(1);
-                        cur_mat = tail.to_string();
-                    } else {
-                        cur_mat = rest.to_string();
-                    }
-                } else if let Some((_, tail)) = raw.split_once("_Mat_") {
-                    cur_mat = tail.to_string();
-                } else {
-                    cur_mat = raw.to_string();
-                }
-                let next = patch_ids.len() as u32;
-                patch_ids.entry(raw.to_string()).or_insert(next);
+                cur_mtl = it.next().unwrap_or("default").to_string();
             }
             Some("f") => {
+                let nv = out.verts.len() as i64;
                 let idx: Vec<u32> = it.filter_map(|t| t.split('/').next())
-                    .filter_map(|s| s.parse::<u32>().ok())
-                    .map(|i| i.saturating_sub(1)).collect();
-                // 多边形按扇形拆三角（与管线里的 OBJ 一致：只有三角）
+                    .filter_map(|s| s.parse::<i64>().ok())
+                    .map(|i| {
+                        if i < 0 { (nv + i).max(0) as u32 } else { (i - 1).max(0) as u32 }
+                    })
+                    .collect();
                 for k in 1..idx.len().saturating_sub(1) {
-                    m.faces.push([idx[0], idx[k], idx[k + 1]]);
-                    m.mats.push(cur_mat.clone());
-                    m.patches.push(cur_patch);
+                    out.faces.push([idx[0], idx[k], idx[k + 1]]);
+                    out.raw_mtls.push(cur_mtl.clone());
                 }
             }
             _ => {}
         }
     }
-    let _ = patch_ids;
+    Ok(out)
+}
+
+/// 从磁盘读取原始 OBJ（唯一文件解析入口）。
+pub fn load_obj_raw(path: &Path) -> Result<RawObj, String> {
+    let txt = std::fs::read_to_string(path)
+        .map_err(|e| format!("读 {} 失败: {e}", path.display()))?;
+    parse_obj_raw(&txt)
+}
+
+/// 读 OBJ 为 [`MeshData`]。`usemtl` 里解析 `Patch_<k>_Mat_<name>`。
+pub fn load_obj(path: &Path) -> Result<MeshData, String> {
+    let raw = load_obj_raw(path)?;
+    let mut m = MeshData {
+        verts: raw.verts,
+        faces: raw.faces,
+        mats: Vec::with_capacity(raw.raw_mtls.len()),
+        patches: Vec::with_capacity(raw.raw_mtls.len()),
+    };
+    let mut patch_ids: BTreeMap<String, u32> = BTreeMap::new();
+    for mtl in &raw.raw_mtls {
+        let (cur_patch, cur_mat) = if let Some(rest) = mtl.strip_prefix("Patch_") {
+            if let Some((k, tail)) = rest.split_once("_Mat_") {
+                (k.parse::<u32>().unwrap_or(1).saturating_sub(1), tail.to_string())
+            } else {
+                let next = patch_ids.len() as u32;
+                let p = *patch_ids.entry(mtl.clone()).or_insert(next);
+                (p, rest.to_string())
+            }
+        } else if let Some((_, tail)) = mtl.split_once("_Mat_") {
+            let next = patch_ids.len() as u32;
+            let p = *patch_ids.entry(mtl.clone()).or_insert(next);
+            (p, tail.to_string())
+        } else {
+            let next = patch_ids.len() as u32;
+            let p = *patch_ids.entry(mtl.clone()).or_insert(next);
+            (p, mtl.clone())
+        };
+        m.patches.push(cur_patch);
+        m.mats.push(cur_mat);
+    }
     Ok(m)
 }
 
@@ -108,4 +140,26 @@ pub fn write_obj(path: &Path, m: &MeshData) {
         out.push_str(&format!("f {} {} {}\n", f[0] + 1, f[1] + 1, f[2] + 1));
     }
     std::fs::write(path, out).ok();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_obj_raw_handles_quad_fan_and_usemtl() {
+        let txt = "\
+# comment
+v 0 0 0
+v 1 0 0
+v 1 1 0
+v 0 1 0
+usemtl Patch_2_Mat_wood
+f 1/1/1 2/2/1 3/3/1 4/4/1
+";
+        let raw = parse_obj_raw(txt).unwrap();
+        assert_eq!(raw.verts.len(), 4);
+        assert_eq!(raw.faces, vec![[0, 1, 2], [0, 2, 3]]);
+        assert_eq!(raw.raw_mtls, vec!["Patch_2_Mat_wood", "Patch_2_Mat_wood"]);
+    }
 }

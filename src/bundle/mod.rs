@@ -152,6 +152,100 @@ impl Materials {
             std::borrow::Cow::Borrowed(&m.scattering)
         }
     }
+
+    /// 唯一 raves / BRAS `materials.csv` 解析器（`PLAN22_6 Phase 3 / S1-C`）：
+    ///
+    /// - 首行：`Frequencies,125,250,...[,transmission_loss]`；
+    /// - 每个材质依次给出吸声 `α` 行、散射 `s` 行，以及可选的第三行透射损失 `TL`（dB）；
+    /// - 若 `require_scatter == true`，缺少散射行将报错；否则按 `validate()` 约定视为空（全 0）。
+    pub fn from_raves_csv_str(txt: &str, require_scatter: bool) -> Result<Self, String> {
+        let mut lines = txt.lines().filter(|l| !l.trim().is_empty());
+        let head = lines.next().ok_or("materials.csv 为空")?;
+        let mut it = head.split(',');
+        let key = it.next().unwrap_or("").trim();
+        if key != "Frequencies" {
+            return Err(format!("materials.csv 第一行必须以 Frequencies 开头，实际 {key:?}"));
+        }
+        let bands: Vec<f64> = it.filter_map(|s| s.trim().parse().ok()).collect();
+        if bands.is_empty() {
+            return Err("materials.csv 首行缺少频段中心频率".into());
+        }
+        let tl_col: Option<usize> = head
+            .split(',')
+            .map(str::trim)
+            .position(|s| s == "transmission_loss");
+
+        let mut materials: BTreeMap<String, Material> = BTreeMap::new();
+        let mut expect_s: std::collections::HashSet<String> = Default::default();
+        let mut expect_t: std::collections::HashSet<String> = Default::default();
+
+        for line in lines {
+            let cols: Vec<&str> = line.split(',').collect();
+            let name = cols.first().map(|s| s.trim()).unwrap_or("").to_string();
+            let coeffs: Vec<f64> = cols
+                .iter()
+                .enumerate()
+                .skip(1)
+                .filter(|(i, _)| Some(*i) != tl_col)
+                .filter_map(|(_, s)| s.trim().parse().ok())
+                .collect();
+            let full = if coeffs.len() == 1 {
+                vec![coeffs[0]; bands.len()]
+            } else if coeffs.len() == bands.len() {
+                coeffs
+            } else {
+                return Err(format!(
+                    "材质 {name} 的系数个数 {} 既不等于 1 也不等于频段数 {}",
+                    coeffs.len(),
+                    bands.len()
+                ));
+            };
+            if !materials.contains_key(&name) {
+                expect_s.insert(name.clone());
+                if tl_col.is_some() {
+                    expect_t.insert(name.clone());
+                }
+                materials.insert(
+                    name,
+                    Material {
+                        absorption: full,
+                        scattering: Vec::new(),
+                        transmission_loss: Vec::new(),
+                    },
+                );
+            } else if expect_s.remove(&name) {
+                if let Some(m) = materials.get_mut(&name) {
+                    m.scattering = full;
+                }
+            } else if expect_t.remove(&name) {
+                if let Some(m) = materials.get_mut(&name) {
+                    m.transmission_loss = full;
+                }
+            } else {
+                return Err(format!("材质 {name} 出现超过允许行数（应各一次 α、s 及可选 TL）"));
+            }
+        }
+        if require_scatter && !expect_s.is_empty() {
+            return Err(format!("这些材质只有 α 没有 s：{expect_s:?}"));
+        }
+        let m = Self { band_centers_hz: bands, materials };
+        m.validate()?;
+        Ok(m)
+    }
+
+    /// 从磁盘读取 `materials.csv`（允许可选 `transmission_loss` 列）。
+    pub fn from_raves_csv(path: &Path) -> Result<Self, String> {
+        let txt = std::fs::read_to_string(path)
+            .map_err(|e| format!("读 {} 失败: {e}", path.display()))?;
+        Self::from_raves_csv_str(&txt, false)
+    }
+
+    /// 严格模式读取 `materials.csv`（要求每个材质均显式给出 α 与 s 两行）。
+    pub fn from_raves_csv_strict(path: &Path) -> Result<Self, String> {
+        let txt = std::fs::read_to_string(path)
+            .map_err(|e| format!("读 {} 失败: {e}", path.display()))?;
+        Self::from_raves_csv_str(&txt, true)
+    }
 }
 
 // ─────────────────────────────────────────────────────────────
@@ -788,5 +882,33 @@ impl Poles {
         }
         table.check(&indexing, num_nodes)?;
         self.to_rac_layout(&indexing, num_nodes)
+    }
+}
+
+#[cfg(test)]
+mod csv_tests {
+    use super::*;
+
+    #[test]
+    fn from_raves_csv_parses_standard_and_tl() {
+        let csv = "\
+Frequencies,125,250,500,1000,2000,4000,transmission_loss
+wall,0.1,0.2,0.3,0.4,0.5,0.6,
+wall,0.05,
+wall,20,25,30,35,40,45,
+";
+        let m = Materials::from_raves_csv_str(csv, true).unwrap();
+        assert_eq!(m.band_centers_hz, vec![125.0, 250.0, 500.0, 1000.0, 2000.0, 4000.0]);
+        let w = &m.materials["wall"];
+        assert_eq!(w.absorption, vec![0.1, 0.2, 0.3, 0.4, 0.5, 0.6]);
+        assert_eq!(w.scattering, vec![0.05; 6]);
+        assert_eq!(w.transmission_loss, vec![20.0, 25.0, 30.0, 35.0, 40.0, 45.0]);
+    }
+
+    #[test]
+    fn from_raves_csv_strict_rejects_missing_scatter() {
+        let csv = "Frequencies,125,250\nwall,0.1,0.2\n";
+        assert!(Materials::from_raves_csv_str(csv, true).is_err());
+        assert!(Materials::from_raves_csv_str(csv, false).is_ok());
     }
 }

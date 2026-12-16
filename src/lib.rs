@@ -34,6 +34,7 @@
 //!
 //! `[实测]` 本机跑出 · `[文献]` 原文 · `[推导]` 推理 · `[待验]` 未验
 
+pub mod audio;
 #[cfg(feature = "bundle")]
 pub mod bundle;
 #[cfg(feature = "geom")]

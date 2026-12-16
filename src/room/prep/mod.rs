@@ -338,3 +338,90 @@ impl Grid {
         ]
     }
 }
+
+impl Mesh {
+    /// 读取普通 OBJ（`usemtl` 按出现序编号为 `patch_id`，`material_ids` 置 0）。
+    ///
+    /// 复用 [`crate::geom::obj::load_obj_raw`]，消除跨仓重复 OBJ 解析器（`PLAN22_6 Phase 3 / S1-C`）。
+    pub fn from_obj(path: &std::path::Path) -> Result<Self> {
+        let raw = crate::geom::obj::load_obj_raw(path)?;
+        let mut mesh = Self::default();
+        mesh.vertices.reserve(raw.verts.len() * 3);
+        for v in &raw.verts {
+            mesh.vertices.extend([v[0] as f32, v[1] as f32, v[2] as f32]);
+        }
+        let mut patch_names: std::collections::HashMap<String, u32> = Default::default();
+        mesh.triangles.reserve(raw.faces.len() * 3);
+        mesh.patch_ids.reserve(raw.faces.len());
+        mesh.material_ids.reserve(raw.faces.len());
+        for (f, mtl) in raw.faces.iter().zip(&raw.raw_mtls) {
+            let next = patch_names.len() as u32;
+            let pid = *patch_names.entry(mtl.clone()).or_insert(next);
+            mesh.triangles.extend(*f);
+            mesh.patch_ids.push(pid);
+            mesh.material_ids.push(0);
+        }
+        mesh.validate()?;
+        Ok(mesh)
+    }
+
+    /// 读取 raves 命名约定 OBJ（`usemtl Patch_<N>_Mat_<name>`）。
+    ///
+    /// - `materials = Some(mats)`：按 `mats.materials`（CSV BTreeMap 键序）绑定 `material_ids`，缺材质直接报错；
+    /// - `materials = None`：按本 OBJ 出现过的材质名字典序定序（仅用于不查 α/s 的 preflight 体检）。
+    pub fn from_raves_obj(
+        path: &std::path::Path,
+        materials: Option<&crate::bundle::Materials>,
+    ) -> Result<Self> {
+        let raw = crate::geom::obj::load_obj_raw(path)?;
+        let mut mesh = Self::default();
+        mesh.vertices.reserve(raw.verts.len() * 3);
+        for v in &raw.verts {
+            mesh.vertices.extend([v[0] as f32, v[1] as f32, v[2] as f32]);
+        }
+        let mut patch_names: std::collections::BTreeMap<String, u32> = Default::default();
+        let mut mat_names: std::collections::BTreeMap<String, u32> = Default::default();
+        mesh.triangles.reserve(raw.faces.len() * 3);
+        mesh.patch_ids.reserve(raw.faces.len());
+        mesh.material_ids.reserve(raw.faces.len());
+        for (f, raw_mtl) in raw.faces.iter().zip(&raw.raw_mtls) {
+            let mat = raw_mtl.split("_Mat_").nth(1).unwrap_or("default").to_string();
+            let next_m = mat_names.len() as u32;
+            let mid = *mat_names.entry(mat).or_insert(next_m);
+            let next_p = patch_names.len() as u32;
+            let pid = *patch_names.entry(raw_mtl.clone()).or_insert(next_p);
+            mesh.triangles.extend(*f);
+            mesh.patch_ids.push(pid);
+            mesh.material_ids.push(mid);
+        }
+        let names_in_occ: Vec<String> = (0..mat_names.len())
+            .map(|i| {
+                mat_names
+                    .iter()
+                    .find(|(_, &v)| v == i as u32)
+                    .map(|(k, _)| k.clone())
+                    .unwrap_or_default()
+            })
+            .collect();
+        match materials {
+            Some(mats) => {
+                let remap = crate::room::art::kernel::material_ids_in_csv_order(&names_in_occ, mats)
+                    .map_err(|e| format!("材质映射失败（{}）：{e}", path.display()))?;
+                for mid in mesh.material_ids.iter_mut() {
+                    *mid = remap[*mid as usize];
+                }
+            }
+            None => {
+                let mut sorted: Vec<&String> = mat_names.keys().collect();
+                sorted.sort();
+                let rank: std::collections::BTreeMap<&String, u32> =
+                    sorted.iter().enumerate().map(|(i, n)| (*n, i as u32)).collect();
+                for mid in mesh.material_ids.iter_mut() {
+                    *mid = rank[&names_in_occ[*mid as usize]];
+                }
+            }
+        }
+        mesh.validate()?;
+        Ok(mesh)
+    }
+}
