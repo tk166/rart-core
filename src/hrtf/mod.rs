@@ -203,6 +203,77 @@ impl Map {
         Hrir { taps_l: tl, taps_r: tr, delay_l: dl / nd, delay_r: dr / nd }
     }
 
+    /// 零分配 4 近邻权重（音频热路径用：栈上插入排序，不分配 `Vec`）。
+    ///
+    /// 返回 `(权重数组, 有效个数)`，与 `weights(dir, 4)` 数值一致。
+    pub fn weights4(&self, dir: [f32; 3]) -> ([(usize, f32); 4], usize) {
+        let d = normalize(dir);
+        let n = self.dirs.len();
+        if n == 0 {
+            return ([(0, 0.0); 4], 0);
+        }
+        let k_max = n.min(4);
+        let mut top_cos = [f32::NEG_INFINITY; 4];
+        let mut top_idx = [0usize; 4];
+        for (i, x) in self.dirs.iter().enumerate() {
+            let c = dot(*x, d);
+            if c > top_cos[k_max - 1] {
+                let mut pos = k_max - 1;
+                while pos > 0 && c > top_cos[pos - 1] {
+                    top_cos[pos] = top_cos[pos - 1];
+                    top_idx[pos] = top_idx[pos - 1];
+                    pos -= 1;
+                }
+                top_cos[pos] = c;
+                top_idx[pos] = i;
+            }
+        }
+        let ang_max = top_cos[0].clamp(-1.0, 1.0).acos();
+        if ang_max < 1e-4 {
+            let mut out = [(0usize, 0.0f32); 4];
+            out[0] = (top_idx[0], 1.0);
+            return (out, 1);
+        }
+        let mut out = [(0usize, 0.0f32); 4];
+        let mut sum = 0.0f32;
+        for j in 0..k_max {
+            let th = top_cos[j].clamp(-1.0, 1.0).acos();
+            let w = 1.0 / (th + 1e-6);
+            out[j] = (top_idx[j], w);
+            sum += w;
+        }
+        if sum > 0.0 {
+            for j in 0..k_max {
+                out[j].1 /= sum;
+            }
+        }
+        (out, k_max)
+    }
+
+    /// 零分配方向插值：直接写入调用方预分配的 `taps_l`/`taps_r`（长度须为 `self.n_taps`），
+    /// 返回 `(delay_l, delay_r)`。
+    pub fn interp_into(&self, dir: [f32; 3], taps_l: &mut [f32], taps_r: &mut [f32]) -> (f32, f32) {
+        let n = self.n_taps;
+        debug_assert!(taps_l.len() >= n && taps_r.len() >= n);
+        for t in 0..n {
+            taps_l[t] = 0.0;
+            taps_r[t] = 0.0;
+        }
+        let (ws, count) = self.weights4(dir);
+        let mut dl = 0.0f32;
+        let mut dr = 0.0f32;
+        for j in 0..count {
+            let (i, w) = ws[j];
+            for t in 0..n {
+                taps_l[t] += w * self.raw(i, 0, t) as f32 * self.scale;
+                taps_r[t] += w * self.raw(i, 1, t) as f32 * self.scale;
+            }
+            dl += w * self.delay[i][0];
+            dr += w * self.delay[i][1];
+        }
+        (dl, dr)
+    }
+
     /// 插值出该方向的 HRIR（taps 已对齐，`delay` 单独返回）。
     pub fn interp(&self, dir: [f32; 3]) -> Hrir {
         self.interp_k(dir, 4)
@@ -270,6 +341,48 @@ pub const DELAY_HALF: usize = 16;
 /// # 归一化
 ///
 /// 核按 `Σh[n] = 1` 归一 ⇒ **直流增益恒为 1**（否则延迟量会偷偷改变低频电平）。
+/// 零分配窗函数 sinc 分数延迟：写入预分配的 `out`（长度须等于 `taps.len()`）。
+/// `half <= 32` 时全程使用栈上核缓冲，零堆分配（覆盖默认 `DELAY_HALF = 16`）。
+pub fn apply_delay_sinc_into(taps: &[f32], delay: f32, half: usize, out: &mut [f32]) {
+    let n = taps.len();
+    debug_assert!(out.len() >= n);
+    let d = delay as f64;
+    let i = d.floor();
+    let f = d - i; // [0,1)
+    let m = half.max(1) as f64;
+    let lo = (f - m).ceil() as i64;
+    let hi = (f + m).floor() as i64;
+    let count = (hi - lo + 1).max(0) as usize;
+    let ii = i as i64;
+
+    if count <= 65 {
+        let mut kern = [(0i64, 0.0f64); 65];
+        let mut sum = 0.0f64;
+        for (idx, k) in (lo..=hi).enumerate() {
+            let t = k as f64 - f;
+            let sinc = if t.abs() < 1e-12 { 1.0 } else { (PI64 * t).sin() / (PI64 * t) };
+            let w = 0.5 * (1.0 + (PI64 * t / m).cos());
+            let v = sinc * w;
+            kern[idx] = (k, v);
+            sum += v;
+        }
+        if sum.abs() > 1e-12 {
+            for kv in kern[..count].iter_mut() { kv.1 /= sum }
+        }
+        for k in 0..n {
+            let mut acc = 0.0f64;
+            for &(nn, c) in &kern[..count] {
+                let idx = k as i64 - ii - nn;
+                if idx >= 0 && (idx as usize) < n { acc += taps[idx as usize] as f64 * c }
+            }
+            out[k] = acc as f32;
+        }
+    } else {
+        let v = apply_delay_sinc(taps, delay, half);
+        out[..n].copy_from_slice(&v);
+    }
+}
+
 pub fn apply_delay_sinc(taps: &[f32], delay: f32, half: usize) -> Vec<f32> {
     let n = taps.len();
     let d = delay as f64;

@@ -23,7 +23,7 @@
 //! 各 tap 按 `offset = 环长 − 1 − delay` 读取。
 //! `[实测]` 17 个 tap × 6 带若各用一环是 102 个环（~10 MB），现在 6 个环（~0.6 MB）。
 
-use crate::late::LateRenderer;
+use crate::late::FdnLate;
 use crate::render::{EngineConfig, LateTransition, ModalPath};
 use crate::render::split::{Biquad2, Lr4, Lr4Split};
 
@@ -73,6 +73,17 @@ impl StreamSplit {
             fs, edges, hp, lp, ap,
             node: Vec::new(), cur: Vec::new(), tmp_a: Vec::new(), tmp_b: Vec::new(),
             bands: vec![Vec::new(); 6],
+        }
+    }
+
+    /// 预分配到块长 `n`，保证第 0 块调用 [`Self::process_into`] 时零堆分配。
+    pub fn reserve_block(&mut self, n: usize) {
+        if self.node.len() != n {
+            self.node.resize(n, 0.0);
+            self.cur.resize(n, 0.0);
+            self.tmp_a.resize(n, 0.0);
+            self.tmp_b.resize(n, 0.0);
+            for b in self.bands.iter_mut() { b.resize(n, 0.0) }
         }
     }
 
@@ -160,28 +171,10 @@ impl BandHistory {
         }
     }
 
-    /// 分数延迟读取（与 `render::Engine::delay_line` **同一口径**）。
-    ///
-    /// `d` = 延迟样本数（可为小数）。`pos` 指向"下一个待写入"位置，
-    /// 即最新样本在 `pos-1` ⇒ `x[k−i]` 对应环内偏移 `pos−1−i`。
+    #[cfg(test)]
     fn read(&self, len: usize, d: f64) -> Vec<f64> {
-        let cap = self.buf.len();
-        let i = d.floor() as isize;
-        let f = d - i as f64;
         let mut out = vec![0.0f64; len];
-        for k in 0..len {
-            // 本块内第 k 个样本的历史下标：它是刚写入的第 (len-1-k) 个旧样本
-            let back_a = (len - 1 - k) as isize + i;
-            let back_b = back_a + 1;
-            let get = |back: isize| -> f64 {
-                if back < 0 || back as usize >= cap { 0.0 }
-                else {
-                    let idx = (self.pos + cap - 1 - back as usize % cap) % cap;
-                    self.buf[idx]
-                }
-            };
-            out[k] = get(back_a) * (1.0 - f) + get(back_b) * f;
-        }
+        self.read_into(&mut out, d);
         out
     }
 }
@@ -235,12 +228,21 @@ pub struct StreamEngine {
     late_chans: usize,
     f_x: f64,
     modal: Option<ModalPath>,
-    late: Option<LateRenderer>,
+    late: Option<FdnLate>,
     trans: Option<LateTransition>,
-    /// 已处理样本数（时域交叉的绝对时间基准）
+    /// 已处理样本数（诊断计数；不再用于静音早场！）
     pub n_samples: u64,
-    /// 复用的 tap 读取缓冲（避免每 (路 × 带) 一次分配）
+    // ── 预分配热路径缓冲（`PLAN22_6 Phase 1` 零堆分配）──
+    /// 复用的 tap 读取缓冲
     read_buf: Vec<f64>,
+    /// 模态临时缓冲
+    modal_tmp: Vec<f64>,
+    /// 预分配逐路总线输出：`(信号, 世界方向)`
+    out_paths: Vec<(Vec<f64>, [f64; 3])>,
+    /// 预分配模态总线输出
+    out_modal: Option<Vec<f64>>,
+    /// 预分配晚期总线输出（`[chan][sample]`）
+    out_late: Option<Vec<Vec<f64>>>,
 }
 
 impl StreamEngine {
@@ -249,11 +251,13 @@ impl StreamEngine {
         Self::with_late_channels(fs, block, cfg, 1)
     }
 
-    /// 指定晚期尾巴通道数（`2` = 扩散场两耳独立噪声）。
+    /// 指定晚期尾巴通道数（`2` = 扩散场两耳正交独立输出）。
     pub fn with_late_channels(fs: f64, block: usize, cfg: EngineConfig, late_chans: usize) -> Self {
         let late_chans = late_chans.clamp(1, 2);
-        let centers = [125.0, 250.0, 500.0, 1000.0, 2000.0, 4000.0];
-        let split = StreamSplit::new(fs, centers);
+        let centers = crate::room::absorption::OCTAVE_CENTERS_HZ;
+        let mut split = StreamSplit::new(fs, centers);
+        // 预先将内部缓冲设到 `block` 大小，确保第 0 块零分配
+        split.reserve_block(block);
         let mut dmax = 0.0f64;
         for t in std::iter::once(&cfg.direct).chain(cfg.early.iter()) {
             dmax = dmax.max(t.delay_s)
@@ -262,23 +266,36 @@ impl StreamEngine {
         // 环长 = 最大延迟 + 1 块（留出分数延迟的 1 个样本）
         let hist_len = ((dmax * fs).ceil() as usize + block + 2).max(block + 2);
         let hist = (0..6).map(|_| BandHistory::new(hist_len)).collect();
-        // ⚠️ `[踩过]` 没有模态路时 `f_x` 是 ∞ ⇒ `butterworth(fs, ∞)` 的 `sin/cos` 变 NaN，
-        // 整条链路输出 NaN。旧代码在 `modal: None` 时**早退不做交叉**，这里要用旁路复刻那个行为。
         let fx_enabled = cfg.modal.is_some();
         let f_x = cfg.modal.as_ref().map(|(_, fx)| fx.clamp(20.0, fs * 0.45)).unwrap_or(fs * 0.45);
-        let mut late = cfg.tail.as_ref().map(|t| LateRenderer::new(t, fs, late_chans, 0x5EED, 20.0));
-        if let (Some(lr), Some(t)) = (late.as_mut(), cfg.tail.as_ref()) { lr.set_level(t) }
+        let pre_win = cfg.late_transition.map(|t| t.window());
+        let late = cfg.tail.as_ref().map(|t| FdnLate::new(t, fs, late_chans, 20.0, pre_win));
         let modal = cfg.modal.as_ref().map(|(p, fx)| ModalPath::new(fs, p.clone(), *fx));
         let trans = cfg.late_transition;
         let n_hp = if fx_enabled { 1 + cfg.early.len() + cfg.diffuse.len() + late_chans } else { 0 };
         let fx_hp = (0..n_hp).map(|_| Biquad2::butterworth(fs, f_x, true)).collect();
+
+        // 预分配全部总线缓冲
+        let n_paths = 1 + cfg.early.len() + cfg.diffuse.len();
+        let mut out_paths = Vec::with_capacity(n_paths);
+        out_paths.push((vec![0.0f64; block], cfg.direct.direction));
+        for t in &cfg.early { out_paths.push((vec![0.0f64; block], t.direction)); }
+        for t in &cfg.diffuse { out_paths.push((vec![0.0f64; block], t.direction)); }
+        let out_modal = if modal.is_some() { Some(vec![0.0f64; block]) } else { None };
+        let out_late = if late.is_some() { Some(vec![vec![0.0f64; block]; late_chans]) } else { None };
+
         Self {
             cfg, fs, block, split, hist, hist_len,
             fx_lp: Biquad2::butterworth(fs, f_x, false),
             fx_hp,
             fx_enabled,
             late_chans,
-            f_x, modal, late, trans, n_samples: 0, read_buf: Vec::new(),
+            f_x, modal, late, trans, n_samples: 0,
+            read_buf: vec![0.0f64; block],
+            modal_tmp: vec![0.0f64; block],
+            out_paths,
+            out_modal,
+            out_late,
         }
     }
 
@@ -287,106 +304,105 @@ impl StreamEngine {
     /// **算法延迟 0**（LR-4 是因果 IIR、tap 延迟是显式路径延迟）。
     pub fn latency_samples(&self) -> usize { 0 }
 
-    /// 处理一块，返回**逐路总线**（逐路空间化的输入）。
-    pub fn process_block_paths(&mut self, x: &[f64]) -> Buses {
+    /// 零分配读回上次 [`Self::process_block_into`] 写好的逐路总线。
+    pub fn out_paths(&self) -> &[(Vec<f64>, [f64; 3])] { &self.out_paths }
+    pub fn out_modal(&self) -> Option<&[f64]> { self.out_modal.as_deref() }
+    pub fn out_late(&self) -> Option<&[Vec<f64>]> { self.out_late.as_deref() }
+
+    /// **零堆分配**处理一块，结果写进内部预分配总线（通过 `out_paths()` / `out_modal()` / `out_late()` 读取）。
+    ///
+    /// `[PLAN22_6 Phase 1 / S2]`
+    /// 1. 彻底移除按 `n_samples` 静音早场的全局计时器逻辑 ⇒ 严格线性时不变（LTI）；
+    /// 2. 晚期改为由 `StreamSplit` 6 带信号实时驱动的 `FdnLate`；
+    /// 3. 全程零 `Vec` 分配、零 `clone()`。
+    pub fn process_block_into(&mut self, x: &[f64]) {
         assert_eq!(x.len(), self.block, "块长必须与构造时一致");
         let n = self.block;
-        // ── ① 分带 + 入历史环 ──
-        // 分带写进内部缓冲（零分配），再从里面取
+
+        // ── ① 分带 + 入历史环（零分配、零 clone）──
         self.split.process_into(x);
-        for b in 0..6 {
-            let band = self.split.bands()[b].clone();
-            self.hist[b].push(&band);
+        {
+            let bands = self.split.bands();
+            for b in 0..6 {
+                self.hist[b].push(&bands[b]);
+            }
         }
 
-        // ── ② 时域早/晚权重（按**绝对样本号**取，块无关）──
-        let (we, wl) = match (&self.trans, self.late.is_some()) {
-            (Some(t), true) => {
-                // 只算本块窗口（旧版按累计样本数算 ⇒ O(总时长²)）
-                let mut a = vec![1.0f64; n];
-                let mut b = vec![0.0f64; n];
-                t.weights_into(self.n_samples as usize, &mut a, &mut b, self.fs);
-                (a, b)
-            }
-            _ => (vec![1.0; n], vec![1.0; n]),
-        };
-
-        // ── ③ 逐路总线（直达 + 早期镜面 + 早期散射）──
-        let mut specs: Vec<(&[f64; 6], f64, [f64; 3])> = Vec::new();
-        specs.push((&self.cfg.direct.gain, self.cfg.direct.delay_s, self.cfg.direct.direction));
-        for t in self.cfg.early.iter() { specs.push((&t.gain, t.delay_s, t.direction)) }
-        for t in self.cfg.diffuse.iter() { specs.push((&t.gain, t.delay_s, t.direction)) }
-        let mut paths = Vec::with_capacity(specs.len());
-        // 复用的读取缓冲（避免每 (路 × 带) 一次分配）
-        if self.read_buf.len() != n { self.read_buf.resize(n, 0.0) }
-        let mut read_buf = std::mem::take(&mut self.read_buf);
-        for (pi, (gain, delay_s, dir)) in specs.iter().enumerate() {
+        // ── ② 逐路总线（直达 + 早期镜面 + 早期散射；常开不被全局时间静音）──
+        let n_early = self.cfg.early.len();
+        for pi in 0..self.out_paths.len() {
+            let (gain, delay_s) = if pi == 0 {
+                (&self.cfg.direct.gain, self.cfg.direct.delay_s)
+            } else if pi <= n_early {
+                let t = &self.cfg.early[pi - 1];
+                (&t.gain, t.delay_s)
+            } else {
+                let t = &self.cfg.diffuse[pi - 1 - n_early];
+                (&t.gain, t.delay_s)
+            };
             let d = delay_s * self.fs;
-            let mut bus = vec![0.0f64; n];
+            let bus = &mut self.out_paths[pi].0;
+            bus.fill(0.0);
             for b in 0..6 {
                 if gain[b] == 0.0 { continue }
-                self.hist[b].read_into(&mut read_buf, d);
-                for k in 0..n { bus[k] += gain[b] * read_buf[k] }
+                self.hist[b].read_into(&mut self.read_buf, d);
+                let g = gain[b];
+                for k in 0..n { bus[k] += g * self.read_buf[k] }
             }
-            // 时域早期权重 + f_x 高通（每路各自的滤波器状态）
             if self.fx_enabled {
-                for k in 0..n { bus[k] = self.fx_hp[pi].step(we[k] * bus[k]) }
-            } else {
-                for k in 0..n { bus[k] = we[k] * bus[k] }
+                let hp = &mut self.fx_hp[pi];
+                for k in 0..n { bus[k] = hp.step(bus[k]) }
             }
-            paths.push((bus, *dir));
         }
 
-        // ── ④ 模态（低通支）──
-        let modal = self.modal.as_mut().map(|mp| {
-            let sig = mp.process(x, self.fs);
-            let mut bus = vec![0.0f64; n];
+        // ── ③ 模态（低通支）──
+        if let (Some(mp), Some(bus)) = (self.modal.as_mut(), self.out_modal.as_mut()) {
+            mp.process_into(x, self.fs, &mut self.modal_tmp);
             if self.fx_enabled {
-                for k in 0..n { bus[k] = self.fx_lp.step(we[k] * sig[k]) }
+                for k in 0..n { bus[k] = self.fx_lp.step(self.modal_tmp[k]) }
             } else {
-                for k in 0..n { bus[k] = we[k] * sig[k] }
+                bus.copy_from_slice(&self.modal_tmp);
             }
-            bus
-        });
+        }
 
-        // ── ⑤ 晚期（高通支，用最后一个 HP 的状态）──
-        let late = if self.late.is_some() {
-            let nc = self.late_chans;
-            let mut out = vec![vec![0.0f64; n]; nc];
-            self.late.as_mut().unwrap().render_into(n, &mut out);
-            // ⚠️ `[既有 bug，迁移时暴露]` 这里原本是 `self.fx_hp.len() - nc`，
-            // 但 `fx_enabled == false`（无模态路）时 `n_hp = 0` ⇒ **减法下溢**。
-            // release 下回绕成一个巨大的数，而它只在 `if self.fx_enabled` 分支里被使用，
-            // 所以一直没炸；debug/测试里才 panic（`attempt to subtract with overflow`）。
-            // `saturating_sub` 是对的：`fx_enabled` 时 `n_hp ≥ late_chans` 恒成立。
-            let base = self.fx_hp.len().saturating_sub(nc); // 晚期的 HP 滤波器在末尾
-            let mut chans = Vec::with_capacity(nc);
-            for c in 0..nc {
-                let mut bus = vec![0.0f64; n];
-                if self.fx_enabled {
-                    for k in 0..n { bus[k] = self.fx_hp[base + c].step(wl[k] * out[c][k]) }
-                } else {
-                    for k in 0..n { bus[k] = wl[k] * out[c][k] }
+        // ── ④ 晚期（输入驱动多带正交 FDN + f_x 高通）──
+        if let (Some(lr), Some(out)) = (self.late.as_mut(), self.out_late.as_mut()) {
+            lr.process_mono_into(x, out);
+            if self.fx_enabled {
+                let nc = self.late_chans;
+                let base = self.fx_hp.len().saturating_sub(nc);
+                for c in 0..nc {
+                    let hp = &mut self.fx_hp[base + c];
+                    for k in 0..n { out[c][k] = hp.step(out[c][k]) }
                 }
-                chans.push(bus);
             }
-            Some(chans)
-        } else { None };
+        }
 
-        self.read_buf = read_buf;
         self.n_samples += n as u64;
-        let _ = (self.hist_len, self.f_x);
-        Buses { paths, modal, late }
+        let _ = (self.hist_len, self.f_x, &self.trans);
+    }
+
+    /// 处理一块，返回**逐路总线**（兼容旧接口；实时热路径请用 [`Self::process_block_into`]）。
+    pub fn process_block_paths(&mut self, x: &[f64]) -> Buses {
+        self.process_block_into(x);
+        Buses {
+            paths: self.out_paths.clone(),
+            modal: self.out_modal.clone(),
+            late: self.out_late.clone(),
+        }
     }
 
     /// 处理一块，返回与 `render::Engine::process` **逐样本等价**的单声道输出。
-    ///
-    /// 实现是"逐路总线求和"：线性滤波器各自独立、初值 0 ⇒
-    /// `Σ HP(p_i) = HP(Σ p_i)`，所以与"先求和再滤波"数学等价（差异只在浮点加法顺序）。
     pub fn process_block(&mut self, x: &[f64]) -> Vec<f64> {
+        self.process_block_into(x);
         let n = self.block;
-        let buses = self.process_block_paths(x);
-        buses.sum(n)
+        let mut out = vec![0.0f64; n];
+        for (sig, _) in &self.out_paths { for k in 0..n { out[k] += sig[k] } }
+        if let Some(m) = &self.out_modal { for k in 0..n { out[k] += m[k] } }
+        if let Some(chans) = &self.out_late {
+            for ch in chans { for k in 0..n { out[k] += ch[k] } }
+        }
+        out
     }
 }
 

@@ -381,7 +381,7 @@ mod tests {
 // 骨架：按带并行的各路合成（`PLAN17 §21.3`）
 // ─────────────────────────────────────────────────────────────
 
-use crate::late::{LateRenderer, LateTail};
+use crate::late::{FdnLate, LateTail};
 
 /// 一条"输入驱动"的路（直达、或一条早期反射 tap）。
 #[derive(Debug, Clone)]
@@ -508,15 +508,21 @@ impl ModalPath {
     /// （实测整路输出比几何低 ~90 dB，看起来像"模态路没接上"）。
     /// 物理上正确答案就是全带：线性谐振器只在自己 `f_n` 附近响应，多余频率不会被"用错"。
     pub fn process(&mut self, x: &[f64], fs: f64) -> Vec<f64> {
-        let len = x.len();
-        // 一阶差分（≈×jω，见 `§15.1` 的 `ρ·dQ/dt` 口径）
-        let mut d = vec![0.0f64; len];
-        for k in 0..len {
+        let mut out = vec![0.0f64; x.len()];
+        self.process_into(x, fs, &mut out);
+        out
+    }
+
+    /// 零分配处理（一阶差分 + 并联谐振器组），写入 `out`。
+    pub fn process_into(&mut self, x: &[f64], fs: f64, out: &mut [f64]) {
+        for k in 0..x.len() {
             let v = x[k];
-            d[k] = (v - self.prev) * fs;
+            let d = (v - self.prev) * fs;
             self.prev = v;
+            let mut acc = 0.0;
+            for s in &mut self.bank.sections { acc += s.tick(d) }
+            out[k] = acc;
         }
-        self.bank.process(&d)
     }
 }
 
@@ -627,7 +633,7 @@ pub struct Engine {
     /// 分带器：LR-4（零块延迟，默认）或 FFT（精确重构，离线基准）
     pub split: crate::render::split::Splitter,
     pub cfg: EngineConfig,
-    late: Option<LateRenderer>,
+    late: Option<FdnLate>,
     modal: Option<ModalPath>,
     pub fs: f64,
 }
@@ -649,12 +655,10 @@ impl Engine {
                 crate::render::split::Splitter::Lr4(crate::render::split::Lr4Split::new(fs, centers))
             }
         };
-        // ⚠️ `[踩过]` 必须**显式**把 `tail.level_sq` 灌进渲染器：
-        // `LateRenderer::new` 用 `with_unit_level(..., true)` 生成**单位电平**噪声，
-        // 而实测电平要靠 `set_level` 才写进 `level_to`。不调用的话
-        // **`level_sq` 根本没进输出**（尾巴一直是单位电平，§15/§16 校验的绝对值白算）。
-        let mut late = cfg.tail.as_ref().map(|t| LateRenderer::new(t, fs, 1, 0x5EED, 20.0));
-        if let (Some(lr), Some(t)) = (late.as_mut(), cfg.tail.as_ref()) { lr.set_level(t) }
+        // `[PLAN22_6 Phase 1 / S2]` 晚期改用输入驱动的多带正交 FDN（`FdnLate`），
+        // `LateTransition` 作为 LTI 错开前延迟窗口传给 FDN，不再用全局时间轴静音早场。
+        let pre_win = cfg.late_transition.map(|t| t.window());
+        let late = cfg.tail.as_ref().map(|t| FdnLate::new(t, fs, 1, 20.0, pre_win));
         let modal = cfg.modal.as_ref().map(|(p, fx)| ModalPath::new(fs, p.clone(), *fx));
         Self { split, cfg, late, modal, fs }
     }
@@ -709,27 +713,15 @@ impl Engine {
             }
         }
 
-        // 晚期（与输入无关的噪声尾；散射注入在此后由 `schedule_scattered` 追加）
-        // ⚠️ 晚期属于**统计/几何侧**，也要受 `1−W` 调制——否则 `f_x` 以下模态与
-        // 扩散尾**重复计入**（`§15.3` 已证两者是同一份能量的两种算法）。
+        // 晚期（输入驱动的多带正交 FDN；内置功率互补 Butterworth-6 分频与 LTI 错开前延迟起振）
         if let Some(lr) = &mut self.late {
             let mut out = vec![vec![0.0f64; len]; 1];
-            lr.render_into(len, &mut out);
+            lr.process_mono_into(x, &mut out);
             for k in 0..len { late[k] += out[0][k] }
         }
-        // ── 时域交叉（功率互补）────────────────────────────────
-        //
-        // `[判据]` 交叉区 EDC 不许出现双斜率折点；`overlap_fraction` 越大越平滑（剂量-响应）。
-        // ⚠️ 只在**真的有尾巴**时才施加交叉：否则会把早期淡出到 0（把整段静音掉）。
-        match (&self.cfg.late_transition, self.late.is_some()) {
-            (Some(t), true) => {
-                let (we, wl) = t.weights(len, self.fs);
-                for k in 0..len { acc[k] += we[k] * early[k] + wl[k] * late[k] }
-            }
-            _ => {
-                for k in 0..len { acc[k] += early[k] + late[k] }
-            }
-        }
+        // `[PLAN22_6 Phase 1]` 早场始终常开、绝不被全局时间轴静音；
+        // 早/晚过渡由 FDN 内的 LTI 错开前延迟完成，整条链路严格线性时不变。
+        for k in 0..len { acc[k] += early[k] + late[k] }
 
         // 模态（并联谐振器，只吃 f < f_x 的带；驱动前先微分）
         let modal_sig = match &mut self.modal {

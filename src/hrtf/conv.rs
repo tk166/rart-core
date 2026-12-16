@@ -18,9 +18,9 @@
 //! 做法：保留旧/新两组分区，**在时间域用升余弦交叉一个块**（等价于对两路输出做 crossfade）。
 //! `[实测]` 见测试：直接换的最大相邻差比交叉换大一个数量级。
 
-use crate::hrtf::fft::fft;
+use crate::hrtf::fft::{build_twiddles, fft_with_twiddles};
 
-/// 单声道分区卷积器。
+/// 单声道分区卷积器（稳态处理与同分区数 `crossfade_ir` 全程零堆分配）。
 #[derive(Clone)]
 pub struct Convolver {
     block: usize,
@@ -29,8 +29,10 @@ pub struct Convolver {
     xring: Vec<Vec<(f32, f32)>>,
     /// 当前 H（每块 IR 的分区频谱）
     h: Vec<Vec<(f32, f32)>>,
-    /// 交叉用的"旧 H"（`None` = 不在交叉中）
-    h_old: Option<Vec<Vec<(f32, f32)>>>,
+    /// 交叉用的"旧 H"预分配槽位（与 `h` 同形状，换 IR 时 `mem::swap` 零分配）
+    h_old: Vec<Vec<(f32, f32)>>,
+    /// 是否正在进行 1 块交叉淡入淡出
+    crossfading: bool,
     /// 交叉进度（保留字段，实际交叉在 block 内逐样本完成）
     fade: f32,
     /// 输入历史（最近 `block` 个样本，用于拼 2B 窗）
@@ -39,8 +41,15 @@ pub struct Convolver {
     /// 统计
     pub blocks: u64,
     pub swaps: u64,
+    // ── 预分配工作缓冲与 twiddle 表（消除 `process` / `crossfade_ir` 热路径分配与三角函数）──
+    twr: Vec<f32>,
+    twi: Vec<f32>,
+    xfade_w: Vec<f32>,
     re: Vec<f32>,
     im: Vec<f32>,
+    acc_re: Vec<f32>,
+    acc_im: Vec<f32>,
+    y_new: Vec<f32>,
 }
 
 impl Convolver {
@@ -49,19 +58,31 @@ impl Convolver {
         assert!(block.is_power_of_two(), "块长必须是 2 的幂");
         let n = block * 2;
         let parts = ir.len().div_ceil(block).max(1);
+        let (twr, twi) = build_twiddles(n);
+        let denom = (block - 1).max(1) as f32;
+        let xfade_w = (0..block)
+            .map(|k| 0.5 - 0.5 * (std::f32::consts::PI * k as f32 / denom).cos())
+            .collect();
         let mut c = Self {
             block,
             n,
             xring: vec![vec![(0.0, 0.0); n / 2 + 1]; parts],
             h: vec![vec![(0.0, 0.0); n / 2 + 1]; parts],
-            h_old: None,
+            h_old: vec![vec![(0.0, 0.0); n / 2 + 1]; parts],
+            crossfading: false,
             fade: 1.0,
             hist: vec![0.0; block],
             head: 0,
             blocks: 0,
             swaps: 0,
+            twr,
+            twi,
+            xfade_w,
             re: vec![0.0; n],
             im: vec![0.0; n],
+            acc_re: vec![0.0; n],
+            acc_im: vec![0.0; n],
+            y_new: vec![0.0; block],
         };
         c.set_ir(ir);
         c
@@ -69,7 +90,7 @@ impl Convolver {
 
     pub fn block(&self) -> usize { self.block }
     /// 是否处在交叉块内（诊断用）。
-    pub fn is_crossfading(&self) -> bool { self.h_old.is_some() }
+    pub fn is_crossfading(&self) -> bool { self.crossfading }
     pub fn n(&self) -> usize { self.n }
     pub fn n_partitions(&self) -> usize { self.h.len() }
 
@@ -80,106 +101,123 @@ impl Convolver {
     /// ⇒ **端到端多出来的就是一个块**。`PLAN19 §3` 的 15 ms 预算用的就是这个量。
     pub fn latency_samples(&self) -> usize { self.block }
 
-    /// 取某块 IR 的分区频谱（第 `p` 块，长度 `n/2+1`）。
-    fn partitions(&self, ir: &[f32], n_parts: usize) -> Vec<Vec<(f32, f32)>> {
-        let mut out = Vec::with_capacity(n_parts);
-        let mut re = vec![0.0f32; self.n];
-        let mut im = vec![0.0f32; self.n];
+    /// 原地计算 `ir` 的各分区频谱写进 `self.h`（同分区数时零堆分配）。
+    fn fill_h_in_place(&mut self, ir: &[f32], n_parts: usize) {
+        if self.h.len() != n_parts {
+            self.xring.resize(n_parts, vec![(0.0, 0.0); self.n / 2 + 1]);
+            self.h = vec![vec![(0.0, 0.0); self.n / 2 + 1]; n_parts];
+            self.h_old = vec![vec![(0.0, 0.0); self.n / 2 + 1]; n_parts];
+        }
+        let half = self.n / 2;
         for p in 0..n_parts {
-            re.iter_mut().for_each(|v| *v = 0.0);
-            im.iter_mut().for_each(|v| *v = 0.0);
+            self.re.fill(0.0);
+            self.im.fill(0.0);
             let s = p * self.block;
             let e = (s + self.block).min(ir.len());
             if s < e {
-                re[..e - s].copy_from_slice(&ir[s..e]);
+                self.re[..e - s].copy_from_slice(&ir[s..e]);
             }
-            fft(&mut re, &mut im, false);
-            out.push((0..=self.n / 2).map(|k| (re[k], im[k])).collect());
+            fft_with_twiddles(&mut self.re, &mut self.im, false, &self.twr, &self.twi);
+            let hp = &mut self.h[p];
+            for k in 0..=half {
+                hp[k] = (self.re[k], self.im[k]);
+            }
         }
-        out
     }
 
-    /// 立即换 IR（不带交叉）。判据里用来做对照。
+    /// 立即换 IR（不带交叉）。同分区数时零堆分配。
     pub fn set_ir(&mut self, ir: &[f32]) {
         let n_parts = ir.len().div_ceil(self.block).max(1);
-        if n_parts != self.h.len() {
-            self.xring.resize(n_parts, vec![(0.0, 0.0); self.n / 2 + 1]);
-            self.h = vec![vec![(0.0, 0.0); self.n / 2 + 1]; n_parts];
-        }
-        self.h = self.partitions(ir, n_parts);
-        self.h_old = None;
+        self.fill_h_in_place(ir, n_parts);
+        self.crossfading = false;
         self.fade = 1.0;
     }
 
-    /// 交叉换 IR：旧 IR 在一个块内淡出、新 IR 淡入（避免阶跃爆音）。
+    /// 交叉换 IR：旧 IR 在一个块内淡出、新 IR 淡入（避免阶跃爆音；同分区数时零堆分配）。
     pub fn crossfade_ir(&mut self, ir: &[f32]) {
         let n_parts = ir.len().div_ceil(self.block).max(1);
-        // 旧的是当前 H（若已在交叉中，就把"当前混合"冻结为旧——只支持一次一块的简单情形）
-        self.h_old = Some(std::mem::replace(
-            &mut self.h,
-            vec![vec![(0.0, 0.0); self.n / 2 + 1]; n_parts],
-        ));
-        if self.h_old.as_ref().unwrap().len() != n_parts {
+        if n_parts != self.h.len() {
             // 分区数变化时不交叉（直接换），并把 fade 视为完成
-            self.h_old = None;
-            self.h = self.partitions(ir, n_parts);
+            self.fill_h_in_place(ir, n_parts);
+            self.crossfading = false;
             self.fade = 1.0;
         } else {
-            self.h = self.partitions(ir, n_parts);
+            // 当前 H 换到 h_old 槽位，再原地写新 H ⇒ 全程零堆分配
+            std::mem::swap(&mut self.h, &mut self.h_old);
+            self.fill_h_in_place(ir, n_parts);
+            self.crossfading = true;
             self.fade = 0.0;
         }
         self.swaps += 1;
     }
 
-    /// 处理一个块，返回同一块位置的输出（长度 = `block`）。
-    pub fn process(&mut self, x: &[f32]) -> Vec<f32> {
+    /// 零分配核心块处理：将本块输出写入（`add=false`）或累加到（`add=true`）`dst`。
+    fn process_core(&mut self, x: &[f32], dst: &mut [f32], add: bool) {
         assert_eq!(x.len(), self.block, "输入块长必须等于 block");
+        assert_eq!(dst.len(), self.block, "输出块长必须等于 block");
         // ① 拼 2B 窗：[hist | x] → FFT → 入环
         for k in 0..self.n {
             self.re[k] = if k < self.block { self.hist[k] } else { x[k - self.block] };
             self.im[k] = 0.0;
         }
-        fft(&mut self.re, &mut self.im, false);
+        fft_with_twiddles(&mut self.re, &mut self.im, false, &self.twr, &self.twi);
         let head = self.head;
         for k in 0..=self.n / 2 { self.xring[head][k] = (self.re[k], self.im[k]) }
 
         // ② 当前 IR 的卷积
-        let y_new = {
-            let mut ar = vec![0.0f32; self.n];
-            let mut ai = vec![0.0f32; self.n];
-            accumulate(&self.xring, head, &self.h, self.n, &mut ar, &mut ai);
-            fft(&mut ar, &mut ai, true);
-            (0..self.block).map(|k| ar[self.block + k]).collect::<Vec<f32>>()
-        };
+        self.acc_re.fill(0.0);
+        self.acc_im.fill(0.0);
+        accumulate(&self.xring, head, &self.h, self.n, &mut self.acc_re, &mut self.acc_im);
+        fft_with_twiddles(&mut self.acc_re, &mut self.acc_im, true, &self.twr, &self.twi);
+        let b = self.block;
+        self.y_new.copy_from_slice(&self.acc_re[b..b + b]);
 
         // ③ 若在交叉中：再算一遍旧 IR，然后**逐样本**升余弦交叉一个块
-        //
-        // ⚠️ `[踩过]` 第一版在**频域**用一个标量 `fade` 逐块插值，那是错的：
-        // `fade += 1/block` 意味着要 **128 个块**才走完（≈340 ms），根本不是"一个块的交叉"；
-        // 而且一个块的标量插值 = 阶跃，起不到平滑作用（`[实测]` 交叉反而比直接换更差）。
-        let out = match self.h_old.as_ref() {
-            None => y_new,
-            Some(old) => {
-                let mut ar = vec![0.0f32; self.n];
-                let mut ai = vec![0.0f32; self.n];
-                accumulate(&self.xring, head, old, self.n, &mut ar, &mut ai);
-                fft(&mut ar, &mut ai, true);
-                let b = self.block;
-                (0..b)
-                    .map(|k| {
-                        let w = 0.5 - 0.5 * (std::f32::consts::PI * k as f32 / (b - 1) as f32).cos();
-                        let y_old = ar[b + k];
-                        y_old * (1.0 - w) + y_new[k] * w
-                    })
-                    .collect()
+        if !self.crossfading {
+            if add {
+                for k in 0..b { dst[k] += self.y_new[k] }
+            } else {
+                dst.copy_from_slice(&self.y_new);
             }
-        };
+        } else {
+            self.acc_re.fill(0.0);
+            self.acc_im.fill(0.0);
+            accumulate(&self.xring, head, &self.h_old, self.n, &mut self.acc_re, &mut self.acc_im);
+            fft_with_twiddles(&mut self.acc_re, &mut self.acc_im, true, &self.twr, &self.twi);
+            if add {
+                for k in 0..b {
+                    let w = self.xfade_w[k];
+                    dst[k] += self.acc_re[b + k] * (1.0 - w) + self.y_new[k] * w;
+                }
+            } else {
+                for k in 0..b {
+                    let w = self.xfade_w[k];
+                    dst[k] = self.acc_re[b + k] * (1.0 - w) + self.y_new[k] * w;
+                }
+            }
+        }
 
         // ④ 推进状态（交叉只跨一个块）
         self.hist.copy_from_slice(x);
         self.head = (self.head + 1) % self.h.len();
         self.blocks += 1;
-        if self.h_old.is_some() { self.h_old = None; self.fade = 1.0 }
+        if self.crossfading { self.crossfading = false; self.fade = 1.0 }
+    }
+
+    /// 零分配处理一个块，将输出**写入** `out`（长度须等于 `block`）。
+    pub fn process_into(&mut self, x: &[f32], out: &mut [f32]) {
+        self.process_core(x, out, false);
+    }
+
+    /// 零分配处理一个块，并将结果**累加**到 `acc`（供多路双耳求和复用）。
+    pub fn process_add_into(&mut self, x: &[f32], acc: &mut [f32]) {
+        self.process_core(x, acc, true);
+    }
+
+    /// 处理一个块，返回同一块位置的输出（长度 = `block`；兼容旧接口，热路径请用 [`Self::process_into`]）。
+    pub fn process(&mut self, x: &[f32]) -> Vec<f32> {
+        let mut out = vec![0.0f32; self.block];
+        self.process_into(x, &mut out);
         out
     }
 }
@@ -223,7 +261,13 @@ impl BinauralConvolver {
         (self.l.process(x), self.r.process(x))
     }
 
-    /// 交叉换一对 IR（位姿更新走这条）。
+    /// 零分配处理并**累加**到 `(acc_l, acc_r)`。
+    pub fn process_add_into(&mut self, x: &[f32], acc_l: &mut [f32], acc_r: &mut [f32]) {
+        self.l.process_add_into(x, acc_l);
+        self.r.process_add_into(x, acc_r);
+    }
+
+    /// 交叉换一对 IR（位姿更新走这条；同分区数零堆分配）。
     pub fn crossfade(&mut self, ir_l: &[f32], ir_r: &[f32]) {
         self.l.crossfade_ir(ir_l);
         self.r.crossfade_ir(ir_r);

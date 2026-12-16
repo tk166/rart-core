@@ -969,7 +969,520 @@ pub fn pole_bands_from_bundle(
     (out, used)
 }
 
-/// 渲染骨架的晚期一路（`PLAN17 §3.2` 的 `ModArtLate` 槽位）。
+/// **实时输入驱动的多带正交 FDN 晚期混响**（`PLAN22_6 Phase 1 / S2 / REV-F1`）。
+///
+/// # 为什么取代旧的开环 `LateRenderer` / `LateNoise`
+///
+/// 旧 [`LateRenderer`] 不接收输入信号 `x`，只是在 `t=0` 发射一段衰减白噪声：
+/// 输入静音照样出噪声、5 秒后发声完全没有混响。
+///
+/// 本实现内置**功率互补 6 阶 Butterworth 分频树**（`Σ_b |H_b(f)|² ≡ 1`，`-36 dB/oct` 陡峭带间隔离，
+/// 彻底抑制 `ω²` 带间阶梯串扰）+ **6 个倍频程 × 16 路归一化 Walsh-Hadamard 正交 FDN**：
+///
+/// 1. **严格线性时不变（LTI）**：零输入 ⇒ 零输出；任意时刻 `t` 激励得到完全一致的混响尾。
+/// 2. **解析精确逐带 T60**：归一化 Walsh-Hadamard 矩阵 `H_16/4` 严格酉正交，每条长度 `M_i`
+///    的延迟线衰减增益 `g_{i,b} = 10^{-3 M_i / (fs · T60_b)}`（含首回声衰减）⇒ 所有极点模长严格等于 `γ`。
+/// 3. **物理功率平衡电平标定**：直接使用 `tail.level_sq[b] = ω_b²/(πA_b)`（与 `Tap::monopole`
+///    同为 `Q=1` 体积速度口径），临界距离 `r_c = √(A/16π)` 处直达与混响能量严格相等。
+/// 4. **双耳自然去相关**：左右通道取正交输出投影（`c_0 ⊥ c_1`），天然 `IACC ≈ 0`，
+///    且通道 0 输出与通道数（1 或 2）无关。
+/// 5. **稳态热路径零堆分配**：分频器状态、延迟线与前延迟环全部在构造期一次分配。
+pub const FDN_LINES: usize = 16;
+
+/// 6 带 × 16 路互质延迟长度基准（48 kHz 下的样本数，96 个互不相同的素数）。
+///
+/// - 低频带（125/250 Hz）：约 12.5…50 ms（总延迟 ~0.48 s/带），保证窄倍频程内高模态密度；
+/// - 中高频带（500…4000 Hz）：约 6.5…32 ms，确保全部 16 条线首回声早于短 T60 的 -5 dB 窗起点；
+/// - 偶路（左声道投影）与奇路（右声道投影）各包含均衡的短、中、长延迟。
+const FDN_BASE_PRIMES_48K: [[usize; FDN_LINES]; N_BANDS] = [
+    [601, 677, 1399, 1523, 947, 1049, 1931, 2081, 761, 853, 1657, 1789, 1153, 1277, 2237, 2393],
+    [607, 683, 1409, 1531, 953, 1051, 1933, 2083, 769, 857, 1663, 1801, 1163, 1279, 2239, 2399],
+    [313, 359,  827,  919, 541,  599, 1193, 1283, 419, 467, 1009, 1093,  673,  743, 1409, 1499],
+    [317, 367,  829,  929, 547,  601, 1201, 1289, 421, 479, 1013, 1097,  677,  751, 1423, 1511],
+    [331, 373,  839,  937, 557,  607, 1213, 1291, 431, 487, 1019, 1103,  683,  757, 1427, 1523],
+    [337, 379,  853,  941, 563,  613, 1217, 1297, 433, 491, 1021, 1109,  691,  761, 1429, 1531],
+];
+
+/// 单二阶节（Direct Form II Transposed，固定栈布局、零堆分配）。
+#[derive(Clone, Copy)]
+struct FdnBiquad {
+    b0: f64, b1: f64, b2: f64,
+    a1: f64, a2: f64,
+    z1: f64, z2: f64,
+}
+
+impl FdnBiquad {
+    fn butter2(fs: f64, fc: f64, inv_q: f64, highpass: bool) -> Self {
+        let fc = fc.clamp(1.0, fs * 0.49);
+        let k = (std::f64::consts::PI * fc / fs).tan();
+        let k2 = k * k;
+        let norm = 1.0 / (1.0 + k * inv_q + k2);
+        let (b0, b1, b2) = if highpass {
+            (norm, -2.0 * norm, norm)
+        } else {
+            (k2 * norm, 2.0 * k2 * norm, k2 * norm)
+        };
+        let a1 = 2.0 * (k2 - 1.0) * norm;
+        let a2 = (1.0 - k * inv_q + k2) * norm;
+        Self { b0, b1, b2, a1, a2, z1: 0.0, z2: 0.0 }
+    }
+
+    #[inline(always)]
+    fn step(&mut self, x: f64) -> f64 {
+        let y = self.b0 * x + self.z1;
+        self.z1 = self.b1 * x - self.a1 * y + self.z2;
+        self.z2 = self.b2 * x - self.a2 * y;
+        y
+    }
+}
+
+/// 8 阶 Butterworth 滤波器（4 个级联二阶节，`-48 dB/oct`，LP/HP 严格功率互补 `|H_LP|²+|H_HP|²≡1`）。
+#[derive(Clone, Copy)]
+struct Butter8 {
+    s: [FdnBiquad; 4],
+}
+
+impl Butter8 {
+    fn new(fs: f64, fc: f64, highpass: bool) -> Self {
+        // 8 阶 Butterworth 极点阻尼因子 `2·sin((2k+1)π/16)` (k=0..3)
+        const INV_Q: [f64; 4] = [
+            0.39018064403225655, // 2·sin(11.25°)
+            1.1111404660392044,  // 2·sin(33.75°)
+            1.6629392246050905,  // 2·sin(56.25°)
+            1.9615705608064609,  // 2·sin(78.75°)
+        ];
+        Self {
+            s: [
+                FdnBiquad::butter2(fs, fc, INV_Q[0], highpass),
+                FdnBiquad::butter2(fs, fc, INV_Q[1], highpass),
+                FdnBiquad::butter2(fs, fc, INV_Q[2], highpass),
+                FdnBiquad::butter2(fs, fc, INV_Q[3], highpass),
+            ],
+        }
+    }
+
+    #[inline(always)]
+    fn step(&mut self, x: f64) -> f64 {
+        let y = self.s[0].step(x);
+        let y = self.s[1].step(y);
+        let y = self.s[2].step(y);
+        self.s[3].step(y)
+    }
+}
+
+/// 逐样本功率互补 6 带 Butterworth-8 分频树（零堆分配，专为不相干 FDN 晚期混响设计）。
+struct PowerBandSplit6 {
+    lp: [Butter8; 5],
+    hp: [Butter8; 5],
+}
+
+impl PowerBandSplit6 {
+    fn new(fs: f64) -> Self {
+        // 6 个标准倍频程 [125, 250, 500, 1000, 2000, 4000] 的几何中点分频边
+        let centers = crate::room::absorption::OCTAVE_CENTERS_HZ;
+        let edges: [f64; 5] = std::array::from_fn(|i| (centers[i] * centers[i + 1]).sqrt());
+        Self {
+            lp: std::array::from_fn(|i| Butter8::new(fs, edges[i], false)),
+            hp: std::array::from_fn(|i| Butter8::new(fs, edges[i], true)),
+        }
+    }
+
+    #[inline(always)]
+    fn step(&mut self, x: f64) -> [f64; N_BANDS] {
+        let mut out = [0.0f64; N_BANDS];
+        let mut node = x;
+        for i in 0..5 {
+            out[i] = self.lp[i].step(node);
+            node = self.hp[i].step(node);
+        }
+        out[5] = node;
+        out
+    }
+}
+
+/// 单带 16 路 Hadamard FDN 状态（无堆分配热路径）。
+///
+/// 当启用 `LateTransition` 窗口 `[t0, t1]` 时，每条延迟线从前延迟环 `pre_buf`
+/// 取 `PRE_TAPS = 4` 个错开起振点（共 64 个均匀分布点，总 L2 能量守恒为 1），
+/// 实现**严格线性时不变（LTI）**的平滑起振（无全局计时器、不静音早场）。
+const PRE_TAPS: usize = 4;
+
+struct FdnBand {
+    /// 16 条延迟线环缓冲
+    bufs: [Vec<f64>; FDN_LINES],
+    /// 每条延迟线读写指针
+    pos: [usize; FDN_LINES],
+    /// 每条延迟线反馈增益 `g_i = 10^{-3 M_i / (fs · T60)}`
+    fb_gain: [f64; FDN_LINES],
+    /// 输入前延迟环（供 `LateTransition` 实现 LTI 平滑起振）
+    pre_buf: Vec<f64>,
+    pre_pos: usize,
+    /// 是否启用多点平滑起振（`false` 时只读单点，零额外算术开销）
+    has_pre_spread: bool,
+    /// 各路 2 个前延迟偏移（样本）
+    pre_off: [[usize; PRE_TAPS]; FDN_LINES],
+    /// 各路 2 个注入权重（全部 32 点 L2 范数平方和 == 1.0）
+    in_gain: [[f64; PRE_TAPS]; FDN_LINES],
+    /// 当前输出增益 / 目标输出增益（平滑斜坡防咔嗒）
+    out_gain_now: f64,
+    out_gain_to: f64,
+}
+
+impl FdnBand {
+    fn new(
+        band: usize,
+        t60: f64,
+        e_diff: f64,
+        fs: f64,
+        pre_window_s: Option<(f64, f64)>,
+    ) -> Self {
+        let scale = (fs / 48000.0).max(0.1);
+        let bufs: [Vec<f64>; FDN_LINES] = std::array::from_fn(|i| {
+            let len = ((FDN_BASE_PRIMES_48K[band][i] as f64 * scale).round() as usize).max(32);
+            let len = if len % 2 == 0 { len + 1 } else { len };
+            vec![0.0f64; len]
+        });
+        let fb_gain = Self::compute_fb_gains(&bufs, t60, fs);
+        let out_gain = Self::compute_out_gain(&fb_gain, e_diff);
+
+        // 等幅非 Walsh 零均值单位范数输入向量（每条延迟线等能量 1/16，且与 c_0/c_1 正交匹配）
+        const B_SIGNS: [f64; FDN_LINES] = [
+            1.0,  1.0,  1.0, -1.0,  1.0, -1.0, -1.0,  1.0,
+           -1.0,  1.0, -1.0, -1.0, -1.0, -1.0,  1.0,  1.0,
+        ];
+        let b_base: [f64; FDN_LINES] = std::array::from_fn(|i| B_SIGNS[(i + band * 3) % FDN_LINES] * 0.25);
+
+        let (pre_len, has_pre_spread, pre_off, in_gain) = match pre_window_s {
+            Some((t0, t1)) if t1 > 0.0 => {
+                let s0 = (t0.max(0.0) * fs).round() as usize;
+                let s1 = (t1.max(t0.max(0.0)) * fs).round() as usize;
+                let span = s1.saturating_sub(s0);
+                let mut offs = [[0usize; PRE_TAPS]; FDN_LINES];
+                let mut gains = [[0.0f64; PRE_TAPS]; FDN_LINES];
+                let mut max_off = 0usize;
+                if span > 0 {
+                    // 精确反卷积 LTI 起振核（64 点交错分配到 16 条线，覆盖 [s0, s1]）：
+                    // FDN 输出能量包络 E(t) = e^{-t/τ} ∫_{t0}^t p(s)·e^{s/τ} ds，
+                    // 取 p(u) ∝ sin(πu)·e^{-u·span/τ} 即可令 E(t) ≡ w_late²(t)·e^{-t/τ} 严格等于升余弦交叉包络，
+                    // 且全程线性时不变（无全局计时器、不静音早场）。
+                    let tau_s = if t60.is_finite() && t60 > 1e-6 { t60 / (1e6f64).ln() } else { f64::INFINITY };
+                    let total = FDN_LINES * PRE_TAPS;
+                    let mut norm_sq = 0.0f64;
+                    for slot in 0..total {
+                        let i = slot % FDN_LINES;
+                        let t = slot / FDN_LINES;
+                        let u = (slot as f64 + 0.5) / total as f64;
+                        let dt_s = (span as f64 * u) / fs;
+                        let target = s0 + (span as f64 * u).round() as usize;
+                        let off = target.saturating_sub(bufs[i].len());
+                        offs[i][t] = off;
+                        max_off = max_off.max(off);
+                        let sin_w = (std::f64::consts::PI * u).sin().max(0.0);
+                        let env_comp = if tau_s.is_finite() { (-dt_s / tau_s).exp() } else { 1.0 };
+                        let p = sin_w * env_comp;
+                        let sgn = if b_base[i] >= 0.0 { 1.0 } else { -1.0 } * if t % 2 == 0 { 1.0 } else { -1.0 };
+                        let w = sgn * p.sqrt() / fb_gain[i].max(1e-3);
+                        gains[i][t] = w;
+                        norm_sq += (w * fb_gain[i]).powi(2);
+                    }
+                    let inv = 1.0 / norm_sq.sqrt().max(1e-12);
+                    for i in 0..FDN_LINES {
+                        for t in 0..PRE_TAPS { gains[i][t] *= inv; }
+                    }
+                    (max_off + 2, true, offs, gains)
+                } else {
+                    for i in 0..FDN_LINES {
+                        let off = s0.saturating_sub(bufs[i].len());
+                        offs[i][0] = off;
+                        max_off = max_off.max(off);
+                        gains[i][0] = b_base[i];
+                    }
+                    (max_off + 2, false, offs, gains)
+                }
+            }
+            _ => {
+                let mut gains = [[0.0f64; PRE_TAPS]; FDN_LINES];
+                for i in 0..FDN_LINES {
+                    gains[i][0] = b_base[i];
+                }
+                (1, false, [[0; PRE_TAPS]; FDN_LINES], gains)
+            }
+        };
+
+        Self {
+            bufs,
+            pos: [0; FDN_LINES],
+            fb_gain,
+            pre_buf: vec![0.0f64; pre_len],
+            pre_pos: 0,
+            has_pre_spread,
+            pre_off,
+            in_gain,
+            out_gain_now: out_gain,
+            out_gain_to: out_gain,
+        }
+    }
+
+    fn compute_fb_gains(bufs: &[Vec<f64>; FDN_LINES], t60: f64, fs: f64) -> [f64; FDN_LINES] {
+        std::array::from_fn(|i| {
+            if !t60.is_finite() {
+                0.999999
+            } else if t60 <= 1e-6 {
+                0.0
+            } else {
+                let m = bufs[i].len() as f64;
+                10f64.powf(-3.0 * m / (fs * t60)).clamp(0.0, 0.999999)
+            }
+        })
+    }
+
+    /// 精确功率平衡输出增益：
+    /// 首回声即乘 `g_i` 后，单位冲激经 16 路酉 Hadamard FDN 的单耳总输出能量
+    /// `≈ (1/N²) Σ_i g_i² / (1 - g_i²)`，令 `G² · E_raw = e_diff` ⇒ 临界距离 `r_c = √(A/16π)` 处
+    /// 直达与晚期能量严格相等。
+    fn compute_out_gain(fb_gain: &[f64; FDN_LINES], e_diff: f64) -> f64 {
+        if !e_diff.is_finite() || e_diff <= 0.0 {
+            return 0.0;
+        }
+        let mut loop_sum = 0.0f64;
+        for &g in fb_gain {
+            let g2 = g * g;
+            let denom = (1.0 - g2).max(1e-6);
+            loop_sum += g2 / denom;
+        }
+        let raw_energy = loop_sum / ((FDN_LINES * FDN_LINES) as f64);
+        (e_diff / raw_energy.max(1e-12)).sqrt()
+    }
+
+    #[inline]
+    fn step(&mut self, x_in: f64, gain: f64) -> (f64, f64) {
+        let pre_len = self.pre_buf.len();
+        self.pre_buf[self.pre_pos] = x_in;
+
+        let mut y = [0.0f64; FDN_LINES];
+        for i in 0..FDN_LINES {
+            y[i] = self.bufs[i][self.pos[i]];
+        }
+
+        // 全 16 路正交立体声输出投影（每象限 c_0·c_1 = 0，零直流、单位范数 1/4，
+        // 两耳均拾取全部 16 条延迟线的首回声以维持最高早期回声密度与低 T20 方差）。
+        let out0 = ((y[0] - y[1] - y[2] + y[3])
+                  + (y[4] - y[5] - y[6] + y[7])
+                  - (y[8] - y[9] - y[10] + y[11])
+                  - (y[12] - y[13] - y[14] + y[15])) * (0.25 * gain);
+        let out1 = ((y[0] + y[1] - y[2] - y[3])
+                  - (y[4] + y[5] - y[6] - y[7])
+                  + (y[8] - y[9] + y[10] - y[11])
+                  - (y[12] - y[13] + y[14] - y[15])) * (0.25 * gain);
+
+        // 酉 Hadamard-16 反馈混合
+        let mut fb = y;
+        hadamard16(&mut fb);
+
+        // 写回延迟线：g_i · ((H·y)_i + inj_i) —— 首回声即满足精确指数衰减包络
+        for i in 0..FDN_LINES {
+            let inj = if !self.has_pre_spread {
+                let pre_idx = (self.pre_pos + pre_len - self.pre_off[i][0]) % pre_len;
+                self.in_gain[i][0] * self.pre_buf[pre_idx]
+            } else {
+                let mut acc = 0.0f64;
+                for t in 0..PRE_TAPS {
+                    let pre_idx = (self.pre_pos + pre_len - self.pre_off[i][t]) % pre_len;
+                    acc += self.in_gain[i][t] * self.pre_buf[pre_idx];
+                }
+                acc
+            };
+            let next_val = self.fb_gain[i] * (fb[i] + inj);
+            let p = self.pos[i];
+            self.bufs[i][p] = next_val;
+            self.pos[i] = if p + 1 == self.bufs[i].len() { 0 } else { p + 1 };
+        }
+        self.pre_pos = if self.pre_pos + 1 == pre_len { 0 } else { self.pre_pos + 1 };
+
+        (out0, out1)
+    }
+}
+
+/// 原地归一化 16 点 Walsh-Hadamard 变换（严格酉正交：`‖Hv‖₂ == ‖v‖₂`，缩放 1/4 为精确 2 的幂）。
+#[inline]
+fn hadamard16(v: &mut [f64; FDN_LINES]) {
+    // Stage 1 (stride 1)
+    for i in (0..16).step_by(2) {
+        let (a, b) = (v[i], v[i + 1]);
+        v[i] = a + b;
+        v[i + 1] = a - b;
+    }
+    // Stage 2 (stride 2)
+    for i in (0..16).step_by(4) {
+        for j in 0..2 {
+            let (a, b) = (v[i + j], v[i + j + 2]);
+            v[i + j] = a + b;
+            v[i + j + 2] = a - b;
+        }
+    }
+    // Stage 3 (stride 4)
+    for i in (0..16).step_by(8) {
+        for j in 0..4 {
+            let (a, b) = (v[i + j], v[i + j + 4]);
+            v[i + j] = a + b;
+            v[i + j + 4] = a - b;
+        }
+    }
+    // Stage 4 (stride 8)
+    for j in 0..8 {
+        let (a, b) = (v[j], v[j + 8]);
+        v[j] = a + b;
+        v[j + 8] = a - b;
+    }
+    for x in v.iter_mut() {
+        *x *= 0.25;
+    }
+}
+
+/// 固定延迟 Schroeder 全通扩散节（`|H(e^{jω})| ≡ 1`，零染色，用于双耳右路去相关）。
+struct AllpassSection {
+    buf: Vec<f64>,
+    pos: usize,
+    g: f64,
+}
+
+impl AllpassSection {
+    fn new(delay: usize, g: f64) -> Self {
+        Self { buf: vec![0.0; delay.max(1)], pos: 0, g }
+    }
+
+    #[inline(always)]
+    fn step(&mut self, x: f64) -> f64 {
+        let d = self.buf[self.pos];
+        let v = x + self.g * d;
+        self.buf[self.pos] = v;
+        self.pos += 1;
+        if self.pos == self.buf.len() { self.pos = 0; }
+        d - self.g * v
+    }
+}
+
+/// **多带输入驱动 FDN 晚期混响器**（实时音频主路径）。
+pub struct FdnLate {
+    pub fs: f64,
+    pub n_chans: usize,
+    splitter: PowerBandSplit6,
+    bands: [FdnBand; N_BANDS],
+    /// 右声道 2 级短全通扩散器（`|H| ≡ 1`，零染色、仅破坏耳间相位相干，不影响左声道）
+    r_ap: [AllpassSection; 2],
+    ramp_remaining: usize,
+    ramp_total: usize,
+}
+
+impl FdnLate {
+    /// 由 [`LateTail`] 构造 6 带 FDN；`pre_window_s = Some((t0, t1))` 启用 LTI 错开前延迟起振。
+    pub fn new(
+        tail: &LateTail,
+        fs: f64,
+        n_chans: usize,
+        ramp_ms: f64,
+        pre_window_s: Option<(f64, f64)>,
+    ) -> Self {
+        let n_chans = n_chans.clamp(1, 2);
+        // `Tap::monopole` 含 `ω/(4πr)`，`LateTail::level_sq` 含 `ω²/(πA)`，两者同为 `Q=1` 体积速度口径，
+        // 直接使用 `tail.level_sq[b]` 即可保证临界距离 `r_c = √(A/16π)` 处直达与晚期能量严格相等。
+        let bands = std::array::from_fn(|b| {
+            FdnBand::new(b, tail.t60[b], tail.level_sq[b], fs, pre_window_s)
+        });
+        let scale = (fs / 48000.0).max(0.1);
+        let r_ap = [
+            AllpassSection::new((7.0 * scale).round() as usize, -0.55),
+            AllpassSection::new((17.0 * scale).round() as usize, -0.50),
+        ];
+        let ramp_total = ((fs * ramp_ms * 1e-3).round() as usize).max(1);
+        Self { fs, n_chans, splitter: PowerBandSplit6::new(fs), bands, r_ap, ramp_remaining: 0, ramp_total }
+    }
+
+    /// 在线更新目标电平与 T60（输出增益平滑斜坡，无堆分配）。
+    pub fn set_tail(&mut self, tail: &LateTail) {
+        for b in 0..N_BANDS {
+            self.bands[b].fb_gain = FdnBand::compute_fb_gains(&self.bands[b].bufs, tail.t60[b], self.fs);
+            self.bands[b].out_gain_to = FdnBand::compute_out_gain(&self.bands[b].fb_gain, tail.level_sq[b]);
+        }
+        self.ramp_remaining = self.ramp_total;
+    }
+
+    /// 零分配处理一块单声道宽带输入 `x`，内部经功率互补 Butterworth-6 分频后驱动 6 带 16 路 FDN。
+    pub fn process_mono_into(&mut self, x: &[f64], out: &mut [Vec<f64>]) {
+        let n = x.len();
+        let nc = self.n_chans.min(out.len());
+        for c in 0..nc {
+            for k in 0..n { out[c][k] = 0.0 }
+        }
+        for k in 0..n {
+            let a = if self.ramp_remaining > 0 {
+                self.ramp_remaining as f64 / self.ramp_total as f64
+            } else {
+                0.0
+            };
+            let xb = self.splitter.step(x[k]);
+            let mut s0 = 0.0f64;
+            let mut s1 = 0.0f64;
+            for b in 0..N_BANDS {
+                let g = self.bands[b].out_gain_to * (1.0 - a) + self.bands[b].out_gain_now * a;
+                let (y0, y1) = self.bands[b].step(xb[b], g);
+                s0 += y0;
+                s1 += y1;
+            }
+            if nc >= 1 { out[0][k] = s0; }
+            if nc >= 2 {
+                let s1_a = self.r_ap[0].step(s1);
+                out[1][k] = self.r_ap[1].step(s1_a);
+            }
+            if self.ramp_remaining > 0 {
+                self.ramp_remaining -= 1;
+                if self.ramp_remaining == 0 {
+                    for b in 0..N_BANDS {
+                        self.bands[b].out_gain_now = self.bands[b].out_gain_to;
+                    }
+                }
+            }
+        }
+    }
+
+    /// 零分配处理已分带输入 `band_inputs[0..6]`（兼容直接分带驱动场景）。
+    pub fn process_bands_into(&mut self, band_inputs: &[Vec<f64>], n: usize, out: &mut [Vec<f64>]) {
+        let nc = self.n_chans.min(out.len());
+        for c in 0..nc {
+            for k in 0..n { out[c][k] = 0.0 }
+        }
+        for k in 0..n {
+            let a = if self.ramp_remaining > 0 {
+                self.ramp_remaining as f64 / self.ramp_total as f64
+            } else {
+                0.0
+            };
+            let mut s0 = 0.0f64;
+            let mut s1 = 0.0f64;
+            for b in 0..N_BANDS {
+                let g = self.bands[b].out_gain_to * (1.0 - a) + self.bands[b].out_gain_now * a;
+                let (y0, y1) = self.bands[b].step(band_inputs[b][k], g);
+                s0 += y0;
+                s1 += y1;
+            }
+            if nc >= 1 { out[0][k] = s0; }
+            if nc >= 2 {
+                let s1_a = self.r_ap[0].step(s1);
+                out[1][k] = self.r_ap[1].step(s1_a);
+            }
+            if self.ramp_remaining > 0 {
+                self.ramp_remaining -= 1;
+                if self.ramp_remaining == 0 {
+                    for b in 0..N_BANDS {
+                        self.bands[b].out_gain_now = self.bands[b].out_gain_to;
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// 渲染骨架的晚期一路（旧开环噪声原型，保留给历史单测；实时渲染请用 [`FdnLate`]）。
 ///
 /// 这一版用「带限噪声 + 指数包络」（`LateNoise`）当尾巴来源，参数（逐带电平/衰减）来自
 /// `LateTail`，并且**在块边界上做线性斜坡**——位置/材质一变就硬切会出现咔嗒

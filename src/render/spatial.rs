@@ -20,7 +20,7 @@
 
 use crate::pose::math::Quat;
 use crate::hrtf::conv::BinauralConvolver;
-use crate::hrtf::{apply_delay_sinc, Map, DELAY_HALF};
+use crate::hrtf::{apply_delay_sinc, apply_delay_sinc_into, Map, DELAY_HALF};
 use crate::render::EngineConfig;
 use crate::stream::StreamEngine;
 
@@ -53,7 +53,7 @@ struct Path {
     pub last_gain: (f64, f64),
 }
 
-/// 逐路空间化渲染器。
+/// 逐路空间化渲染器（稳态处理与头动交叉换 IR 全程零堆分配）。
 pub struct SpatialRenderer {
     pub cfg: SpatialConfig,
     map: Map,
@@ -66,37 +66,68 @@ pub struct SpatialRenderer {
     late_pose: Option<Quat>,
     pub ir_updates: u64,
     pub blocks: u64,
+    // ── 预分配音频热路径缓冲（`PLAN22_6 Phase 1` 零堆分配）──
+    xd: Vec<f64>,
+    sig_f32: Vec<f32>,
+    late_l_in: Vec<f32>,
+    late_r_in: Vec<f32>,
+    hrir_raw_l: Vec<f32>,
+    hrir_raw_r: Vec<f32>,
+    hrir_del_l: Vec<f32>,
+    hrir_del_r: Vec<f32>,
 }
 
 impl SpatialRenderer {
     pub fn new(map: &Map, room_cfg: EngineConfig, cfg: SpatialConfig) -> Self {
-        // 晚期尾巴出**两个独立通道**（扩散场两耳不相关）
+        // 晚期尾巴出**两个正交独立通道**（扩散场两耳去相关）
         let room = StreamEngine::with_late_channels(cfg.fs, cfg.block, room_cfg, 2);
         let d = map.diffuse_hrir();
         let il = apply_delay_sinc(&d.taps_l, d.delay_l, DELAY_HALF);
         let ir = apply_delay_sinc(&d.taps_r, d.delay_r, DELAY_HALF);
+        let n_taps = map.n_taps;
+        // 构造期一次性预建全部路径卷积器，避免第 0 块在音频回调里延迟分配
+        let mut paths = Vec::with_capacity(room.out_paths().len());
+        for (_, dir) in room.out_paths() {
+            let h = map.interp([dir[0] as f32, dir[1] as f32, dir[2] as f32]);
+            let pl = apply_delay_sinc(&h.taps_l, h.delay_l, DELAY_HALF);
+            let pr = apply_delay_sinc(&h.taps_r, h.delay_r, DELAY_HALF);
+            paths.push(Path {
+                conv: BinauralConvolver::new(cfg.block, &pl, &pr),
+                world: *dir,
+                pose: None,
+                last_gain: (0.0, 0.0),
+            });
+        }
         Self {
             cfg, map: map.clone(), room,
-            paths: Vec::new(),
+            paths,
             modal: Path { conv: BinauralConvolver::new(cfg.block, &il, &ir), world: [0.0, 0.0, 1.0],
                           pose: None, last_gain: (0.0, 0.0) },
             late_l: crate::hrtf::conv::Convolver::new(cfg.block, &il),
             late_r: crate::hrtf::conv::Convolver::new(cfg.block, &ir),
             late_pose: None,
             ir_updates: 0, blocks: 0,
+            xd: vec![0.0f64; cfg.block],
+            sig_f32: vec![0.0f32; cfg.block],
+            late_l_in: vec![0.0f32; cfg.block],
+            late_r_in: vec![0.0f32; cfg.block],
+            hrir_raw_l: vec![0.0f32; n_taps],
+            hrir_raw_r: vec![0.0f32; n_taps],
+            hrir_del_l: vec![0.0f32; n_taps],
+            hrir_del_r: vec![0.0f32; n_taps],
         }
     }
 
     pub fn latency_samples(&self) -> usize { self.cfg.block }
     pub fn n_paths(&self) -> usize { self.paths.len() }
 
-    /// 按需更新某一路的 HRIR（方向 = `q⁻¹ · world`）。
+    /// 按需更新某一路的 HRIR（方向 = `q⁻¹ · world`；全程零堆分配）。
     fn refresh(&mut self, idx: usize, is_aux: bool, q: Quat) {
         let (world, prev) = if is_aux {
-            let p = &mut self.modal;
+            let p = &self.modal;
             (p.world, p.pose)
         } else {
-            let p = &mut self.paths[idx];
+            let p = &self.paths[idx];
             (p.world, p.pose)
         };
         let need = match prev {
@@ -105,88 +136,83 @@ impl SpatialRenderer {
         };
         if !need { return }
         let d = q.rotate_inv(world);
-        let h = self.map.interp([d[0] as f32, d[1] as f32, d[2] as f32]);
-        let il = apply_delay_sinc(&h.taps_l, h.delay_l, DELAY_HALF);
-        let ir = apply_delay_sinc(&h.taps_r, h.delay_r, DELAY_HALF);
+        let (dl, dr) = self.map.interp_into(
+            [d[0] as f32, d[1] as f32, d[2] as f32],
+            &mut self.hrir_raw_l,
+            &mut self.hrir_raw_r,
+        );
+        apply_delay_sinc_into(&self.hrir_raw_l, dl, DELAY_HALF, &mut self.hrir_del_l);
+        apply_delay_sinc_into(&self.hrir_raw_r, dr, DELAY_HALF, &mut self.hrir_del_r);
         // ⚠️ `[踩过]` **首次**更新必须直接 `set`，不能 crossfade：
         // 首块的交叉时长等于块长 ⇒ 不同块长会得到不同输出（实测相对偏差 0.32）。
         let first = prev.is_none();
-        if is_aux {
-            let p = &mut self.modal;
-            if first { p.conv.l.set_ir(&il); p.conv.r.set_ir(&ir) } else { p.conv.crossfade(&il, &ir) }
-            p.pose = Some(q);
+        let p = if is_aux { &mut self.modal } else { &mut self.paths[idx] };
+        if first {
+            p.conv.l.set_ir(&self.hrir_del_l);
+            p.conv.r.set_ir(&self.hrir_del_r);
         } else {
-            let p = &mut self.paths[idx];
-            if first { p.conv.l.set_ir(&il); p.conv.r.set_ir(&ir) } else { p.conv.crossfade(&il, &ir) }
-            p.pose = Some(q);
+            p.conv.crossfade(&self.hrir_del_l, &self.hrir_del_r);
         }
+        p.pose = Some(q);
         self.ir_updates += 1;
     }
 
-    /// 处理一块：六路逐路总线 → 逐路 HRTF → 双耳求和。
-    pub fn process(&mut self, x: &[f32], q: Quat) -> (Vec<f32>, Vec<f32>) {
+    /// **零堆分配**实时处理一块：六路逐路总线 → 逐路 HRTF → 双耳求和写入 `(out_l, out_r)`。
+    ///
+    /// `[PLAN22_6 Phase 1 / S2]` 稳态及头动触发 crossfade 期间均不执行任何堆分配。
+    pub fn process_into(&mut self, x: &[f32], q: Quat, out_l: &mut [f32], out_r: &mut [f32]) {
         let n = self.cfg.block;
-        let xd: Vec<f64> = x.iter().map(|v| *v as f64).collect();
-        let buses = self.room.process_block_paths(&xd);
+        assert_eq!(x.len(), n, "输入块长必须等于 block");
+        assert_eq!(out_l.len(), n, "左耳输出块长必须等于 block");
+        assert_eq!(out_r.len(), n, "右耳输出块长必须等于 block");
 
-        // 第一块：按路数建卷积器（每路一个，用该路的初方向）
-        if self.paths.is_empty() && !buses.paths.is_empty() {
-            for (_, dir) in &buses.paths {
-                let h = self.map.interp([dir[0] as f32, dir[1] as f32, dir[2] as f32]);
-                let il = apply_delay_sinc(&h.taps_l, h.delay_l, DELAY_HALF);
-                let ir = apply_delay_sinc(&h.taps_r, h.delay_r, DELAY_HALF);
-                self.paths.push(Path {
-                    conv: BinauralConvolver::new(n, &il, &ir),
-                    world: *dir, pose: None, last_gain: (0.0, 0.0),
-                });
-            }
-        }
+        for k in 0..n { self.xd[k] = x[k] as f64 }
+        self.room.process_block_into(&self.xd);
 
-        let mut lo = vec![0.0f32; n];
-        let mut ro = vec![0.0f32; n];
+        out_l.fill(0.0);
+        out_r.fill(0.0);
+
         // ── 逐路 ──
-        for i in 0..self.paths.len().min(buses.paths.len()) {
+        let n_paths = self.paths.len().min(self.room.out_paths().len());
+        for i in 0..n_paths {
             self.refresh(i, false, q);
-            let sig: Vec<f32> = buses.paths[i].0.iter().map(|v| *v as f32).collect();
-            let (l, r) = self.paths[i].conv.process(&sig);
-            for k in 0..n { lo[k] += l[k]; ro[k] += r[k] }
+            let bus = &self.room.out_paths()[i].0;
+            for k in 0..n { self.sig_f32[k] = bus[k] as f32 }
+            self.paths[i].conv.process_add_into(&self.sig_f32, out_l, out_r);
         }
-        // ── 模态 / 晚期（扩散场 HRIR）──
-        if let Some(m) = &buses.modal {
-            // ⛔⛔ `[S0-D 修，2026-12-14]` **不要**对模态路调用 `refresh(_, true, _)`。
-            //
-            // `refresh(is_aux=true)` 会按 `self.modal.world`（`[0,0,1]` = 头顶）去查 HRTF，
-            // 把 `new()` 里设好的**扩散场 HRIR**（`map.diffuse_hrir()`）覆盖成**定向点源** HRIR，
-            // 并且随头动旋转。
-            //
-            // 而房间模态是**驻波场**，没有单一到达方向 ⇒ 必须用扩散场 HRIR
-            // （本文件模块文档的表格也这么写："低频模态 → 扩散场 HRIR"）。
-            //
-            // `[当前状态]` 模态路已从生产断开（`EngineConfig.modal = None`，见 `rart-spatial`
-            // 的 S0-D 说明），所以这里不会被执行；保留修正是因为**将来**接 FEM 模态时要直接可用，
-            // 不能再把扩散场 HRIR 覆盖掉。
-            let sig: Vec<f32> = m.iter().map(|v| *v as f32).collect();
-            let (l, r) = self.modal.conv.process(&sig);
-            for k in 0..n { lo[k] += l[k]; ro[k] += r[k] }
+
+        // ── 模态（扩散场 HRIR，不随头动旋转）──
+        if let Some(m) = self.room.out_modal() {
+            for k in 0..n { self.sig_f32[k] = m[k] as f32 }
+            self.modal.conv.process_add_into(&self.sig_f32, out_l, out_r);
         }
-        if let Some(chans) = &buses.late {
-            // 扩散场：**每耳独立噪声**（`LateNoise` 每通道不同种子）。
-            // 相干度旋钮：把右通道混入一部分左通道 ⇒ `c=1` 退化成旧的单声道做法。
+
+        // ── 晚期（扩散场 HRIR，两耳正交 FDN + 相干度旋钮）──
+        if let Some(chans) = self.room.out_late() {
             let c = self.cfg.diffuse_coherence.clamp(0.0, 1.0);
             let s = (1.0f64 - c * c).max(0.0).sqrt();
-            let nl: Vec<f32> = chans[0].iter().map(|v| *v as f32).collect();
-            let nr: Vec<f32> = if chans.len() > 1 {
-                chans[1].iter().zip(chans[0].iter())
-                    .map(|(r, l)| (c * *l + s * *r) as f32).collect()
-            } else {
-                nl.clone()
-            };
-            let l = self.late_l.process(&nl);
-            let r = self.late_r.process(&nr);
-            for k in 0..n { lo[k] += l[k]; ro[k] += r[k] }
+            for k in 0..n {
+                let l0 = chans[0][k];
+                self.late_l_in[k] = l0 as f32;
+                self.late_r_in[k] = if chans.len() > 1 {
+                    (c * l0 + s * chans[1][k]) as f32
+                } else {
+                    l0 as f32
+                };
+            }
+            self.late_l.process_add_into(&self.late_l_in, out_l);
+            self.late_r.process_add_into(&self.late_r_in, out_r);
             let _ = &self.late_pose;
         }
         self.blocks += 1;
+    }
+
+    /// 处理一块：六路逐路总线 → 逐路 HRTF → 双耳求和（兼容旧接口，热路径请用 [`Self::process_into`]）。
+    pub fn process(&mut self, x: &[f32], q: Quat) -> (Vec<f32>, Vec<f32>) {
+        let n = self.cfg.block;
+        let mut lo = vec![0.0f32; n];
+        let mut ro = vec![0.0f32; n];
+        self.process_into(x, q, &mut lo, &mut ro);
         (lo, ro)
     }
 }

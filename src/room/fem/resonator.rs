@@ -134,12 +134,17 @@ impl ResonatorBank {
     /// 逐样本处理（`O(n_modes)` / 样本，模态彼此独立 ⇒ 可 SIMD）。
     pub fn process(&mut self, x: &[f64]) -> Vec<f64> {
         let mut out = vec![0.0; x.len()];
+        self.process_into(x, &mut out);
+        out
+    }
+
+    /// 零分配处理并写入 `out`。
+    pub fn process_into(&mut self, x: &[f64], out: &mut [f64]) {
         for (k, &xi) in x.iter().enumerate() {
             let mut acc = 0.0;
             for s in &mut self.sections { acc += s.tick(xi) }
             out[k] = acc;
         }
-        out
     }
 
     pub fn reset(&mut self) {

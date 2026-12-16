@@ -8,28 +8,17 @@
 //! ⚠️ 这里**不是**最快的实现：它只服务"块 128 / FFT 256"这种小尺寸。
 //! 真到要跑 4096 点或做 SIMD，再按 `sacore::render::fft` 的路子换（那里是同一套算法的 f64 版）。
 
-/// 原地 FFT（`n` 必须是 2 的幂）。`inverse=true` 时做逆变换并除以 `n`。
-pub fn fft(re: &mut [f32], im: &mut [f32], inverse: bool) {
+/// 原地 FFT（`n` 必须是 2 的幂），使用调用方预计算的 twiddle 表（零堆分配、零三角函数开销）。
+pub fn fft_with_twiddles(re: &mut [f32], im: &mut [f32], inverse: bool, twr: &[f32], twi: &[f32]) {
     let n = re.len();
     debug_assert!(n.is_power_of_two() && im.len() == n, "长度必须是 2 的幂");
-    // 位反转置换
+    debug_assert!(twr.len() >= (n / 2).max(1) && twi.len() >= (n / 2).max(1));
     let mut j = 0usize;
     for i in 1..n {
         let mut bit = n >> 1;
         while j & bit != 0 { j ^= bit; bit >>= 1 }
         j |= bit;
         if i < j { re.swap(i, j); im.swap(i, j) }
-    }
-    // ⚠️ `[踩过]` 不要用"逐级递推"的 twiddle（`cr,ci` 连乘）：
-    // 每级要连乘 `len/2` 次，f32 下会累积漂移（实测 n=256 时与朴素 DFT 差 2.1e−5）。
-    // 改成**一次性表**：f64 算 `exp(−2πik/n)`，取 `k·(n/len)` 索引 ⇒ 误差只剩一次 f32 舍入。
-    let half = n / 2;
-    let mut twr = vec![0.0f32; half.max(1)];
-    let mut twi = vec![0.0f32; half.max(1)];
-    for k in 0..half {
-        let ang = -2.0 * std::f64::consts::PI * k as f64 / n as f64;
-        twr[k] = ang.cos() as f32;
-        twi[k] = ang.sin() as f32;
     }
     let mut len = 2;
     while len <= n {
@@ -56,6 +45,40 @@ pub fn fft(re: &mut [f32], im: &mut [f32], inverse: bool) {
     if inverse {
         let s = 1.0 / n as f32;
         for k in 0..n { re[k] *= s; im[k] *= s }
+    }
+}
+
+/// 预计算 `n` 点 FFT 的 twiddle 表（供 [`fft_with_twiddles`] 复用）。
+pub fn build_twiddles(n: usize) -> (Vec<f32>, Vec<f32>) {
+    let half = (n / 2).max(1);
+    let mut twr = vec![0.0f32; half];
+    let mut twi = vec![0.0f32; half];
+    for k in 0..(n / 2) {
+        let ang = -2.0 * std::f64::consts::PI * k as f64 / n as f64;
+        twr[k] = ang.cos() as f32;
+        twi[k] = ang.sin() as f32;
+    }
+    (twr, twi)
+}
+
+/// 原地 FFT（`n` 必须是 2 的幂）。`inverse=true` 时做逆变换并除以 `n`。
+/// `n <= 4096` 时使用栈上 twiddle 缓冲，零堆分配。
+pub fn fft(re: &mut [f32], im: &mut [f32], inverse: bool) {
+    let n = re.len();
+    debug_assert!(n.is_power_of_two() && im.len() == n, "长度必须是 2 的幂");
+    let half = n / 2;
+    if half <= 2048 {
+        let mut twr = [0.0f32; 2048];
+        let mut twi = [0.0f32; 2048];
+        for k in 0..half {
+            let ang = -2.0 * std::f64::consts::PI * k as f64 / n as f64;
+            twr[k] = ang.cos() as f32;
+            twi[k] = ang.sin() as f32;
+        }
+        fft_with_twiddles(re, im, inverse, &twr[..half.max(1)], &twi[..half.max(1)]);
+    } else {
+        let (twr, twi) = build_twiddles(n);
+        fft_with_twiddles(re, im, inverse, &twr, &twi);
     }
 }
 
