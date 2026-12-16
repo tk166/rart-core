@@ -248,6 +248,7 @@ mod tests {
     ///
     /// 于是这条测试问的就是那句关键问题：**截断到 `f_last` 的模态和，在模态之间的频点上
     /// 到底对不对**（含"谷"）。
+    #[cfg(feature = "native-solvers")]
     #[test]
     fn resonator_bank_matches_harmonic_solve() {
         let c = 343.0;
@@ -335,6 +336,7 @@ mod tests {
     /// `(K − ω²M + jωC) p = f` 的逐点直接解，返回 `p(dst)`（`f = e_src`）。
     ///
     /// 展开成 2n×2n 实系统：`[[K−ω²M, −ωC], [ωC, K−ω²M]]·[Re p; Im p] = [e_src; 0]`。
+    #[cfg(feature = "native-solvers")]
     fn harmonic_solve(asm: &Assembled, ra: f64, rb: f64, f: f64, si: usize, di: usize) -> f64 {
         let n = asm.a.rows;
         let w = 2.0 * std::f64::consts::PI * f;
@@ -364,6 +366,7 @@ mod tests {
         (sol[di] * sol[di] + sol[di + n] * sol[di + n]).sqrt()
     }
 
+    #[cfg(feature = "native-solvers")]
     fn stats(v: &mut Vec<f64>) -> (f64, f64, f64) {
         if v.is_empty() { return (f64::NAN, f64::NAN, f64::NAN) }
         v.sort_by(|a, b| a.total_cmp(&b));
@@ -371,10 +374,12 @@ mod tests {
         (q(0.5), q(0.9), v[v.len() - 1])
     }
 
+    #[cfg(feature = "native-solvers")]
     fn fmt3(p: [f64; 3]) -> String {
         format!("({:.2},{:.2},{:.2})", p[0], p[1], p[2])
     }
 
+    #[cfg(feature = "native-solvers")]
     fn node_index(nodes: &[[f64; 3]], p: [f64; 3]) -> usize {
         let mut best = (f64::INFINITY, 0usize);
         for (i, q) in nodes.iter().enumerate() {

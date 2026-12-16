@@ -4,10 +4,12 @@
 
 pub mod absorption;
 pub mod transmission;
+#[cfg(feature = "room")]
 pub mod art;
 pub mod convention;
 pub mod crossover;
 pub mod fem;
 pub mod modart;
 pub mod phys;
+#[cfg(feature = "room")]
 pub mod prep;

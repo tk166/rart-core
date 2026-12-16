@@ -34,12 +34,17 @@
 //! ③ `× 4π`（把「和为 1」的探测器换成「和为 4π」的立体角）。
 //! 少任何一步，RAC 拿到的都是**量纲不对**的残差。
 
+#[cfg(feature = "native-solvers")]
 pub mod arpack;
+#[cfg(feature = "native-solvers")]
 pub mod dense;
+#[cfg(feature = "native-solvers")]
 pub mod poles;
 pub mod complex_poles;
+#[cfg(feature = "native-solvers")]
 pub mod eigenvector;
 pub mod residue;
+#[cfg(feature = "native-solvers")]
 pub mod sparselu;
 pub mod edc;
 pub mod estimator;
@@ -133,6 +138,7 @@ pub fn poles_t60(lambda_real: f64, energy_fs: f64) -> crate::Result<f64> {
     Ok(-6.0 / (a.log10() * energy_fs))
 }
 
+#[cfg(feature = "native-solvers")]
 impl PoleSet {
     /// 用**反迭代**重新计算所有特征向量（替换 ARPACK 的 `Z`）。
     ///

@@ -39,10 +39,13 @@
 pub mod damping;
 pub mod resonator;
 
+#[cfg(feature = "native-solvers")]
 use std::os::raw::{c_char, c_double, c_int, c_long, c_void};
+#[cfg(feature = "native-solvers")]
 use std::sync::Mutex;
 
 /// ARPACK 是非线程安全全局状态机（见 `modart::arpack` 的说明），这里共用一把锁。
+#[cfg(feature = "native-solvers")]
 static ARPACK_LOCK: Mutex<()> = Mutex::new(());
 
 // ─────────────────────────────────────────────────────────────
@@ -467,6 +470,7 @@ fn pin_node(a: &CsrF64, p: usize) -> CsrF64 {
 // SuperLU（f64 入口）
 // ─────────────────────────────────────────────────────────────
 
+#[cfg(feature = "native-solvers")]
 mod superlu_ffi {
     use super::*;
     extern "C" {
@@ -481,13 +485,16 @@ mod superlu_ffi {
 
 /// `A − σI` 的稀疏 LU（f64）。与 `modart::SparseLuSuper` 同一份 C shim，
 /// 只是不吃 f32 的 `Csr`（FEM 需要 f64：特征值判据是 0.5%）。
+#[cfg(feature = "native-solvers")]
 pub struct SuperLuF64 {
     handle: *mut c_void,
     n: usize,
 }
 
+#[cfg(feature = "native-solvers")]
 unsafe impl Send for SuperLuF64 {}
 
+#[cfg(feature = "native-solvers")]
 impl SuperLuF64 {
     pub fn new(a: &CsrF64, sigma: f64) -> Result<Self, String> {
         let n = a.rows;
@@ -518,6 +525,7 @@ impl SuperLuF64 {
     }
 }
 
+#[cfg(feature = "native-solvers")]
 impl Drop for SuperLuF64 {
     fn drop(&mut self) {
         if !self.handle.is_null() {
@@ -528,6 +536,7 @@ impl Drop for SuperLuF64 {
 }
 
 /// CSR → CSC 并扣 σ（缺失对角补 `−σ`）。
+#[cfg(feature = "native-solvers")]
 fn to_csc_shifted(a: &CsrF64, sigma: f64) -> (Vec<c_long>, Vec<c_long>, Vec<f64>) {
     let n = a.rows;
     let mut col_count = vec![0i64; n];
@@ -572,6 +581,7 @@ fn to_csc_shifted(a: &CsrF64, sigma: f64) -> (Vec<c_long>, Vec<c_long>, Vec<f64>
 // 对称 ARPACK（shift-invert）
 // ─────────────────────────────────────────────────────────────
 
+#[cfg(feature = "native-solvers")]
 #[allow(non_snake_case)]
 mod arpack_ffi {
     use super::*;
@@ -599,6 +609,7 @@ mod arpack_ffi {
 ///
 /// 用 shift-invert：`σ` 应取在**最低物理模态之下**（本例传负值），
 /// 于是 `A − σI` 正定、`1/(λ−σ)` 全正，`WHICH='LM'` 即"最小的 λ"。
+#[cfg(feature = "native-solvers")]
 pub fn smallest_eigenpairs(
     a: &CsrF64, sigma: f64, nev: usize, tol: f64,
 ) -> Result<(Vec<f64>, Vec<f64>), String> {
@@ -752,6 +763,7 @@ pub struct ModalBasis {
 /// 正确做法：**保留零模态**（`σ < 0` 时 `A − σI` 依然正定，分解没问题），
 /// 求完再按「与常数场的余弦 > 0.99」把 DC 模态识别掉——这个判据与 σ 无关，
 /// 也不会误杀任何真实模态（真实模态对常数场积分为 ~0）。
+#[cfg(feature = "native-solvers")]
 pub fn room_modes(
     mesh: &BrickMesh, c: f64, f_max: f64, count_estimate: usize, tol: f64,
 ) -> Result<ModalBasis, String> {
@@ -759,6 +771,7 @@ pub fn room_modes(
 }
 
 /// 同上，可关闭色散反演（`correct_dispersion = false` 时 `f == f_raw`）。
+#[cfg(feature = "native-solvers")]
 pub fn room_modes_opt(
     mesh: &BrickMesh, c: f64, f_max: f64, count_estimate: usize, tol: f64,
     correct_dispersion: bool,
@@ -767,6 +780,7 @@ pub fn room_modes_opt(
 }
 
 /// 同上，并给壁面**标注材质**（`ζ_n` 需要）。
+#[cfg(feature = "native-solvers")]
 pub fn room_modes_with_materials(
     mesh: &BrickMesh, c: f64, f_max: f64, count_estimate: usize, tol: f64,
     mat_of: Option<&dyn Fn([f64; 3]) -> u16>,
@@ -775,6 +789,7 @@ pub fn room_modes_with_materials(
 }
 
 /// 全参数版本（内部实现）。
+#[cfg(feature = "native-solvers")]
 pub fn room_modes_full(
     mesh: &BrickMesh, c: f64, f_max: f64, count_estimate: usize, tol: f64,
     mat_of: Option<&dyn Fn([f64; 3]) -> u16>, correct_dispersion: bool,
@@ -1020,7 +1035,7 @@ fn fibonacci_dirs(n: usize) -> Vec<[f64; 3]> {
     out
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "native-solvers"))]
 mod box_bench {
     use super::*;
 

@@ -47,7 +47,7 @@ pub mod pose;
 pub mod progress;
 #[cfg(feature = "render")]
 pub mod render;
-#[cfg(feature = "room")]
+#[cfg(any(feature = "acoustics", feature = "room"))]
 pub mod room;
 #[cfg(feature = "runtime")]
 pub mod runtime;
@@ -55,6 +55,7 @@ pub mod runtime;
 pub mod verify;
 
 /// 口径模式（ISO / raves）的单一真源。
+#[cfg(feature = "acoustics")]
 pub use room::convention::{Convention, T60Summary};
 
 // ── **长期**兼容层：老 crate 名 → 新模块 ──
@@ -78,8 +79,10 @@ pub use hrtf as sahrf;
 pub use pose as saheadpose;
 #[cfg(feature = "runtime")]
 pub use runtime as saruntime;
+#[cfg(feature = "acoustics")]
+pub use room::{absorption, crossover, fem, modart, phys};
 #[cfg(feature = "room")]
-pub use room::{absorption, art, crossover, fem, modart, phys, prep};
+pub use room::{art, prep};
 #[cfg(feature = "render")]
 pub use render::{diffraction, graph, late, spatial, split, stream};
 

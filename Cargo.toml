@@ -16,20 +16,23 @@ bundle = ["dep:serde", "dep:serde_json"]    # .sabundle 产物格式
 metrics = []    # ISO 3382-1 指标
 hrtf = []       # .sahrf 产物 + 方向插值 + 分数延迟
 pose = []       # 头追姿态
-verify = ["room"]  # 验证判据（要用 room 的 phys::air 与解析解对拍）
+# 原生 FFI 数值求解器（ARPACK / SuperLU / Accelerate Sparse / LAPACK）；
+# 未开启时 build.rs 直接返回，零 clang、零 xcrun、零 .dylib 链接。
+native-solvers = []
+# 纯 Rust 声学基础层（absorption / convention / crossover / phys / fem::resonator / modart::edc 等）
+acoustics = ["geom", "bundle"]
+verify = ["acoustics"]  # 验证判据（要用 phys::air 与解析解对拍）
 
 # ── 组合（依赖由下向上，单向）──
-# Baker 侧：ART / MoD-ART / FEM / 吸声 / 几何预处理
-room = ["geom", "bundle"]
-# 运行时侧：6 路引擎 / 双耳 / 晚期 / 衍射 / 分带
+# Baker 侧：ART / MoD-ART / FEM / 吸声 / 几何预处理 + 原生求解器（向后兼容）
+room = ["geom", "bundle", "acoustics", "native-solvers"]
+# 运行时侧：6 路引擎 / 双耳 / FDN 晚期 / 衍射 / 分带（纯 Rust，零 native-solvers 依赖！）
 # ⚠️ `metrics` 只为 `graph.rs` 的测试模块需要，代价为零（metrics 无外部依赖）。
-# ⚠️ `room` 是**真实依赖**（23 处）：运行时解读反射/吸声要用 `BandReflection` 等类型
-#    ⇒ 别指望"运行时不需要烘焙侧代码"。这是实测出来的边界，不是设计愿望。
-render = ["geom", "bundle", "hrtf", "pose", "metrics", "room"]
+render = ["geom", "bundle", "hrtf", "pose", "metrics", "acoustics"]
 # 位姿队列 + 固定延迟 + IR 阈值更新（不含音频设备：那是 rart-spatial 的事）
 runtime = ["hrtf", "pose"]
 
-# ── 全量（测试用这个）──
+# ── 全量（测试与 Baker 用这个）──
 full = ["room", "render", "runtime", "verify"]
 
 [dependencies]

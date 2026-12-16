@@ -30,7 +30,13 @@ use std::io::Write;
 
 fn main() {
     println!("cargo:rerun-if-changed=build.rs");
+    // `[PLAN22_6 Phase 2 / S1-A]` 仅在启用 `native-solvers` 时链接 Accelerate / ARPACK / SuperLU
+    // 并调用 xcrun/clang 编译 sparse_shim.c；运行时（rart-spatial）及纯 Rust 特征组合零原生依赖。
+    if std::env::var_os("CARGO_FEATURE_NATIVE_SOLVERS").is_none() {
+        return;
+    }
     println!("cargo:rerun-if-env-changed=ARPACK_LIB_DIR");
+    println!("cargo:rerun-if-env-changed=SUPERLU_LIB_DIR");
 
     // LAPACK + Sparse 都在 Accelerate 里
     println!("cargo:rustc-link-lib=framework=Accelerate");

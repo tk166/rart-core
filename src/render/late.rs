@@ -399,7 +399,7 @@ mod tests {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "native-solvers"))]
 mod two_path {
     use super::*;
     use crate::absorption::Absorber;
