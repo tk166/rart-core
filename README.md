@@ -78,3 +78,7 @@ cargo build --no-default-features          # 零依赖自检
 ## 置信度标记约定
 
 `[实测]` 本机跑出 · `[文献]` 原文 · `[推导]` 推理 · `[待验]` 未验
+
+## 许可证（License）
+
+本项目采用 **GNU General Public License v3.0 or later (`GPL-3.0-or-later`)** 强传染性开源协议发布，详见 [LICENSE](LICENSE)。任何分发或基于本项目的衍生作品均须遵循 GPL-3.0 条款公开相应源代码。
