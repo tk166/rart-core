@@ -1,84 +1,66 @@
 # rart-core
 
-> 📄 **文档不放在本仓**：架构、验收标准、排查记录统一在
-> `/Users/tkalpha/prj/261204-space-audio/doc/`（demo 工程）。
-> 本仓只放干净的代码；临时产物/数据集在 `/Users/tkalpha/prj/261208-sa-temp/`。
+[![License: GPL v3](https://img.shields.io/badge/License-GPLv3-blue.svg)](LICENSE)
 
-**RART Core** —— 空间音频核心算法库。RART Baker 与 RART Spatial Audio 共同引入的唯一底层库。
+**RART Core** is the shared Rust acoustics and spatial-audio DSP engine powering the RART ecosystem:
+- **[rart-baker](https://github.com/tk166/rart-baker)** — offline room acoustics baking & verification CLI/library
+- **[rart-spatial-renderer](https://github.com/tk166/rart-spatial-renderer)** — real-time binaural renderer & head-tracking host
 
-> 架构定稿见 [`doc/PLAN21_全链路架构_RART_Core_Baker_SpatialAudio.md`](doc/PLAN21_全链路架构_RART_Core_Baker_SpatialAudio.md)。
-> 合并过程与验收见 [`doc/MIGRATION_20261211.md`](doc/MIGRATION_20261211.md)。
+`rart-core` is strictly algorithmic: no GUI, no audio device drivers, and unidirectional dependency boundaries (`rart-baker → rart-core ← rart-spatial-renderer`).
 
-## 边界（PLAN21 §0）
+## What It Includes
 
-**Core 只出数、不出设备**：没有 UI、没有音频设备、没有文件系统假设（产物读写除外）。
-依赖**单向**：`rart-baker → core ← rart-spatial`。
-
-| 谁 | 用 core 的哪些部分 |
-|---|---|
-| RART Baker | `geom` / `room` / `bundle` / `metrics` |
-| RART Spatial Audio | `bundle` / `render` / `hrtf` / `pose` / `runtime` |
-
-## 模块
-
-| 模块 | 内容 |
-|---|---|
-| `geom` | OBJ 读写 / CSG 去重 / 体素腔体提取 / 早期镜像 / 边提取 / BVH |
-| `room` | ART 形状因子 / MoD-ART 模态分解 / FEM / 吸声 / 分带 / 几何预处理（`prep`） |
-| `render` | 6 路引擎 / 双耳卷积 / 晚期尾 / 衍射 / 分带流式（`graph` = 旧 `sacore::render`） |
-| `hrtf` | HRTF 产物 `.sahrf`、方向 k-NN 插值、窗函数 sinc 分数延迟 |
-| `pose` | 头追：帧契约 / 融合 / yaw 重锚 / 漏积分平移 / 验收分析 |
-| `runtime` | 位姿队列 + 固定延迟 + IR 阈值更新 |
-| `bundle` | 产物格式 `.sabundle`（Baker 与运行时之间**唯一**契约）|
-| `metrics` | ISO 3382-1：EDT / T20 / T30 / C50 / C80 / D50 / ts / G / IACC |
-| `verify` | 验证判据：散射指纹、与解析解对拍 |
-
-**双轨命名（长期保留）**：老 crate 名（`sacore` / `sageo` / `sabundle` / `sahrf` /
-`saheadpose` / `saruntime`）与老模块名（`art` / `modart` / `absorption` / `late` / `stream` …）
-在 crate 根**永久可用**——目的是让存量代码（如 2k 行的烘焙 CLI）零成本复用。
-
-⚠️ 代价：别名让依赖边不可见（可绕过 `room::` / `render::` 全路径）。**新代码请用全路径。**
-
-## Features（按 `PLAN21 §1.2` 切分）
-
-| feature | 拉什么 | 给谁 |
+| Module | Feature Gate | Capabilities |
 |---|---|---|
-| *(空)* | **零外部依赖**（`cargo tree --no-default-features` 只有自己）| 只需要 `Error`/`Result` |
-| `bundle` | serde + serde_json | 读写 `.sabundle` |
-| `geom` | geo（布尔运算 + earcut）| 几何前端 |
-| `metrics` | — | ISO 3382-1 |
-| `hrtf` / `pose` | — | HRTF / 头追 |
-| `room` | geom + bundle | **Baker**：ART / MoD-ART / FEM / 吸声 |
-| `render` | geom + bundle + hrtf + pose + **room** | **Spatial Audio**：6 路引擎 |
-| `runtime` | hrtf + pose | 位姿队列 + IR 阈值更新 |
-| `verify` | room | 与解析解对拍 |
-| `full` | 以上全部 | 测试 |
-| **default** | geom + bundle + metrics | 轻量（能读产物 + 算指标）|
+| `geom` | `geom` | OBJ loader, CSG deduplication, voxel cavity extraction, 1st/multi-order image-source early reflections, diffraction edge extraction, BVH ray tracing |
+| `room` | `room` | Topological per-component inward-normal validation (ray-parity nesting), Acoustic Radiance Transfer (ART) form-factor integration, MoD-ART modal decomposition & EDC T30/T20 fitting, ISO 9613-1 air absorption, low-frequency FEM pressure modes (`fem_modes`), material absorption & scattering |
+| `render` | `render` | Pure-Rust 6-path streaming acoustic engine (`StreamEngine`), binaural spatializer (`SpatialRenderer`), 16-ch orthogonal FDN late reverberation (`FdnLate` + `conserve_first_order`), LR-4 / Butterworth crossover filtering, UTD/BTM single & 3D double diffraction, directional source patterns |
+| `hrtf` | `hrtf` | `.sahrf` HRTF container, spherical grid O(1) LUT k-NN interpolation, windowed-sinc fractional delay, automatic multi-rate HRTF resampling, zero-allocation partitioned convolution with clickless crossfade |
+| `pose` | `pose` | 6-DoF/3-DoF head-tracking frame codec (`saheadpose` v3), Madgwick/complementary `Fusion` with soft gyro-rate gating, single-channel `YawAnchor` smooth recentering, drift & mode telemetry |
+| `runtime` | `runtime` | Lock-free SPSC pose queue, fixed-buffer delay & slew-rate limiting, threshold-based HRIR update scheduling |
+| `bundle` | `bundle` | Portable `.sabundle` v1.1 contract between Baker and Renderer (geometry, materials, poles/EDC, optional `kernels` & `fem_modes.bin`, canonical `Geometry::geom_hash`) |
+| `metrics` | `metrics` | ISO 3382-1 room acoustic metrics: EDT, T20, T30, C50, C80, D50, Ts, G, IACC |
+| `verify` | `verify` | Analytic Sabine/Eyring benchmarks and scattering verification helpers |
 
-⚠️ `render` **依赖 `room`**（23 处，`BandReflection` 等类型）——运行时解读反射要用烘焙侧的吸声模型。
-这是实测出来的边界，不是设计愿望。
+### Compile-Time Feature Isolation
 
-## 构建
+| Feature | External Crates | Native FFI | Target Consumer |
+|---|---|---|---|
+| `--no-default-features` | None | None | Minimal `Error` / `Result` |
+| `default` (`geom`, `bundle`, `metrics`) | `geo`, `serde`, `serde_json` | None | Bundle inspection & ISO 3382-1 metrics |
+| `render`, `hrtf`, `pose`, `runtime` | `geo`, `serde`, `serde_json` | **None (100% pure Rust)** | `rart-spatial-renderer` |
+| `room` (includes `native-solvers`) | `geo`, `serde`, `serde_json` | ARPACK / SuperLU / Accelerate | `rart-baker` |
+| `full` | All above | Optional native solvers | Full test suite & `rart-eval` |
 
-```bash
-cargo test --all-features --no-fail-fast   # 273 个用例（默认特征只跑 33 个）
-cargo build --no-default-features          # 零依赖自检
+## How to Use
+
+### Add as a Cargo Dependency
+
+```toml
+# For real-time rendering (pure Rust, zero native FFI)
+rart-core = { path = "../rart-core", default-features = false, features = ["render", "hrtf", "pose", "runtime"] }
+
+# For offline room baking (ART / MoD-ART / FEM)
+rart-core = { path = "../rart-core", default-features = false, features = ["room", "metrics"] }
 ```
 
-⚠️ **macOS 专属依赖**：`build.rs` 链接 Accelerate（系统自带），并从 `tools/` 取三个自编库：
+### Build & Test
 
-| 库 | 路径 | 缺了会怎样 |
-|---|---|---|
-| `arpack_bundle` | `tools/arpack/dist/` | ARPACK 稀疏特征求解不可用（打了 warning，部分测试挂）|
-| `superlu` | `tools/superlu/dist/` | SuperLU 后端不可用（默认走 Apple 稀疏 LU）|
-| （加速框架）| 系统 | — |
+```bash
+# Verify zero-dependency minimal build
+cargo build --no-default-features
 
-`src/shim/sparse_shim.c` 由 `build.rs` 用 clang 现场编译（Apple Sparse 结构体布局也从 SDK 头文件**自动探测**，不手抄）。
+# Run pure-Rust renderer / HRTF / pose / runtime tests (no native FFI required)
+cargo test --no-default-features --features "render,hrtf,pose,runtime" --lib
 
-## 置信度标记约定
+# Run full test suite (300+ unit & integration tests, requires native solvers on macOS)
+cargo test --features full --lib
+```
 
-`[实测]` 本机跑出 · `[文献]` 原文 · `[推导]` 推理 · `[待验]` 未验
+### Native Solvers Note (macOS, `native-solvers` feature only)
 
-## 许可证（License）
+When `room` / `native-solvers` is enabled, `build.rs` links macOS `Accelerate` (auto-probed from the SDK headers via `src/shim/sparse_shim.c`) and optional bundled libraries in `tools/arpack/dist` and `tools/superlu/dist`. Without `native-solvers`, `build.rs` exits immediately with zero C/Fortran toolchain requirements.
 
-本项目采用 **GNU General Public License v3.0 or later (`GPL-3.0-or-later`)** 强传染性开源协议发布，详见 [LICENSE](LICENSE)。任何分发或基于本项目的衍生作品均须遵循 GPL-3.0 条款公开相应源代码。
+## License
+
+Licensed under the **GNU General Public License v3.0 or later (`GPL-3.0-or-later`)**. See [LICENSE](LICENSE) for the full text. Any distribution or derivative work must be released under the terms of GPL-3.0.
