@@ -20,20 +20,9 @@ fn tri_mesh() -> MeshData {
     m
 }
 
-#[test]
-fn closed_form_fermat_matches_ternary_search() {
-    // 用真实几何：RS6 的墙 + 箱子，棱多且长度差异大
-    let path = match std::env::var("RART_DATA_DIR") {
-        Ok(d) => std::path::PathBuf::from(d),
-        Err(_) => std::path::PathBuf::from("/Users/tkalpha/prj/261208-sa-temp"),
-    }.join("geo/rs6/mesh_real.obj");
-    if !path.exists() {
-        eprintln!("⚠️ 跳过：{} 不存在（可用 RART_DATA_DIR 指定）", path.display());
-        return;
-    }
-    let m = rart_core::geom::obj::load_obj(&path).unwrap();
-    let ed = edges::extract_edges(&m, 20.0);
-    assert!(ed.len() > 100, "棱太少（{}），判据没有说服力", ed.len());
+fn check_fermat_on_mesh(m: &MeshData) {
+    let ed = edges::extract_edges(m, 20.0);
+    assert!(!ed.is_empty(), "网格没有可测棱");
     let cases = [
         ([2.487, 2.985, 0.176], [8.512, 2.985, 0.006]),
         ([1.0, 0.5, 1.2], [7.0, 3.5, 1.0]),
@@ -59,7 +48,6 @@ fn closed_form_fermat_matches_ternary_search() {
                 let v = f(t);
                 if v < vbest { vbest = v; tbest = t }
             }
-            // 在最优格点附近 ±2 格内做黄金分割
             let lo = (tbest - 2.0 * e.length / n as f64).max(0.0);
             let hi = (tbest + 2.0 * e.length / n as f64).min(e.length);
             let (mut a, mut b) = (lo, hi);
@@ -70,11 +58,8 @@ fn closed_form_fermat_matches_ternary_search() {
                 if f(c) < f(d) { b = d } else { a = c }
             }
             let v_gold = f(0.5 * (a + b)).min(vbest);
-            let x = {
-                let u = [q[0] - e.a[0], q[1] - e.a[1], q[2] - e.a[2]];
-                let t = u[0] * e.dir[0] + u[1] * e.dir[1] + u[2] * e.dir[2];
-                t
-            };
+            let u = [q[0] - e.a[0], q[1] - e.a[1], q[2] - e.a[2]];
+            let x = u[0] * e.dir[0] + u[1] * e.dir[1] + u[2] * e.dir[2];
             assert!((x - x.clamp(0.0, e.length)).abs() < 1e-12, "闭式解的参数越界");
             let v_closed = f(x.clamp(0.0, e.length));
             let scale = v_gold.max(1e-9);
@@ -90,18 +75,38 @@ fn closed_form_fermat_matches_ternary_search() {
 }
 
 #[test]
+fn closed_form_fermat_matches_golden_on_synthetic_mesh() {
+    check_fermat_on_mesh(&tri_mesh());
+}
+
+#[test]
+#[ignore = "需要外部数据集 geo/rs6/mesh_real.obj（设置 RART_DATA_DIR）"]
+fn closed_form_fermat_matches_ternary_search() {
+    // 用真实几何：RS6 的墙 + 箱子，棱多且长度差异大
+    let path = match std::env::var("RART_DATA_DIR") {
+        Ok(d) => std::path::PathBuf::from(d),
+        Err(_) => std::path::PathBuf::from("/Users/tkalpha/prj/261208-sa-temp"),
+    }.join("geo/rs6/mesh_real.obj");
+    assert!(path.exists(), "缺少外部测试数据 {}（可用 RART_DATA_DIR 指定）", path.display());
+    let m = rart_core::geom::obj::load_obj(&path).unwrap();
+    let ed = edges::extract_edges(&m, 20.0);
+    assert!(ed.len() > 100, "棱太少（{}），判据没有说服力", ed.len());
+    check_fermat_on_mesh(&m);
+}
+
+#[test]
 fn junction_candidates_are_superset_of_bruteforce() {
     check_superset_on(tri_mesh());
-    // ⚠️ 小网格（4 三角）证明不了剪枝正确性——必须在**真实几何**上再跑一遍
+}
+
+#[test]
+#[ignore = "需要外部数据集 geo/rs6/mesh_real.obj（设置 RART_DATA_DIR）"]
+fn junction_candidates_are_superset_of_bruteforce_rs6() {
     let real = match std::env::var("RART_DATA_DIR") {
         Ok(d) => std::path::PathBuf::from(d),
         Err(_) => std::path::PathBuf::from("/Users/tkalpha/prj/261208-sa-temp"),
     }.join("geo/rs6/mesh_real.obj");
-    if !real.exists() {
-        eprintln!("⚠️ 跳过（真实网格）：{} 不存在", real.display());
-        check_superset_on(tri_mesh());
-        return;
-    }
+    assert!(real.exists(), "缺少外部测试数据 {}（可用 RART_DATA_DIR 指定）", real.display());
     let real = rart_core::geom::obj::load_obj(&real).unwrap();
     check_superset_on(real);
 }

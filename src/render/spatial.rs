@@ -50,6 +50,7 @@ struct Path {
     /// 上次换 IR 的姿态
     pose: Option<Quat>,
     /// 最近一次的耳间能量比（诊断）
+    #[allow(dead_code)]
     pub last_gain: (f64, f64),
 }
 
@@ -280,9 +281,7 @@ pub fn interaural_coherence(l: &[f32], r: &[f32]) -> f64 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::absorption::{Absorber, N_BANDS};
-    use crate::late::{LateField, LateTail};
-    use crate::render::{LateTransition, Tap};
+    use crate::render::Tap;
     use crate::hrtf::conv::BinauralConvolver;
 
     const FS: f64 = 48000.0;
@@ -325,10 +324,9 @@ mod tests {
     fn run_blocks(mut f: impl FnMut(&[f32]) -> (Vec<f32>, Vec<f32>), x: &[f32], block: usize)
         -> (Vec<f32>, Vec<f32>)
     {
-        let mut n = ((x.len() / block) * block).max(block);
+        let n = ((x.len() / block) * block).max(block);
         let mut xx = x.to_vec();
         xx.resize(n, 0.0);
-        n = xx.len();
         let (mut l, mut r) = (Vec::new(), Vec::new());
         for ch in xx.chunks(block) {
             let (a, b) = f(ch);
@@ -337,25 +335,39 @@ mod tests {
         (l, r)
     }
 
-    /// **判据 1**：单路的方向必须正确——声源在左则左耳强；头向左转 90° 后应翻到右耳。
+    /// **判据 1**：单路的方向与真实头转必须一致：
+    /// - 声源在正前方 `[1, 0, 0]`：头 0° 时左右耳均衡；头向左转 +90° 后声源落入右耳（`r > 1.5*l`）；
+    ///   头向右转 -90° 后声源落入左耳（`l > 1.5*r`）；
+    /// - 声源在世界左侧 `[0, 1, 0]`：头 0° 时左耳强（`l > 1.5*r`）；头转身 180° 后右耳强（`r > 1.5*l`）。
     #[test]
     fn single_path_direction_and_head_turn() {
         let m = map();
-        // 世界方向：az=+90° ⇒ 左（Y 轴朝左）
-        let cfg = one_tap_cfg([0.0, 1.0, 0.0]);
         let x = sine(128 * 40);
-        let render = |yaw: f64| -> (f64, f64) {
-            let mut sp = SpatialRenderer::new(&m, cfg.clone(), SpatialConfig { block: 128, ..Default::default() });
+        let render = |dir: [f64; 3], yaw: f64| -> (f64, f64) {
+            let mut sp = SpatialRenderer::new(
+                &m,
+                one_tap_cfg(dir),
+                SpatialConfig { block: 128, ..Default::default() },
+            );
             let q = Quat::from_ypr_deg(yaw, 0.0, 0.0);
             let (l, r) = run_blocks(|b| sp.process(b, q), &x, 128);
-            (l.iter().map(|v| (v * v) as f64).sum(), r.iter().map(|v| (v * v) as f64).sum())
+            (
+                l.iter().map(|v| (*v as f64) * (*v as f64)).sum(),
+                r.iter().map(|v| (*v as f64) * (*v as f64)).sum(),
+            )
         };
-        let (l0, r0) = render(0.0);
-        let (l90, r90) = render(90.0);
-        println!("头 0°：左 {:.1} / 右 {:.1} dB", 10.0 * l0.log10(), 10.0 * r0.log10());
-        println!("头 +90°（头向左转）：左 {:.1} / 右 {:.1} dB", 10.0 * l90.log10(), 10.0 * r90.log10());
-        assert!(l0 > r0, "声源在世界左侧，头没转时左耳应更强");
-        assert!(r90 > l90, "头向左转 90° 后，声源在头部右侧，右耳应更强");
+        let (fl0, fr0) = render([1.0, 0.0, 0.0], 0.0);
+        let (fl_p90, fr_p90) = render([1.0, 0.0, 0.0], 90.0);
+        let (fl_m90, fr_m90) = render([1.0, 0.0, 0.0], -90.0);
+        let front_diff_db = (10.0 * (fl0 / fr0.max(1e-30)).log10()).abs();
+        assert!(front_diff_db < 2.0, "正前声源 0° 应左右均衡，实得 Δ={front_diff_db:.2} dB");
+        assert!(fr_p90 > fl_p90 * 1.5, "头向左转 +90° 后正前声源应落入右耳：L={fl_p90:.3e} R={fr_p90:.3e}");
+        assert!(fl_m90 > fr_m90 * 1.5, "头向右转 -90° 后正前声源应落入左耳：L={fl_m90:.3e} R={fr_m90:.3e}");
+
+        let (ll0, lr0) = render([0.0, 1.0, 0.0], 0.0);
+        let (ll180, lr180) = render([0.0, 1.0, 0.0], 180.0);
+        assert!(ll0 > lr0 * 1.5, "声源在世界左侧，头 0° 时左耳应显著更强：L={ll0:.3e} R={lr0:.3e}");
+        assert!(lr180 > ll180 * 1.5, "头转身 180° 后世界左侧声源应翻至右耳：L={ll180:.3e} R={lr180:.3e}");
     }
 
     /// **判据 2（核心）**：逐路空间化必须**降低耳间相干性**（这是它的意义）。

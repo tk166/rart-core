@@ -104,8 +104,6 @@ impl BrickMesh {
         self.active.iter().filter(|&&a| a).count() as f64 * self.h[0] * self.h[1] * self.h[2]
     }
 
-    fn node_stride(&self) -> usize { (self.dims[0] + 1) * (self.dims[1] + 1) }
-
     fn dense_node(&self, i: usize, j: usize, k: usize) -> usize {
         i + (self.dims[0] + 1) * (j + (self.dims[1] + 1) * k)
     }
@@ -646,7 +644,6 @@ pub fn smallest_eigenpairs(
     iparam[2] = 1000;
     iparam[3] = 1;
     iparam[6] = 3; // MODE=3：shift-invert
-    let mut nev_found: c_int = 0;
     let mut iters = 0;
 
     let _guard = crate::room::modart::arpack::ARPACK_LOCK.lock().map_err(|_| "ARPACK 锁中毒")?;
@@ -681,7 +678,7 @@ pub fn smallest_eigenpairs(
         }
     }
     if info < 0 { return Err(format!("dsaupd 失败 info={info}")) }
-    nev_found = iparam[4] as c_int; // nconv
+    let nev_found = iparam[4] as c_int; // nconv
     if nev_found == 0 { return Err("ARPACK 未收敛出任何特征对（加迭代次数或放大 ncv）".into()) }
     let nev_use = nev_found.min(nev_i);
 
@@ -799,7 +796,6 @@ pub fn room_modes_full(
     mat_of: Option<&dyn Fn([f64; 3]) -> u16>, correct_dispersion: bool,
 ) -> Result<ModalBasis, String> {
     let asm = assemble_typed(mesh, c, false, mat_of);
-    let disp = if correct_dispersion { DispersionMap::from_assembled(mesh, &asm) } else { None };
     let disp = if correct_dispersion { DispersionMap::from_assembled(mesh, &asm) } else { None };
     // σ 取在最低物理模态之下（负值 ⇒ A−σI 正定）
     let sigma = -(2.0 * std::f64::consts::PI * 0.5).powi(2);
@@ -959,7 +955,6 @@ impl DispersionMap {
     /// "完整" = 26 个邻都在（面/棱/角）。边界节点被截断，符号会失配。
     pub fn from_assembled(mesh: &BrickMesh, asm: &Assembled) -> Option<Self> {
         let (map, nodes) = mesh.compress_nodes();
-        let h = mesh.h[0].max(mesh.h[1]).max(mesh.h[2]);
         let mut center = None;
         'outer: for k in 1..mesh.dims[2].saturating_sub(1) {
             for j in 1..mesh.dims[1].saturating_sub(1) {

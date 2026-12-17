@@ -9,6 +9,7 @@ pub mod art;
 pub mod convention;
 pub mod crossover;
 pub mod fem;
+pub mod late_summary;
 pub mod modart;
 pub mod phys;
 #[cfg(feature = "room")]

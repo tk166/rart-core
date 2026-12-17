@@ -35,7 +35,9 @@ use crate::render::split::{Biquad2, Lr4, Lr4Split};
 /// band_i    = LP(e_i)·node[i] · AP(e_{i+1})…AP(e_4)     (i<5),  band_5 = node[5]
 /// ```
 pub struct StreamSplit {
+    #[allow(dead_code)]
     fs: f64,
+    #[allow(dead_code)]
     edges: [f64; 5],
     /// 节点链的 5 个 HP
     hp: [Lr4; 5],

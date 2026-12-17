@@ -203,6 +203,7 @@ fn ray_tri(o: [f64; 3], d: [f64; 3], tri: [[f64; 3]; 3], tmin: f64) -> Option<f6
     if t > tmin { Some(t) } else { None }
 }
 
+#[cfg(test)]
 fn tri_array(m: &MeshData) -> Vec<[[f64; 3]; 3]> {
     (0..m.num_triangles()).map(|t| m.tri(t)).collect()
 }

@@ -204,6 +204,7 @@ pub fn mnorm(basis: &ModalBasis, mode: &Mode) -> f64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(feature = "native-solvers")]
     use crate::fem::*;
 
     /// 单个二阶节：`response()` 必须与 `tick()` 跑出来的冲激响应一致。
@@ -325,7 +326,7 @@ mod tests {
         }
         // 判据：阶数够时，逐频点（含模态之间的谷）都应在 1.5 dB 内
         // 判据：① 无系统偏差（中位 |·|<1 dB）② 1/3 倍频程能量误差 p90 <1.5 dB
-        let (nev, bmed, bp90, bmx, smed) = *rows.last().unwrap();
+        let (nev, _bmed, bp90, bmx, smed) = *rows.last().unwrap();
         assert!(smed.abs() < 1.0, "nev={nev} 有系统偏差 {smed:+.2} dB");
         assert!(bp90.abs() < 1.5, "nev={nev} 1/3 倍频程 p90 {bp90:+.2} dB 过大");
         assert!(bmx.abs() < 3.0, "nev={nev} 1/3 倍频程极值 {bmx:+.2} dB 过大");

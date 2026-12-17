@@ -69,10 +69,10 @@ fn ssm() -> Csr {
 fn every_pole_exists_in_scipy_reference() {
     let ssm = ssm();
     let ref_path = "/tmp/scipy_poles.txt";
-    if !std::path::Path::new(ref_path).exists() {
-        eprintln!("跳过：需要 {ref_path}（由 scipy `eigs(A,k=40,sigma=1.0)` 生成）");
-        return;
-    }
+    assert!(
+        std::path::Path::new(ref_path).exists(),
+        "缺少 {ref_path}（由 scipy `eigs(A,k=40,sigma=1.0)` 生成）"
+    );
     let want: Vec<(f64, f64)> = std::fs::read_to_string(ref_path).unwrap()
         .lines().filter(|l| !l.trim().is_empty())
         .filter_map(|l| {

@@ -12,8 +12,6 @@
 //! （T60 由吸声 + 几何决定），它对采样噪声不敏感。
 //! ⇒ 极点吻合才算"自研 ART 真的对"。
 
-use std::path::Path;
-
 mod common;
 
 /// fixture 相对路径（S0-A：不再写死 `/tmp`）。

@@ -19,7 +19,7 @@
 //! | D2 | 缝隙极大（`h → ∞`）时退化为单棱刀口 | 与单棱 `WedgeGeom` 差 ≤1 dB |
 //! | D3 | 相位：直射 + 双重 UTD 的**相干**叠加不得出现非物理的抵消（`|总场| > 0.05·自由场`）| — |
 
-use rart_core::render::diffraction::{fresnel_s_c, WedgeGeom};
+use rart_core::render::diffraction::WedgeGeom;
 use std::f64::consts::PI;
 
 const C: f64 = 343.0;
@@ -132,12 +132,11 @@ fn measure_double_utd_scale() {
     println!("\n=== 相对定标：双重 UTD vs 单棱 UTD（缝 h={h}）");
     for f in [1000.0f64, 2000.0] {
         let k = 2.0 * PI * f / C;
-        let ff = free_field(s, r, f);
         let dk = kirchhoff_slit(h, s, r, f, 6.0, 120, 60);
         let kk = mag(dk);
-        let (du_r, du_i, L) = double_utd(h, s, r, f, 1.0);
+        let (du_r, du_i, total_len) = double_utd(h, s, r, f, 1.0);
         let raw = mag((du_r, du_i));
-        let raw_over_l = raw / L;
+        let raw_over_l = raw / total_len;
         let single = single_utd_over_free(h, s, r, f);
         println!("  f={f:.0}  Kirchhoff 修正场 {kk:.4e} | 未定标 |D1·D2| = {raw:.4e}，/L = {raw_over_l:.4e}");
         println!("           单棱 |D| = {single:.4e}  ⇒ 需要的倍率 = 修正场/(|D1·D2|/L) = {:.4e}",
@@ -164,8 +163,8 @@ fn double_utd_matches_slit_oracle() {
         let dk = kirchhoff_slit(h, s, r, f, 6.0, 120, 60);
         let tot_k = mag((ff.0 + dk.0, ff.1 + dk.1));
         // 双重 UTD：用"总路径几何扩散 1/L"定标（与单棱同口径）
-        let (du_r, du_i, L) = double_utd(h, s, r, f, 1.0);
-        let du = (du_r / L, du_i / L);
+        let (du_r, du_i, total_len) = double_utd(h, s, r, f, 1.0);
+        let du = (du_r / total_len, du_i / total_len);
         let tot_d = mag((ff.0 + du.0, ff.1 + du.1));
         let fref = mag(ff);
         println!("{:>6.0} {:>14.4e} {:>14.4e} {:>14.4e} {:>10.2}",

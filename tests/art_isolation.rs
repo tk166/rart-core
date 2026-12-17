@@ -16,8 +16,6 @@
 //! 必须复现出 raves 的 T60。若复现成功 ⇒ 我的 SSM/极点没问题，
 //! 49% 全归因于 ART 的 3% 采样偏差。
 
-use std::path::Path;
-
 mod common;
 
 /// fixture 相对路径（S0-A：不再写死 `/tmp`）。

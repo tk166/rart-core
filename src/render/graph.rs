@@ -791,8 +791,6 @@ impl Engine {
 #[cfg(test)]
 mod engine_tests {
     use super::*;
-    use crate::late::{LateField, LateTail};
-    use crate::absorption::Absorber;
 
     fn cfg_one_tap(delay: f64) -> EngineConfig {
         let mut refl = [0.0f64; 6];
@@ -842,8 +840,6 @@ mod engine_tests {
     fn path_energy_matches_gain_sum() {
         let fs = 48000.0;
         let c = cfg_one_tap(0.01);
-        let direct_gain: f64 = c.direct.gain.iter().map(|g| g * g).sum();
-        let tap_gain: f64 = c.early[0].gain.iter().map(|g| g * g).sum();
         let mut eng = Engine::new(fs, 4096, c);
         // 单位方差白噪声
         let mut rng = 0xDEAD_BEEFu64;
@@ -877,7 +873,6 @@ mod engine_tests {
 mod three_paths {
     use super::*;
     use crate::absorption::{Absorber, N_BANDS};
-    use crate::fem::resonator::ResonatorBank;
     use crate::late::{LateField, LateTail};
     use crate::geom::early::{first_order, plane_groups, EarlyOpts};
     use crate::geom::obj::MeshData;
@@ -989,8 +984,7 @@ mod three_paths {
 mod crossover_e2e {
     use super::*;
     use crate::absorption::{Absorber, N_BANDS};
-    use crate::late::{LateField, LateTail};
-    use crate::metrics;
+    use crate::late::LateField;
     use crate::geom::early::{first_order, plane_groups, EarlyOpts};
     use crate::geom::obj::MeshData;
 
@@ -1093,6 +1087,7 @@ mod crossover_e2e {
         }
     }
 
+    #[allow(dead_code)]
     fn render_with(cfg: EngineConfig, n: usize, mode: crate::render::split::SplitMode) -> Vec<f64> {
         let mut eng = Engine::with_split(48000.0, 4096, cfg, mode);
         let mut x = vec![0.0f64; n];

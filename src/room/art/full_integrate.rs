@@ -98,7 +98,7 @@ fn closest_hit(mesh: &Mesh, origin: [f32; 3], dir: [f32; 3], from_tri: usize,
 pub fn integrate_raw(
     mesh: &Mesh, points_per_sqm: f64, rays_per_hemisphere: usize,
 ) -> Result<RawAccum> {
-    integrate_raw_with(SamplerStyle::from_env(), mesh, points_per_sqm, rays_per_hemisphere)
+    integrate_raw_with(SamplerStyle::Raves, mesh, points_per_sqm, rays_per_hemisphere)
 }
 
 /// 指定采样策略的完整积分。
@@ -261,7 +261,7 @@ pub fn integrate_full(
     points_per_sqm: f64, rays_per_hemisphere: usize,
     humidity: f64, temperature: f64, pressure: f64,
 ) -> Result<super::kernel::ArtModel> {
-    integrate_full_with(SamplerStyle::from_env(), mesh, materials,
+    integrate_full_with(SamplerStyle::Raves, mesh, materials,
                         points_per_sqm, rays_per_hemisphere, humidity, temperature, pressure)
 }
 

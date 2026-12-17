@@ -267,6 +267,7 @@ mod tests {
     /// —— 因为薄壁的直线段 `A→B` 会穿过 A 自己的材料（`EVAL15 §12.1` 的说明）。
     /// ⇒ 这个算例钉住的是"距离与角度是几何算出来的"，不是"这一对能用"。
     #[test]
+    #[ignore = "需要外部数据集 geo/slit2d/stagger.obj（设置 RART_DATA_DIR）"]
     fn staggered_walls_angles() {
         let m = crate::geom::obj::load_obj(&crate::data_path!("geo/slit2d/stagger.obj")).unwrap();
         let ed = crate::geom::edges::extract_edges(&m, 20.0);
@@ -309,6 +310,7 @@ mod tests {
     /// 所有平行棱对都必须 `valid`（薄壁时直线段不会被自己的材料挡住），
     /// 且四个角都落在自由扇区 `[0, θ_w]` 内（薄屏 `θ_w = 2π`）。
     #[test]
+    #[ignore = "需要外部数据集 geo/slit2d/sheets.obj（设置 RART_DATA_DIR）"]
     fn zero_thickness_sheets_are_valid() {
         let m = crate::geom::obj::load_obj(&crate::data_path!("geo/slit2d/sheets.obj")).unwrap();
         let ed = crate::geom::edges::extract_edges(&m, 20.0);

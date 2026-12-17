@@ -87,12 +87,10 @@ fn solves_small_system() {
 
 /// ★ 真实 SSM（7234 阶）：残差必须小。
 #[test]
+#[ignore = "需要外部夹具 /tmp/sa_fixture/sb12"]
 fn solves_real_ssm() {
     let k = format!("{DIR}/sb12/ART_kernel_band_1.mtx");
-    if !std::path::Path::new(&k).exists() {
-        eprintln!("跳过：需要 {k}");
-        return;
-    }
+    assert!(std::path::Path::new(&k).exists(), "缺少外部夹具 {k}");
     let kernel = read_mtx(&k);
     let delays: Vec<u32> = std::fs::read_to_string(format!("{DIR}/ssm_delays.csv")).unwrap()
         .lines().filter_map(|l| l.trim().parse().ok()).collect();
@@ -185,11 +183,9 @@ fn lu_availability_matches_macos_15_5() {
 /// 这是「三档降级」的核心行为：
 /// `LU(15.5+)` → `QR(10.13+)` → 稠密 LAPACK（调用方自选）。
 #[test]
+#[ignore = "仅在不支持 Apple Sparse LU 的旧版 macOS (<15.5) 上验证降级分支"]
 fn unsupported_lu_falls_back_to_qr() {
-    if rart_core::modart::sparselu::lu_supported() {
-        eprintln!("跳过：本机支持 LU，无法触发降级分支");
-        return;
-    }
+    assert!(!rart_core::modart::sparselu::lu_supported(), "本机支持 LU，无法触发无 LU 降级分支");
     let lu = SparseLu::new(&identity_kernel(3, 1.0), 0.5)
         .expect("没有 LU 时应自动降到 QR，而不是失败");
     assert_eq!(lu.factorization(), Factorization::Qr);
@@ -208,6 +204,36 @@ fn unsupported_lu_falls_back_to_qr() {
 
 use rart_core::modart::sparselu::Factorization;
 
+/// 无条件运行的纯内存门禁：非对称三对角稀疏矩阵上 LU 与 QR 必须给出一致的高精度解。
+#[test]
+fn qr_matches_lu_on_synthetic_nonsymmetric_matrix() {
+    let n = 64usize;
+    let mut indptr = vec![0u32];
+    let mut indices = Vec::new();
+    let mut data = Vec::new();
+    for i in 0..n {
+        if i > 0 { indices.push((i - 1) as u32); data.push(-0.4f32); }
+        indices.push(i as u32); data.push(3.5f32);
+        if i + 1 < n { indices.push((i + 1) as u32); data.push(-1.2f32); }
+        indptr.push(indices.len() as u32);
+    }
+    let a = Csr { rows: n, cols: n, indptr, indices, data };
+    let sigma = 1.0;
+    let b: Vec<f64> = (0..n).map(|i| ((i * 5) % 13) as f64 - 6.0).collect();
+
+    let qr = SparseLu::new_with(&a, sigma, Some(Factorization::Qr)).unwrap();
+    let x_qr = qr.solve(&b).unwrap();
+    assert!(residual(&a, sigma, &b, &x_qr) < 1e-10);
+    if rart_core::modart::sparselu::lu_supported() {
+        let lu = SparseLu::new_with(&a, sigma, Some(Factorization::Lu)).unwrap();
+        let x_lu = lu.solve(&b).unwrap();
+        assert!(residual(&a, sigma, &b, &x_lu) < 1e-10);
+        for (p, q) in x_lu.iter().zip(&x_qr) {
+            assert!((p - q).abs() < 1e-9, "LU vs QR 不一致: {p} vs {q}");
+        }
+    }
+}
+
 /// ★ **QR 降级档必须与 LU 给出相同的解**。
 ///
 /// 这是「降级不降正确性」的判据。两者都是非对称可用的分解，
@@ -216,12 +242,10 @@ use rart_core::modart::sparselu::Factorization;
 /// ⚠️ 不能用 LDLT/Cholesky 做降级档：它们只支持**对称**矩阵，
 /// 而 SSM 是非对称的（ART 可见性单向）。
 #[test]
+#[ignore = "需要外部夹具 /tmp/sa_fixture/sb12"]
 fn qr_fallback_matches_lu() {
     let k = format!("{DIR}/sb12/ART_kernel_band_1.mtx");
-    if !std::path::Path::new(&k).exists() {
-        eprintln!("跳过：需要 {k}");
-        return;
-    }
+    assert!(std::path::Path::new(&k).exists(), "缺少外部夹具 {k}");
     let kernel = read_mtx(&k);
     let delays: Vec<u32> = std::fs::read_to_string(format!("{DIR}/ssm_delays.csv")).unwrap()
         .lines().filter_map(|l| l.trim().parse().ok()).collect();
@@ -268,14 +292,10 @@ fn auto_selects_lu_when_available() {
 
 /// 指定一个本机不可用的分解必须报错（而不是静默换一个）。
 #[test]
+#[ignore = "仅在不支持 Apple Sparse LU 的旧版 macOS (<15.5) 上验证不可用分解报错"]
 fn requesting_unavailable_factor_errors() {
-    let want = if rart_core::modart::sparselu::lu_supported() {
-        // LU 可用 ⇒ 这个分支测不到「不可用」；跳过
-        eprintln!("跳过：本机 LU 可用，无法测「不可用」分支");
-        return;
-    } else {
-        Factorization::Lu
-    };
+    assert!(!rart_core::modart::sparselu::lu_supported(), "本机 LU 可用，无法触发不可用分支");
+    let want = Factorization::Lu;
     match SparseLu::new_with(&identity_kernel(3, 1.0), 0.5, Some(want)) {
         Ok(_) => panic!("不该成功"),
         Err(e) => assert!(e.contains(want.name()), "错误应指明是哪个分解：{e}"),

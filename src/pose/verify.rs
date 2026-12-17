@@ -10,7 +10,6 @@
 //! 这条纪律与 `skills/pcb-hardware-guardrails` 里"门禁禁止用与设计同源的前提"是同一条。
 
 use crate::pose::math::{scale, sub, Quat, Vec3, G};
-use std::f64::consts::PI;
 
 /// 一条姿态样本。
 #[derive(Debug, Clone, Copy)]

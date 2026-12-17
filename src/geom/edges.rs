@@ -986,9 +986,9 @@ pub fn diffraction_paths_double(
             let l2 = norm(sub(q2, q1));
             let l3 = norm(sub(pr, q2));
             if l1 < 1e-9 || l2 < 1e-9 || l3 < 1e-9 { continue }
-            let L = l1 + l2 + l3;
-            if L - direct < min_excess { continue }
-            if L < direct - 1e-3 { continue }              // 三角不等式
+            let total_len = l1 + l2 + l3;
+            if total_len - direct < min_excess { continue }
+            if total_len < direct - 1e-3 { continue }              // 三角不等式
             if is_junction_at(mesh, e1, q1, 1e-3) || is_junction_at(mesh, e2, q2, 1e-3) { continue }
             // ⛔ **级联 UTD 的退化条件**（`EVAL13 §7`，实测确认）：
             // 若"棱1 → 棱2"的方向**落在棱1的某个面平面内**（缝的两片共面、厚屏的两条顶棱由顶面相连，
@@ -1012,7 +1012,7 @@ pub fn diffraction_paths_double(
             if occ.blocked_excluding(ps, q1, None, &v1) { continue }
             if occ.blocked_excluding(q1, q2, None, &v2) { continue }
             if occ.blocked_excluding(pr, q2, None, &v2) { continue }
-            out.push((i, j, q1, q2, L));
+            out.push((i, j, q1, q2, total_len));
         }
     }
     out.sort_by(|a, b| a.4.total_cmp(&b.4));

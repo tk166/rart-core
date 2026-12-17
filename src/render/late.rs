@@ -29,49 +29,11 @@ use crate::geom::early::EarlyTap;
 
 use crate::absorption::{Absorber, N_BANDS};
 
-/// Sabine 混响时间（秒）。
-pub fn sabine_t60(volume: f64, absorption_area: f64, c: f64) -> f64 {
-    if absorption_area <= 1e-12 { return f64::INFINITY }
-    24.0 * 10f64.ln() * volume / (c * absorption_area)
-}
-
-/// Eyring（强吸声时比 Sabine 准）：`T60 = 24 ln10 V / (−c S ln(1−ᾱ))`。
-pub fn eyring_t60(volume: f64, surface: f64, mean_alpha: f64, c: f64) -> f64 {
-    if surface <= 1e-12 || mean_alpha <= 0.0 { return f64::INFINITY }
-    let a = (1.0 - mean_alpha.min(0.999)).ln();
-    if a >= 0.0 { return f64::INFINITY }
-    -24.0 * 10f64.ln() * volume / (c * surface * a)
-}
-
-/// 扩散场压力平方（相量幅值²，`Q = 1`、`ρ = 1`）。
-pub fn diffuse_pressure_sq(omega: f64, absorption_area: f64) -> f64 {
-    if absorption_area <= 1e-12 { return 0.0 }
-    omega * omega / (std::f64::consts::PI * absorption_area)
-}
-
-/// 临界距离 `r_c = √(A/16π)`（直达能量 = 扩散能量）。
-pub fn critical_distance(absorption_area: f64) -> f64 {
-    (absorption_area / (16.0 * std::f64::consts::PI)).sqrt()
-}
-
-/// 直达声压力平方（相量幅值²，`Q = 1`）。
-pub fn direct_pressure_sq(omega: f64, r: f64) -> f64 {
-    if r <= 1e-9 { return 0.0 }
-    let k = omega / (4.0 * std::f64::consts::PI * r);
-    k * k
-}
-
-/// 镜像（一阶反射）压力平方（相量幅值²，`Q = 1`）：`|R_b|` 由调用方给。
-///
-/// ⚠️ 用 `1/(d₁+d₂)`，**不是** `1/√(d₁d₂)`：镜面反射的镜像源到听点的距离就是
-/// `d₁+d₂`，球面波按此衰减。`EarlyTap::spread_gain` 是 1/√(d₁d₂)，两者在
-/// `d₁ = d₂` 时差 2 倍，`d₁ ≠ d₂` 时差更多——能量核对里混用会直接偏几 dB。
-pub fn image_pressure_sq(omega: f64, d1: f64, d2: f64, reflect: f64) -> f64 {
-    let d = d1 + d2;
-    if d <= 1e-9 { return 0.0 }
-    let k = omega / (4.0 * std::f64::consts::PI * d) * reflect;
-    k * k
-}
+pub use crate::room::late_summary::{
+    band_t60_summary, critical_distance, diffuse_pressure_sq, direct_pressure_sq, eyring_t60,
+    image_pressure_sq, lambda_mag_from_t60, mode_residue_sq, pole_band_level,
+    pole_bands_from_bundle, pole_mode_energy, pole_t60_bands, sabine_t60, BandT60,
+};
 
 /// 逐带晚期场参数。
 #[derive(Debug, Clone, Copy)]
@@ -292,109 +254,6 @@ pub fn geometric_band_energy(
 /// 两条路的能量差（dB）。`PLAN17 §4` N4 的判据是 **|Δ| < 2 dB**。
 pub fn energy_gap_db(modal_sq: f64, geometric_sq: f64) -> f64 {
     10.0 * (modal_sq.max(1e-30) / geometric_sq.max(1e-30)).log10()
-}
-
-/// 把「MoD-ART 极点尾」的逐模态 `(band, t60)` 聚成逐带的一个 T60 —— **旧接口**。
-///
-/// ⚠️⚠️ `[S0-C / C-L1，2026-12-14]` **不要在新代码里用它**。
-///
-/// # 它的文档曾经是错的（这就是"六处各自为政"的来源）
-///
-/// 旧注释写「用的是**能量平均衰减率**……**等价于早期 EDC 斜率的一阶近似**」。
-/// 实现却是 `t = n / Σ(1/t60)` —— **等权调和平均**，没有任何能量权重，
-/// 也**与 EDC 完全不等价**（CR2 上差 **66.9 %**）。
-///
-/// 而六个消费者各自从这三个返回值里挑：
-///
-/// | 位置 | 取哪个 | CR2 250 Hz |
-/// |---|---|---|
-/// | `report.rs` | 调和平均 | **0.543 s**（官方 1.345，偏 −60 %）|
-/// | `pipeline.rs` | 最慢 | 4.978 s（CR4）/ 1.338 s（CR2）|
-/// | `rart-spatial` 晚期尾 | 调和平均 | 0.543 s |
-/// | `rart-spatial` 模态路 | 最慢 | — |
-///
-/// ⇒ **同一份产物三个数**。新代码一律用 [`band_t60_summary`]，口径由
-/// [`crate::room::convention::Convention`] 决定。
-///
-/// 本函数保留只为：① 与 raves 的逐元素对拍脚本；② 识别旧产物。
-pub fn pole_t60_bands(modes: &[(usize, f64)], n_bands: usize) -> ([f64; N_BANDS], [f64; N_BANDS], [usize; N_BANDS]) {
-    let mut rate = [0.0f64; N_BANDS];
-    let mut slowest = [0.0f64; N_BANDS];
-    let mut count = [0usize; N_BANDS];
-    for &(b, t60) in modes {
-        if b >= n_bands.min(N_BANDS) || !t60.is_finite() || t60 <= 0.0 { continue }
-        rate[b] += 1.0 / t60;
-        slowest[b] = slowest[b].max(t60);
-        count[b] += 1;
-    }
-    let mut t = [f64::NAN; N_BANDS];
-    for b in 0..N_BANDS {
-        if count[b] > 0 { t[b] = count[b] as f64 / rate[b] }
-    }
-    (t, slowest, count)
-}
-
-/// **逐带一个 T60** 的正式结果，**必须带口径标签**（`S0-C / C-L1`）。
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct BandT60 {
-    pub t60: f64,
-    pub count: usize,
-    pub method: crate::room::convention::T60Summary,
-}
-
-impl BandT60 {
-    /// 能否用于验收（只有 `Edc` 可以；见 [`T60Summary::is_acceptable_for_verification`]）。
-    pub fn acceptable(&self) -> bool { self.method.is_acceptable_for_verification() }
-}
-
-/// **统一入口（`C-L1`）**：把逐模态 `(band, t60)` 汇总成逐带一个 T60，
-/// 口径由 [`crate::room::convention::T60Summary`] **显式**决定。
-///
-/// # 三种口径的差别（不是一个"精度"问题，是**定义**问题）
-///
-/// * `Edc` —— 全模态能量和 `E(t)=Σ e^{−t/τ_m}` → Schroeder → 区间回归斜率。
-///   这是 ISO 3382-1 的 T20/T30 同口径，**唯一可验收**。
-/// * `SlowestPole` —— `max(t60_m)`。极值统计量。
-/// * `HarmonicMean` —— `n/Σ(1/t60_m)`。等权，**任何场景都错 60–70 %**。
-///
-/// ⚠️ `Edc` 需要**时域递推**（`modart::edc`），成本高于另两个：
-/// 调用方若只想要"诊断量"，可用 `SlowestPole`，但**报告里必须标 `acceptable=false`**。
-///
-/// `edc_fn`：给定 band，返回该带的 `EdcResult`（`None` = 无数据）。
-/// 传 `None` 时 `Edc` 口径退化为 `SlowestPole` 并**照实标注**方法，
-/// 调用方可用 [`BandT60::acceptable`] 判断。
-pub fn band_t60_summary(
-    modes: &[(usize, f64)],
-    method: crate::room::convention::T60Summary,
-    edc_fn: Option<&dyn Fn(usize) -> Option<crate::modart::edc::EdcResult>>,
-) -> [BandT60; N_BANDS] {
-    use crate::room::convention::T60Summary;
-
-    let (harmonic, slowest, count) = pole_t60_bands(modes, N_BANDS);
-    let mut out = [BandT60 { t60: f64::NAN, count: 0, method }; N_BANDS];
-    for b in 0..N_BANDS {
-        let mut t60 = f64::NAN;
-        let mut used = method;
-        // ⚠️ `[踩过 2026-12-14]` `pole_t60_bands` 的 `slowest` 初始值是 **0.0**（只在有极点时更新），
-        // 所以"空带"必须在这里显式转成 `NaN`。否则 `slowest` 口径会给空带 0.0 s，
-        // 而 0 会被下游误读成"瞬时衰减"（`report.rs` 的测试当场抓到）。
-        if count[b] == 0 { continue }
-        match method {
-            T60Summary::Edc => {
-                // 有 EDC 就用它；没有则**降级并照实标注**
-                match edc_fn.and_then(|f| f(b)) {
-                    Some(r) if r.t30.is_some() => { t60 = r.t30.unwrap() }
-                    Some(r) if r.record_short => { /* 记录不足 ⇒ 保持 NaN，不算降级 */ }
-                    Some(r) => { if let Some(v) = r.t30.or(r.t20) { t60 = v } }
-                    None => { t60 = slowest[b]; used = T60Summary::SlowestPole }
-                }
-            }
-            T60Summary::SlowestPole => { t60 = slowest[b] }
-            T60Summary::HarmonicMean => { t60 = harmonic[b] }
-        }
-        out[b] = BandT60 { t60, count: count[b], method: used };
-    }
-    out
 }
 
 #[cfg(test)]
@@ -944,95 +803,7 @@ mod decorrelation {
     }
 }
 
-// ─────────────────────────────────────────────────────────────
-// 极点尾的绝对电平（§17.5 第 1 项）：残差公式 + 契约
-// ─────────────────────────────────────────────────────────────
-
-/// 单个极点的**能量**（离散口径），由残差 `r = (b₂ᵀw)·(c₂ᵀv)` 与极点模长给出。
-///
-/// # 推导（为什么不需要 A 矩阵）
-///
-/// 离散 SSM `x_{n+1} = A x_n + b₂ u_n`、`y_n = c₂ᵀ x_n`，单模态贡献的冲激响应是
-/// `y_n = r·λⁿ`（`r` = 残差）。于是
-///
-/// ```text
-/// Σ_n |y_n|² = |r|² · Σ_n |λ|^{2n} = |r|² / (1 − |λ|²)
-/// ```
-///
-/// 乘 `dt` 换成连续时间的能量。**关键点：只要 bundle 里存了残差，就不需要 A 矩阵**。
-/// `[实测]` 现有 8 个 bundle 一个都没存残差（`poles.json` 只有 `band`/`t60`/特征向量），
-/// 所以绝对电平此前不可得——`§17.2` 的判断成立，但补的字段就是这一个。
-pub fn pole_mode_energy(residue_sq: f64, lambda_mag: f64, dt: f64) -> f64 {
-    if !(lambda_mag < 1.0) || lambda_mag <= 0.0 { return 0.0 }
-    residue_sq / (1.0 - lambda_mag * lambda_mag) * dt
-}
-
-/// 由「逐极点残差平方 + 极点模长」直接给出某带的 `|P|²`。
-///
-/// 与 `LateTail`（功率平衡口径）互为**独立**估计：两者应当一致，这才是真正的电平判据。
-pub fn pole_band_level(poles: &[(usize, f64, f64)], n_bands: usize, dt: f64) -> [f64; N_BANDS] {
-    let mut out = [0.0f64; N_BANDS];
-    for &(b, residue_sq, lambda_mag) in poles {
-        if b < n_bands.min(N_BANDS) { out[b] += pole_mode_energy(residue_sq, lambda_mag, dt) }
-    }
-    out
-}
-
-/// 极点模长 `|λ|` ← T60（[`crate::modart::poles_t60`] 的**逆**）。
-///
-/// `t60 = −6/(log10|λ|·fs)` ⇒ `|λ| = 10^(−6/(t60·fs))`。
-/// 两个方向必须互为逆运算（`lambda_t60_roundtrip` 钉住它）——量级差一点就是整条尾巴的
-/// 衰减时间错，而 T60 是能被听出来的量。
-pub fn lambda_mag_from_t60(t60: f64, fs: f64) -> f64 {
-    if !(t60 > 0.0) || !(fs > 0.0) || !t60.is_finite() { return 0.0 }
-    10f64.powf(-6.0 / (t60 * fs))
-}
-
-/// 单个模态的**总残差平方** `Σ_p (left[p]·right[p])²`。
-///
-/// # ⭐ `P0-5` 的关键结论：这个字段**不需要写进 bundle**
-///
-/// `§0.1` 与 `§20` 的清单里写着「`residue_sq` 未落 bundle ⇒ 极点尾绝对电平不可得，
-/// 只能靠标定」。**这个前提是错的**：状态空间里单模态的残差就是
-/// `r_p = (c₂ᵀv)_p · (b₂ᵀw)_p`，而 `c₂ᵀv` / `b₂ᵀw` 正是 bundle 里已存的
-/// `Mode::right` / `Mode::left`（[`crate::modart::residue::extract`] 输出的 `V_hat`/`W_hat`）。
-///
-/// ⇒ **加字段只会多存一份可从现有数据逐位复算的冗余**，既增格式风险又要重烘 8 个产物。
-/// 正确做法是"加载时算"，即本函数。
-///
-/// `[口径]` 逐路径**非相干**求和（晚期尾各路径不相关）。整体是否差一个常数因子
-/// `N_paths`/标定增益，由 `pole_level_tilt_is_calibration_free` 说明：
-/// **逐带之间的比值与全局增益无关**，那才是这台仪器能给的可信判据。
-pub fn mode_residue_sq(mode: &crate::bundle::Mode) -> f64 {
-    let n = mode.left.len().min(mode.right.len());
-    let mut acc = 0.0f64;
-    for p in 0..n {
-        let r = mode.left[p] * mode.right[p];
-        acc += r * r;
-    }
-    acc
-}
-
-/// 直接从 **bundle** 给逐带尾能量 `|P|²`（离散口径，`dt` 已含）。
-///
-/// 返回 `(逐带能量, 用到的模态数)`。`poles.band` 是 **1 起**（raves 口径）。
-pub fn pole_bands_from_bundle(
-    poles: &crate::bundle::Poles,
-    n_bands: usize,
-    fs: f64,
-) -> ([f64; N_BANDS], usize) {
-    let mut out = [0.0f64; N_BANDS];
-    let dt = 1.0 / fs;
-    let mut used = 0;
-    for m in &poles.modes {
-        let b = (m.band as usize).saturating_sub(1);
-        if b >= n_bands.min(N_BANDS) { continue }
-        let mag = lambda_mag_from_t60(m.t60, fs);
-        let e = pole_mode_energy(mode_residue_sq(m), mag, dt);
-        if e > 0.0 { out[b] += e; used += 1 }
-    }
-    (out, used)
-}
+// 极点尾残差公式已迁至 `crate::room::late_summary` 并通过文件顶部 `pub use` 导出。
 
 /// **实时输入驱动的多带正交 FDN 晚期混响**（`PLAN22_6 Phase 1 / S2 / REV-F1`）。
 ///

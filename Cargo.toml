@@ -43,3 +43,172 @@ serde_json = { version = "1", optional = true }
 #    我们暂时都不需要，关掉后依赖节点从 69 降到 50，且**不影响布尔运算与 earcut**。
 # 只有 `geom` 用 geo（布尔运算 + 带洞 earcut）
 geo = { version = "0.34", default-features = false, features = ["earcut"], optional = true }
+
+# ── 集成测试与示例的精确 feature 门控（保证 `--no-default-features` 全命令可编可测）──
+[[test]]
+name = "air_absorption_band_eval"
+required-features = ["room"]
+
+[[test]]
+name = "arpack_thread_safety"
+required-features = ["room"]
+
+[[test]]
+name = "art_isolation"
+required-features = ["room"]
+
+[[test]]
+name = "art_kernel_vs_raves"
+required-features = ["room"]
+
+[[test]]
+name = "art_material_attribution"
+required-features = ["room"]
+
+[[test]]
+name = "bench"
+required-features = ["render", "room"]
+
+[[test]]
+name = "bundle_path_table"
+required-features = ["bundle"]
+
+[[test]]
+name = "bundle_roundtrip"
+required-features = ["bundle"]
+
+[[test]]
+name = "complex_poles_real"
+required-features = ["room"]
+
+[[test]]
+name = "complex_poles_vs_scipy"
+required-features = ["room"]
+
+[[test]]
+name = "dense_solver"
+required-features = ["room"]
+
+[[test]]
+name = "double_btm_vs_diffractroom"
+required-features = ["render"]
+
+[[test]]
+name = "double_utd_vs_diffractroom"
+required-features = ["render"]
+
+[[test]]
+name = "double_utd_vs_oracle"
+required-features = ["render"]
+
+[[test]]
+name = "eigenvector_real"
+required-features = ["room"]
+
+[[test]]
+name = "no_physics_env_vars"
+required-features = ["room"]
+
+[[test]]
+name = "poles_agree"
+required-features = ["room"]
+
+[[test]]
+name = "poles_vs_raves"
+required-features = ["room"]
+
+[[test]]
+name = "realtime_audio_gates"
+required-features = ["render", "hrtf", "pose", "runtime"]
+
+[[test]]
+name = "room_plus_hrtf"
+required-features = ["render", "room"]
+
+[[test]]
+name = "sampler_comparison"
+required-features = ["room"]
+
+[[test]]
+name = "selfart_vs_raves_poles"
+required-features = ["room"]
+
+[[test]]
+name = "sparse_lu"
+required-features = ["room"]
+
+[[test]]
+name = "sparse_lu_threading"
+required-features = ["room"]
+
+[[test]]
+name = "ssm_solver"
+required-features = ["room"]
+
+[[test]]
+name = "ssm_vs_raves"
+required-features = ["room"]
+
+[[test]]
+name = "step0_speed_equivalence"
+required-features = ["geom"]
+
+[[test]]
+name = "t60_from_poles"
+required-features = ["room"]
+
+[[example]]
+name = "dd_converge"
+required-features = ["render"]
+
+[[example]]
+name = "dd_segment_selfcheck"
+required-features = ["render"]
+
+[[example]]
+name = "dd_thin_converge"
+required-features = ["render"]
+
+[[example]]
+name = "dd_vs_btm"
+required-features = ["render"]
+
+[[example]]
+name = "fermat_bench"
+required-features = ["geom"]
+
+[[example]]
+name = "junction_bench"
+required-features = ["geom"]
+
+[[example]]
+name = "junction_stats"
+required-features = ["geom"]
+
+[[example]]
+name = "main_loop_bench"
+required-features = ["geom"]
+
+[[example]]
+name = "probe_geom"
+required-features = ["geom"]
+
+[[example]]
+name = "shadow_limit"
+required-features = ["render"]
+
+[[example]]
+name = "shadow_probe"
+required-features = ["render"]
+
+[[example]]
+name = "shadow_sided"
+required-features = ["render"]
+
+[[example]]
+name = "shadow_terms"
+required-features = ["render"]
+
+[[example]]
+name = "step0_ab"
+required-features = ["geom"]

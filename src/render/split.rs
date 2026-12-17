@@ -287,13 +287,11 @@ impl Lr4Split {
 
     /// 单个 LR-4 在 `f` 处的群延迟（相位差商，二阶中心差分）。
     pub fn gd_of(&self, fc: f64, highpass: bool, f: f64) -> f64 {
-        let mut a = Lr4::new(self.fs, fc, highpass);
         let df = (f * 1e-3).max(0.01);
-        let _ = &mut a;
-        let mut b = Lr4::new(self.fs, fc, highpass);
+        let b = Lr4::new(self.fs, fc, highpass);
         let (_, p0) = b.s1.response(f - df, self.fs);
         let (_, p1) = b.s1.response(f + df, self.fs);
-        let mut c = Lr4::new(self.fs, fc, highpass);
+        let c = Lr4::new(self.fs, fc, highpass);
         let (_, q0) = c.s2.response(f - df, self.fs);
         let (_, q1) = c.s2.response(f + df, self.fs);
         -((p1 - p0) + (q1 - q0)) / (2.0 * 2.0 * PI * df)

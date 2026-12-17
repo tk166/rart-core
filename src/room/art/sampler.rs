@@ -37,19 +37,6 @@ pub enum SamplerStyle {
 }
 
 impl SamplerStyle {
-    /// 从环境变量 `SACORE_SAMPLER` 读（`raves` / `golden`），默认 `raves`。
-    ///
-    /// ⛔ `[PLAN22_4 的 I4]` **核心库不该读隐式环境变量**：同一份输入必须给出同一份产物。
-    /// 这个函数现在**只留给过渡期的 CLI 兼容层**；新代码请用
-    /// [`SamplerStyle::parse`] + 显式传参（`ArtOpts` 里也有对应字段的规划）。
-    #[deprecated(note = "核心库禁读环境变量；请用 SamplerStyle::parse + 显式传参（PLAN22_4 I4）")]
-    pub fn from_env() -> Self {
-        match std::env::var("SACORE_SAMPLER").ok().as_deref() {
-            Some("golden") | Some("GOLDEN") => Self::GoldenSpiral,
-            _ => Self::Raves,
-        }
-    }
-
     /// 从字符串解析；未知值返回 `None`（**不猜**）。
     pub fn parse(s: &str) -> Option<Self> {
         match s.trim().to_ascii_lowercase().as_str() {

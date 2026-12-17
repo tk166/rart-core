@@ -741,10 +741,6 @@ struct LuShifted {
 }
 
 impl LuShifted {
-    fn new(ssm: &Csr, sigma: f64, transpose: bool) -> Result<Self> {
-        Self::new_backend(ssm, sigma, transpose, crate::modart::sparselu::LuBackend::Apple)
-    }
-
     fn new_backend(ssm: &Csr, sigma: f64, transpose: bool,
                    backend: crate::modart::sparselu::LuBackend) -> Result<Self> {
         let n = ssm.rows;

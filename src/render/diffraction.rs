@@ -35,7 +35,6 @@ pub fn fresnel_s_c(x: f64) -> (f64, f64) {
     if x < 1e-12 { return (0.0, 0.0) }
     // 振荡最快处周期 ≈ π/(2x) ⇒ 步长 h = π/(2x)/20
     let n = ((x * x * 20.0 / (PI / 2.0)).ceil() as usize).clamp(64, 200_000);
-    let h = x / n as f64;
     let f = |t: f64| -> (f64, f64) { (t * t).sin_cos() }; // (sin, cos)
     // Simpson（n 取偶数）
     let n = if n % 2 == 0 { n } else { n + 1 };
@@ -109,12 +108,6 @@ pub struct WedgeGeom {
     ///
     /// **面反射系数符号**：`+1` 刚性（声学硬面：MDF/混凝土/瓷砖）、`−1` 软边界、`0` 黑屏。
     pub reflection_sign: f64,
-}
-
-fn wrap(x: f64) -> f64 {
-    let mut v = x % (2.0 * PI);
-    if v < 0.0 { v += 2.0 * PI }
-    v
 }
 
 impl WedgeGeom {
@@ -651,6 +644,7 @@ mod n10c_tests {
     use super::*;
     use crate::render::EngineConfig;
 
+    #[allow(dead_code)]
     fn screen() -> crate::geom::obj::MeshData {
         let mut m = crate::geom::obj::MeshData::default();
         for v in [[0.0, 0.0, -1.0], [2.0, 0.0, -1.0], [2.0, 0.0, 1.0], [0.0, 0.0, 1.0]] {
@@ -665,6 +659,7 @@ mod n10c_tests {
         m
     }
 
+    #[allow(dead_code)]
     fn empty_cfg() -> EngineConfig {
         let mut d = crate::render::Tap::monopole(0.0, 1.0, [1.0; 6], "direct");
         d.gain = [0.0; 6]; // 直达被屏挡住 ⇒ 置零，输出的能量只可能来自衍射

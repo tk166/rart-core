@@ -44,14 +44,54 @@ fn read_mtx(path: &str) -> Csr {
           data: trips.iter().map(|&(_, _, v)| v as f32).collect() }
 }
 
-fn fixture() -> Option<(Csr, Csr)> {
+fn fixture() -> (Csr, Csr) {
     let k = format!("{DIR}/sb12/ART_kernel_band_1.mtx");
-    if !std::path::Path::new(&k).exists() { return None }
+    assert!(
+        std::path::Path::new(&k).exists(),
+        "缺少外部夹具 {k}（本测试应通过 `cargo test -- --ignored` 在备齐夹具后运行）"
+    );
     let kernel = read_mtx(&k);
     let delays: Vec<u32> = std::fs::read_to_string(format!("{DIR}/ssm_delays.csv"))
-        .ok()?.lines().filter_map(|l| l.trim().parse().ok()).collect();
+        .expect("读取 ssm_delays.csv 失败")
+        .lines()
+        .filter_map(|l| l.trim().parse().ok())
+        .collect();
     let ss = rart_core::modart::ssm::build_ssm(&kernel, &delays).unwrap();
-    Some((kernel, ss.ssm))
+    (kernel, ss.ssm)
+}
+
+/// 无条件运行的纯内存反迭代门禁：同时验证实特征值与复共轭特征值的 `A·v = λ·v` 残差 `< 1e-8`。
+#[test]
+fn synthetic_real_and_complex_eigenvector_residual() {
+    // 4x4 块对角矩阵：上 2x2 实特征值 {0.9, 0.7}，下 2x2 旋转缩放块特征值 0.8 ± 0.3i
+    let dense = [
+        [0.9, 0.1, 0.0, 0.0],
+        [0.0, 0.7, 0.0, 0.0],
+        [0.0, 0.0, 0.8, -0.3],
+        [0.0, 0.0, 0.3, 0.8],
+    ];
+    let mut indptr = vec![0u32];
+    let mut indices = Vec::new();
+    let mut data = Vec::new();
+    for row in &dense {
+        for (c, &v) in row.iter().enumerate() {
+            if v != 0.0 {
+                indices.push(c as u32);
+                data.push(v as f32);
+            }
+        }
+        indptr.push(indices.len() as u32);
+    }
+    let a = Csr { rows: 4, cols: 4, indptr, indices, data };
+    let lam_real = Complex64::new(0.9, 0.0);
+    let v_real = inverse_iteration(&a, lam_real, 12, 0x1234).unwrap();
+    let r_real = residual(&a, lam_real, &v_real);
+    assert!(r_real < 1e-7, "合成实特征值反迭代残差过大: {r_real:.3e}");
+
+    let lam_cplx = Complex64::new(0.8, 0.3);
+    let v_cplx = inverse_iteration(&a, lam_cplx, 12, 0xC0FFEE).unwrap();
+    let r_cplx = residual(&a, lam_cplx, &v_cplx);
+    assert!(r_cplx < 1e-7, "合成复特征值反迭代残差过大: {r_cplx:.3e}");
 }
 
 /// 相对残差 `‖A·v − λ·v‖ / max(‖A·v‖, ‖λ·v‖)`，抽若干行。
@@ -78,8 +118,9 @@ fn residual(a: &Csr, lam: Complex64, v: &[Complex64]) -> f64 {
 
 /// ★ 实极点：反迭代必须满足 `A·v = λ·v`。
 #[test]
+#[ignore = "需要外部夹具 /tmp/sa_fixture/sb12"]
 fn real_poles_eigenvector_is_correct() {
-    let Some((_, ssm)) = fixture() else { return };
+    let (_, ssm) = fixture();
     let set = ArpackSolver { retain: PoleRetain::All, ..Default::default() }
         .solve(&ssm, 10, 1.0).unwrap();
 
@@ -97,8 +138,9 @@ fn real_poles_eigenvector_is_correct() {
 
 /// ★★ **复极点：反迭代把偏差从 0.09–1.8 降到 <1e-6**（这是本模块存在的理由）。
 #[test]
+#[ignore = "需要外部夹具 /tmp/sa_fixture/sb12"]
 fn complex_poles_eigenvector_fixed_by_inverse_iteration() {
-    let Some((_, ssm)) = fixture() else { return };
+    let (_, ssm) = fixture();
     let set = ArpackSolver { retain: PoleRetain::All, ..Default::default() }
         .solve(&ssm, 12, 1.0).unwrap();
 

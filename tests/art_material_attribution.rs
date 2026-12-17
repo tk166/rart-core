@@ -46,7 +46,6 @@ use rart_core::prep::Mesh;
 use rart_core::sabundle::{Material, Materials};
 use std::collections::BTreeMap;
 
-const C: f64 = 343.2;
 const BANDS: [f64; 2] = [500.0, 1000.0];
 
 /// 6 面鞋盒，每面一个 patch，**每面的 α 与 s 都不同**。

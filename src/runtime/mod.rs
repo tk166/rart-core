@@ -544,7 +544,6 @@ mod tests {
         let block_us = (block as f64 / FS * 1e6) as u64;
         let mut k = 0usize;
         while k < 375 {
-            let t_s = (k * block) as f64 / FS;
             r.push_pose(t, Quat::from_ypr_deg(0.5 * k as f64, 0.0, 0.0));
             r.process(&vec![0.0f32; block], t);
             t += block_us;
@@ -614,7 +613,7 @@ mod tests {
         let n = ((0.5 * FS) as usize / block) * block; // 必须是块长整数倍
         let x: Vec<f32> = (0..n).map(|k| (2.0 * std::f32::consts::PI * 1000.0 * k as f32 / FS as f32).sin()).collect();
 
-        let mut render_at = |yaw: f64| -> (f64, f64) {
+        let render_at = |yaw: f64| -> (f64, f64) {
             let mut r2 = Renderer::new(&m, RendererConfig { ir_update_deg: 0.5, ..Default::default() });
             let mut t = 0u64;
             let mut el = 0.0f64;

@@ -116,31 +116,34 @@ pub fn load_rac_layout(dir: impl AsRef<std::path::Path>) -> Result<bundle::RacMo
 
 /// 外部数据目录（`261208-sa-temp`，按纪律不进版本控制）。
 ///
-/// `[审计 2026-12-14]` 此前这些测试直接 `load_obj("/Users/tkalpha/...").unwrap()` ⇒
-/// 换一台机器 / 换一个工作目录时 `cargo test` 会 **panic**（不是 skip），
-/// 而 panic 会被误读成"代码坏了"。现在缺目录时**显式跳过并打印原因**。
+/// `[PLAN23_1 Phase C]` 依赖外部数据的测试必须标注 `#[ignore]`，显式运行但缺数据时直接 panic，
+/// 杜绝“静默 return 伪绿”。
 #[cfg(test)]
-pub fn data_dir() -> Option<std::path::PathBuf> {
+pub fn data_dir() -> std::path::PathBuf {
     let root = std::env::var("RART_DATA_DIR")
         .map(std::path::PathBuf::from)
         .unwrap_or_else(|_| std::path::PathBuf::from("/Users/tkalpha/prj/261208-sa-temp"));
-    if root.is_dir() { Some(root) } else {
-        eprintln!("⚠️ 跳过：找不到数据目录 {}（可用 RART_DATA_DIR 指定）", root.display());
-        None
-    }
+    assert!(
+        root.is_dir(),
+        "缺少外部数据目录 {}（可用 RART_DATA_DIR 指定；此类测试应以 #[ignore] 显式运行）",
+        root.display()
+    );
+    root
 }
 
 #[cfg(test)]
+#[allow(unused_macros)]
 macro_rules! data_path {
-    ($rel:expr) => {
-        match crate::data_dir() {
-            Some(d) => match d.join($rel) {
-                p if p.exists() => p,
-                p => { eprintln!("⚠️ 跳过：{} 不存在", p.display()); return }
-            },
-            None => return,
-        }
-    };
+    ($rel:expr) => {{
+        let p = crate::data_dir().join($rel);
+        assert!(
+            p.exists(),
+            "缺少外部测试数据 {}（可用 RART_DATA_DIR 指定）",
+            p.display()
+        );
+        p
+    }};
 }
 #[cfg(test)]
+#[allow(unused_imports)]
 pub(crate) use data_path;

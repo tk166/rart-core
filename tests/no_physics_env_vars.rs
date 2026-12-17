@@ -19,10 +19,8 @@
 use std::fs;
 use std::path::Path;
 
-/// 允许出现 `env::var` 的位置（都**不影响物理结果**）。
+/// 允许出现环境变量读取的位置（全部为纯调试/日志/测试数据目录，**绝不影响物理结果**）。
 const ALLOWED: &[(&str, &str)] = &[
-    // 已废弃的便捷函数（过渡期用，明确标注）
-    ("src/room/art/sampler.rs", "SACORE_SAMPLER"),
     // 纯调试打印 / 数据目录 / 进度显示：都不改变计算结果
     ("src/room/fem/damping.rs", "SA_DAMP_DEBUG"),
     ("src/room/modart/arpack.rs", "SACORE_ARPACK_DEBUG"),
@@ -39,7 +37,7 @@ fn walk(dir: &Path, out: &mut Vec<std::path::PathBuf>) {
         let p = e.path();
         if p.is_dir() {
             walk(&p, out);
-        } else if p.extension().map(|x| x == "rs").unwrap_or(false) {
+        } else if matches!(p.extension().and_then(|s| s.to_str()), Some("rs" | "c" | "h")) {
             out.push(p);
         }
     }
@@ -47,39 +45,57 @@ fn walk(dir: &Path, out: &mut Vec<std::path::PathBuf>) {
 
 #[test]
 fn core_does_not_read_physics_env_vars() {
-    // `CARGO_MANIFEST_DIR` 是仓库根；只扫 `src/`（测试自身不算）
+    // `CARGO_MANIFEST_DIR` 是仓库根；扫描 `src/` 下所有 `.rs` / `.c` / `.h`
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
     let mut files = Vec::new();
     walk(&root, &mut files);
-    assert!(files.len() > 20, "只找到 {} 个 .rs，路径可能不对: {root:?}", files.len());
+    assert!(files.len() > 20, "只找到 {} 个源文件，路径可能不对: {root:?}", files.len());
 
     let mut bad = Vec::new();
     let mut seen = Vec::new();
     for f in &files {
-        let rel = f.strip_prefix(Path::new(env!("CARGO_MANIFEST_DIR")))
-            .unwrap_or(f).to_string_lossy().replace('\\', "/");
+        let rel = f
+            .strip_prefix(Path::new(env!("CARGO_MANIFEST_DIR")))
+            .unwrap_or(f)
+            .to_string_lossy()
+            .replace('\\', "/");
         let txt = fs::read_to_string(f).unwrap();
+        let is_c = rel.ends_with(".c") || rel.ends_with(".h");
         for (i, line) in txt.lines().enumerate() {
-            if !line.contains("env::var(") {
+            let trimmed = line.trim();
+            if trimmed.starts_with("//") || trimmed.starts_with("/*") || trimmed.starts_with('*') {
                 continue;
             }
-            // 提取 env::var("NAME")
-            let Some(rest) = line.split("env::var(").nth(1) else { continue };
-            let Some(name) = rest.split('"').nth(1) else { continue };
-            seen.push(format!("{rel}:{}:{name}", i + 1));
-            if !ALLOWED.iter().any(|(p, n)| *p == rel && *n == name) {
-                bad.push(format!("{rel}:{} 读取 {name}", i + 1));
+            for pat in ["env::var(", "env::var_os(", "getenv("] {
+                if !line.contains(pat) {
+                    continue;
+                }
+                if pat == "getenv(" && !is_c {
+                    continue;
+                }
+                let name = line
+                    .split(pat)
+                    .nth(1)
+                    .and_then(|rest| rest.split('"').nth(1))
+                    .unwrap_or("<dynamic>");
+                seen.push(format!("{rel}:{}:{pat}{name}", i + 1));
+                if !ALLOWED.iter().any(|(p, n)| *p == rel && *n == name) {
+                    bad.push(format!("{rel}:{} 通过 {pat} 读取 {name}", i + 1));
+                }
             }
         }
     }
 
-    println!("扫描 {} 个文件，发现 {} 处 env::var：", files.len(), seen.len());
+    println!("扫描 {} 个文件（.rs/.c/.h），发现 {} 处环境变量读取：", files.len(), seen.len());
     for s in &seen {
         println!("  {s}");
     }
-    assert!(bad.is_empty(),
-        "核心库出现了**未列入白名单**的环境变量读取（会改变产物却没有记录）：\n  {}\n\
-         修法：改成 `ArtOpts` 之类的显式字段，由 CLI 层映射。", bad.join("\n  "));
+    assert!(
+        bad.is_empty(),
+        "核心库出现了**未列入白名单**的环境变量读取（含 env::var / env::var_os / C getenv）：\n  {}\n\
+         修法：改成显式配置字段，由 CLI 层映射。",
+        bad.join("\n  ")
+    );
 }
 
 /// **判据**：`ArtOpts::default()` 必须与"不设任何环境变量"的旧行为一致。

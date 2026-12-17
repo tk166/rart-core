@@ -639,6 +639,7 @@ mod tests {
     }
 
     /// 1/3 倍频程带能量（朴素 DFT，零填充到 2048；只给测试用）。
+    #[allow(dead_code)]
     fn band_energy(taps: &[f32], fc: f32, fs: f32) -> f32 {
         let n = 2048usize;
         let (lo, hi) = (fc / 2f32.powf(1.0 / 6.0), fc * 2f32.powf(1.0 / 6.0));
