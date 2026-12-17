@@ -116,7 +116,7 @@ pub fn run(prep: &mut Prepared, method: Method) -> crate::Result<MethodResult> {
             let ssm = prep.ensure_ssm()?;
             let dec = edc::energy_decay2(ssm, &weights, rec);
             let e = dec.energy.clone();
-            let r = edc::fit_edc(&e, rec.fs);
+            let r = edc::fit_edc_checked(&e, rec.fs, rec.min_record_ratio);
             Ok(MethodResult {
                 method, t60: r.t30, t20: r.t20,
                 fit_rms_db: Some(r.t30_rms_db),

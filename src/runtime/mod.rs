@@ -42,54 +42,57 @@ pub struct PoseStamp {
     pub q: Quat,
 }
 
-/// 位姿环形队列（时间单调递增，允许少量乱序）。
+/// 位姿队列（时间单调递增，允许少量乱序；`VecDeque` O(1) 头删 + 二分查找，消除满容 `memmove`）。
 #[derive(Debug, Clone)]
 pub struct PoseQueue {
-    buf: Vec<PoseStamp>,
+    buf: std::collections::VecDeque<PoseStamp>,
     cap: usize,
 }
 
 impl PoseQueue {
     pub fn new(cap: usize) -> Self {
         let cap = cap.max(4);
-        Self { buf: Vec::with_capacity(cap), cap }
+        Self { buf: std::collections::VecDeque::with_capacity(cap), cap }
     }
 
-    /// 入队（保持按时间排序；乱序帧插到正确位置，重复时间戳丢弃）。
+    /// 入队（保持按时间排序；乱序帧二分插入正确位置，重复时间戳丢弃）。
     ///
-    /// **零堆分配保证**：满容时先淘汰最旧帧再写入，绝不触发 `Vec` 扩容。
+    /// **零堆分配保证**：满容时 O(1) `pop_front` 淘汰最旧帧再写入，绝不触发扩容或整段 `memmove`。
     pub fn push(&mut self, t_us: u64, q: Quat) {
-        if self.buf.last().map(|s| s.t_us == t_us).unwrap_or(false) { return }
+        if self.buf.back().map(|s| s.t_us == t_us).unwrap_or(false) { return }
         if self.buf.len() >= self.cap {
             // 满容且新帧比队头还旧 ⇒ 直接丢弃，避免覆盖较新帧
-            if self.buf.first().map(|s| t_us <= s.t_us).unwrap_or(false) { return }
-            self.buf.remove(0);
+            if self.buf.front().map(|s| t_us <= s.t_us).unwrap_or(false) { return }
+            self.buf.pop_front();
         }
-        if self.buf.last().map(|s| t_us > s.t_us).unwrap_or(true) {
-            self.buf.push(PoseStamp { t_us, q });
+        if self.buf.back().map(|s| t_us > s.t_us).unwrap_or(true) {
+            self.buf.push_back(PoseStamp { t_us, q });
         } else {
-            // 乱序（少见）：按时间插入
-            let pos = self.buf.iter().position(|s| s.t_us > t_us).unwrap_or(self.buf.len());
+            // 乱序（少见）：O(log N) 二分定位插入，重复时间戳丢弃
+            let pos = self.buf.partition_point(|s| s.t_us < t_us);
+            if self.buf.get(pos).map(|s| s.t_us == t_us).unwrap_or(false) {
+                return;
+            }
             self.buf.insert(pos, PoseStamp { t_us, q });
         }
     }
 
-    pub fn newest(&self) -> Option<PoseStamp> { self.buf.last().copied() }
+    pub fn newest(&self) -> Option<PoseStamp> { self.buf.back().copied() }
     pub fn len(&self) -> usize { self.buf.len() }
-    /// 丢掉最旧一帧。
-    pub fn drop_oldest(&mut self) { if !self.buf.is_empty() { self.buf.remove(0); } }
+    /// O(1) 丢掉最旧一帧。
+    pub fn drop_oldest(&mut self) { self.buf.pop_front(); }
     pub fn is_empty(&self) -> bool { self.buf.is_empty() }
 
-    /// `t_us` 时刻的姿态：线性搜索 + **slerp**；超出范围则**夹到端点**。
+    /// `t_us` 时刻的姿态：O(log N) 二分查找 + **slerp**；超出范围则**夹到端点**。
     ///
     /// 夹端点是刻意的：不能"没有更早的帧就返回 None"（那会让声像突然冻住）。
     pub fn pose_at(&self, t_us: u64) -> Option<Quat> {
-        if self.buf.is_empty() { return None }
-        if t_us <= self.buf[0].t_us { return Some(self.buf[0].q) }
-        if let Some(last) = self.buf.last() {
+        let first = self.buf.front()?;
+        if t_us <= first.t_us { return Some(first.q) }
+        if let Some(last) = self.buf.back() {
             if t_us >= last.t_us { return Some(last.q) }
         }
-        let hi = self.buf.iter().position(|s| s.t_us >= t_us).unwrap();
+        let hi = self.buf.partition_point(|s| s.t_us < t_us);
         let (a, b) = (self.buf[hi - 1], self.buf[hi]);
         if b.t_us == a.t_us { return Some(b.q) }
         let t = (t_us - a.t_us) as f64 / (b.t_us - a.t_us) as f64;
@@ -98,7 +101,7 @@ impl PoseQueue {
 
     /// 队列跨度（µs）——用于诊断"插入缓冲是否够"。
     pub fn span_us(&self) -> u64 {
-        match (self.buf.first(), self.buf.last()) {
+        match (self.buf.front(), self.buf.back()) {
             (Some(a), Some(b)) => b.t_us.saturating_sub(a.t_us),
             _ => 0,
         }
@@ -109,14 +112,18 @@ impl PoseQueue {
 // 无锁 SPSC 位姿环形通道（PLAN21 §4.1 #2 / PLAN22_6 Phase 4）
 // ─────────────────────────────────────────────────────────────
 
+/// 128 字节缓存行对齐包装（消除 Apple Silicon 128 B 缓存行上的生产者/消费者伪共享）。
+#[repr(align(128))]
+struct CachePadded<T>(T);
+
 struct PoseRingInner {
     slots: Box<[UnsafeCell<PoseStamp>]>,
     mask: usize,
     /// 消费者独占写（Release），生产者读（Acquire）。
-    head: AtomicUsize,
+    head: CachePadded<AtomicUsize>,
     /// 生产者独占写（Release），消费者读（Acquire）。
-    tail: AtomicUsize,
-    dropped: AtomicU64,
+    tail: CachePadded<AtomicUsize>,
+    dropped: CachePadded<AtomicU64>,
 }
 
 // 安全性：单生产者（PoseProducer）仅写 `tail` 与 `slots[tail & mask]`，
@@ -134,9 +141,12 @@ pub struct PoseConsumer {
     inner: Arc<PoseRingInner>,
 }
 
-/// 创建容量为 2 的幂（向上取整，至少 16）的无锁 SPSC 位姿通道。
+/// 创建容量为 2 的幂（向上取整，至少 16，上限防溢出）的无锁 SPSC 位姿通道。
 pub fn pose_channel(min_capacity: usize) -> (PoseProducer, PoseConsumer) {
-    let cap = min_capacity.max(16).next_power_of_two();
+    let cap = min_capacity
+        .max(16)
+        .checked_next_power_of_two()
+        .unwrap_or(1usize << 20);
     let default_stamp = PoseStamp { t_us: 0, q: Quat::IDENTITY };
     let slots: Vec<UnsafeCell<PoseStamp>> = (0..cap)
         .map(|_| UnsafeCell::new(default_stamp))
@@ -144,9 +154,9 @@ pub fn pose_channel(min_capacity: usize) -> (PoseProducer, PoseConsumer) {
     let inner = Arc::new(PoseRingInner {
         slots: slots.into_boxed_slice(),
         mask: cap - 1,
-        head: AtomicUsize::new(0),
-        tail: AtomicUsize::new(0),
-        dropped: AtomicU64::new(0),
+        head: CachePadded(AtomicUsize::new(0)),
+        tail: CachePadded(AtomicUsize::new(0)),
+        dropped: CachePadded(AtomicU64::new(0)),
     });
     (PoseProducer { inner: Arc::clone(&inner) }, PoseConsumer { inner })
 }
@@ -154,23 +164,23 @@ pub fn pose_channel(min_capacity: usize) -> (PoseProducer, PoseConsumer) {
 impl PoseProducer {
     /// 非阻塞入队（零分配、无锁）。满时返回 `false` 并累加 `dropped_count`。
     pub fn try_push(&mut self, stamp: PoseStamp) -> bool {
-        let tail = self.inner.tail.load(Ordering::Relaxed);
-        let head = self.inner.head.load(Ordering::Acquire);
+        let tail = self.inner.tail.0.load(Ordering::Relaxed);
+        let head = self.inner.head.0.load(Ordering::Acquire);
         let cap = self.inner.mask + 1;
         if tail.wrapping_sub(head) >= cap {
-            self.inner.dropped.fetch_add(1, Ordering::Relaxed);
+            self.inner.dropped.0.fetch_add(1, Ordering::Relaxed);
             return false;
         }
         let idx = tail & self.inner.mask;
         // SAFETY: `tail - head < cap`，该槽位当前归生产者独占。
         unsafe { *self.inner.slots[idx].get() = stamp; }
-        self.inner.tail.store(tail.wrapping_add(1), Ordering::Release);
+        self.inner.tail.0.store(tail.wrapping_add(1), Ordering::Release);
         true
     }
 
     /// 通道满导致的丢帧计数。
     pub fn dropped_count(&self) -> u64 {
-        self.inner.dropped.load(Ordering::Relaxed)
+        self.inner.dropped.0.load(Ordering::Relaxed)
     }
 
     /// 通道环形容量。
@@ -182,15 +192,15 @@ impl PoseProducer {
 impl PoseConsumer {
     /// 非阻塞出队（零分配、无锁）。
     pub fn try_pop(&mut self) -> Option<PoseStamp> {
-        let head = self.inner.head.load(Ordering::Relaxed);
-        let tail = self.inner.tail.load(Ordering::Acquire);
+        let head = self.inner.head.0.load(Ordering::Relaxed);
+        let tail = self.inner.tail.0.load(Ordering::Acquire);
         if head == tail {
             return None;
         }
         let idx = head & self.inner.mask;
         // SAFETY: `head != tail` 且经过 Acquire 同步，该槽位已完成生产者写入。
         let stamp = unsafe { *self.inner.slots[idx].get() };
-        self.inner.head.store(head.wrapping_add(1), Ordering::Release);
+        self.inner.head.0.store(head.wrapping_add(1), Ordering::Release);
         Some(stamp)
     }
 
@@ -209,7 +219,7 @@ impl PoseConsumer {
 
     /// 通道满导致的丢帧计数。
     pub fn dropped_count(&self) -> u64 {
-        self.inner.dropped.load(Ordering::Relaxed)
+        self.inner.dropped.0.load(Ordering::Relaxed)
     }
 }
 

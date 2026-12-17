@@ -172,19 +172,47 @@ pub fn cluster_coplanar(
     key_to_patch.len()
 }
 
-/// 一步做完去重 + 焊接 + 去退化，返回 `RepairReport`。
+/// 删除重复三角形（顶点无序三元组相同的面仅保留首条，同步维护 `patch_ids` 与 `material_ids`）。
+pub fn remove_duplicate_triangles(mesh: &mut Mesh) -> usize {
+    let mut seen = std::collections::HashSet::new();
+    let mut new_tri = Vec::with_capacity(mesh.triangles.len());
+    let mut new_patch = Vec::with_capacity(mesh.patch_ids.len());
+    let mut new_mat = Vec::with_capacity(mesh.material_ids.len());
+    let mut removed = 0usize;
+    for t in 0..mesh.num_triangles() {
+        let mut key = [
+            mesh.triangles[t * 3],
+            mesh.triangles[t * 3 + 1],
+            mesh.triangles[t * 3 + 2],
+        ];
+        key.sort_unstable();
+        if seen.insert(key) {
+            new_tri.extend_from_slice(&mesh.triangles[t * 3..t * 3 + 3]);
+            new_patch.push(mesh.patch_ids[t]);
+            new_mat.push(mesh.material_ids[t]);
+        } else {
+            removed += 1;
+        }
+    }
+    mesh.triangles = new_tri;
+    mesh.patch_ids = new_patch;
+    mesh.material_ids = new_mat;
+    removed
+}
+
+/// 一步做完焊接 + 去退化 + 真去重，返回 `RepairReport`。
 pub fn repair(mesh: &mut Mesh, tolerance: f32) -> Result<RepairReport> {
     mesh.validate()?;
     let before = mesh.num_triangles();
-    let dup_before = count_duplicate_triangles(mesh);
     let merged = weld(mesh, tolerance);
     let removed = remove_degenerate(mesh, 1e-12);
+    let dup_removed = remove_duplicate_triangles(mesh);
     mesh.validate()?;
     Ok(RepairReport {
         triangles_before: before,
         triangles_after: mesh.num_triangles(),
         merged_vertices: merged,
-        duplicate_triangles: dup_before,
+        duplicate_triangles: dup_removed,
         removed_degenerate: removed,
         open_edges: count_open_edges(mesh),
         nonmanifold_edges: count_nonmanifold_edges(mesh),
@@ -200,4 +228,23 @@ pub struct RepairReport {
     pub removed_degenerate: usize,
     pub open_edges: usize,
     pub nonmanifold_edges: usize,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn repair_actually_removes_duplicate_triangles() {
+        let mut mesh = Mesh {
+            vertices: vec![0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0],
+            triangles: vec![0, 1, 2, 0, 2, 1], // 同三顶点的重复面
+            patch_ids: vec![0, 0],
+            material_ids: vec![0, 0],
+        };
+        let rep = repair(&mut mesh, DEFAULT_WELD_TOLERANCE).unwrap();
+        assert_eq!(rep.duplicate_triangles, 1);
+        assert_eq!(rep.triangles_after, 1);
+        assert_eq!(count_duplicate_triangles(&mesh), 0);
+    }
 }

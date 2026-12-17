@@ -40,7 +40,7 @@ use crate::Result;
 use crate::bundle::Csr;
 
 // 布局常量由 build.rs 从 SDK 生成
-include!(concat!(env!("OUT_DIR"), "/sparse_layout.rs"));
+// C shim 通过官方头文件直接构造 Apple Sparse 结构体，无需在 Rust 侧复制结构体偏移量。
 
 
 mod ffi {
@@ -123,14 +123,26 @@ impl Factorization {
 ///
 /// ⇒ 判定标准是 **15.5**（不是 15.x 任意版本）。
 
-/// 本机 macOS 版本（`major.minor`），用于给出可操作的错误信息。
+/// 本机 macOS 版本（`major.minor`，进程级 `OnceLock` 缓存避免重复派生 `sw_vers` 子进程）。
 pub fn os_version() -> String {
-    std::process::Command::new("sw_vers")
-        .arg("-productVersion")
-        .output().ok()
-        .and_then(|o| String::from_utf8(o.stdout).ok())
-        .map(|s| s.trim().to_string())
-        .unwrap_or_else(|| "未知".into())
+    static VER: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    VER.get_or_init(|| {
+        #[cfg(target_os = "macos")]
+        {
+            std::process::Command::new("sw_vers")
+                .arg("-productVersion")
+                .output().ok()
+                .and_then(|o| String::from_utf8(o.stdout).ok())
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| "未知".into())
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            "non-macos".into()
+        }
+    })
+    .clone()
 }
 
 /// 解析 `sw_vers` 输出为 `(major, minor)`。
@@ -476,6 +488,7 @@ impl SparseLu {
 impl Drop for SparseLu {
     fn drop(&mut self) {
         if !self.handle.is_null() {
+            let _guard = FACTOR_LOCK.lock().unwrap_or_else(|e| e.into_inner());
             unsafe { ffi::sa_sparse_lu_destroy(self.handle) }
             self.handle = std::ptr::null_mut();
         }
@@ -579,6 +592,7 @@ impl ComplexLu {
 impl Drop for ComplexLu {
     fn drop(&mut self) {
         if !self.handle.is_null() {
+            let _guard = FACTOR_LOCK.lock().unwrap_or_else(|e| e.into_inner());
             unsafe { ffi_complex::sa_sparse_lu_complex_destroy(self.handle) }
             self.handle = std::ptr::null_mut();
         }

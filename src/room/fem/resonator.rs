@@ -74,9 +74,7 @@ impl Biquad {
         self.z2 = 0.0;
     }
 
-    /// 该节的连续时间频率响应 `k e^{-jωT} / (1 − 2r cos(ω_dT) e^{-jωT} + r² e^{-2jωT})`。
-    ///
-    /// 用来核对 `process` 的实现（两者必须一致到浮点噪声）。
+    /// 该节的离散时间频率响应 `b1 / (1 + a1 z⁻¹ + a2 z⁻²)`，与 `tick()` 的幅频与相位逐点严格一致。
     pub fn response(&self, f: f64, fs: f64) -> (f64, f64) {
         let w = 2.0 * std::f64::consts::PI * f / fs;
         // 分母 1 + a1 z⁻¹ + a2 z⁻²，z = e^{jw}
@@ -84,8 +82,8 @@ impl Biquad {
         let (c2, s2) = ((2.0 * w).cos(), -(2.0 * w).sin());
         let dr = 1.0 + self.a1 * c1 + self.a2 * c2;
         let di = self.a1 * s1 + self.a2 * s2;
-        // 分子 b1 z⁻¹
-        let (nr, ni) = (self.b1 * c1, self.b1 * s1);
+        // 分子 b1（与 tick() 中 y[0] = b1 * x[0] 无额外一拍延迟一致）
+        let (nr, ni) = (self.b1, 0.0);
         let den = dr * dr + di * di;
         ((nr * dr + ni * di) / den, (ni * dr - nr * di) / den)
     }

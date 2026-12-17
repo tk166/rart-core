@@ -215,10 +215,15 @@ pub fn fit_edc_checked(energy: &[f64], fs: f64, min_record_ratio: f64) -> EdcRes
     // （`0.9·0.7 = 0.63` ⇒ 判"够"），而真实 `t(−25)` 是 `0.708 s`。
     // 单闸放行后拟合出 **1.499 s**（偏 −12 %）。
     //
-    // ⇒ 加闸 ①：**用原始能量**（不受悬崖影响）判断"衰减够不够"：
-    //    `energy[末尾] / peak ≤ 10^(门限/10)` 才算够。
+    // ⇒ 加闸 ①：**用原始能量末尾窗口最大能量**（而非单样本 `energy[last]`）判断衰减是否充分，
+    //    避免末样本恰逢波前空隙 `0.0` 时被误算成 -300 dB 而绕过 H6 闸。
     let e_peak = energy.iter().cloned().fold(0.0f64, f64::max);
-    let tail_ratio = if e_peak > 0.0 { energy[energy.len() - 1] / e_peak } else { 1.0 };
+    let tail_win = 16usize.min(energy.len());
+    let tail_e = energy[energy.len() - tail_win..]
+        .iter()
+        .copied()
+        .fold(0.0f64, f64::max);
+    let tail_ratio = if e_peak > 0.0 { tail_e / e_peak } else { 1.0 };
     let tail_db = 10.0 * tail_ratio.max(1e-30).log10();
     let tail20_ok = tail_db <= -25.0;
     let tail30_ok = tail_db <= -35.0;
@@ -450,5 +455,19 @@ mod gate_tests {
         assert!(stopped_at.is_none() || stopped_at.unwrap() > 3000,
                 "floor_hold 应让单点凹陷不触发早停，实际停在 {:?}", stopped_at);
         energy.clear();
+    }
+
+    /// **Phase B 门禁**：记录末端出现单样本波前空隙（`energy[last] == 0.0`）时，
+    /// 末尾窗口最大能量仍必须检出记录不足，绝不可被单样本零值绕过 H6 闸 ①。
+    #[test]
+    fn tail_single_sample_zero_gap_cannot_bypass_h6_gate() {
+        let fs = 2000.0;
+        let t60 = 1.7;
+        let mut e = expo(t60, fs, 0.5); // 仅 0.5 s（远短于 1.10 s），末端约 -17.6 dB
+        *e.last_mut().unwrap() = 0.0;   // 末样本设为 0 模拟波前空隙
+        let r = fit_edc_checked(&e, fs, 0.9);
+        assert!(r.record_short, "末样本为 0 绕过了 H6 记录余量闸！tail_db={}", r.tail_db);
+        assert!(r.t30.is_none(), "短记录不得返回 t30");
+        assert!(r.tail_db > -25.0, "末尾窗口应反映真实能量（约 -17.6 dB），实得 {}", r.tail_db);
     }
 }

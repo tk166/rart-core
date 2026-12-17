@@ -75,6 +75,77 @@ impl Hrir {
     pub fn n_taps(&self) -> usize { self.taps_l.len() }
 }
 
+/// 球面经纬网格索引（72 × 36 = 2592 格，5°×5°），由三角不等式保证 `weights4` O(1) 候选扫描
+/// 与全局穷举逐位等价（适用于 8,802 方向全量 SADIE II 数据集）。
+const GRID_AZ: usize = 72;
+const GRID_EL: usize = 36;
+
+#[derive(Debug, Clone)]
+struct SphericalGrid {
+    /// 每个网格在 `indices` 中的起止偏移，长度 `GRID_AZ * GRID_EL + 1`
+    offsets: Vec<u32>,
+    /// 候选方向下标（CSR 紧凑布局，查询期零堆分配）
+    indices: Vec<u32>,
+}
+
+impl SphericalGrid {
+    fn build(dirs: &[[f32; 3]]) -> Option<Self> {
+        if dirs.len() <= 64 {
+            return None;
+        }
+        let n_cells = GRID_AZ * GRID_EL;
+        let d_az = 2.0 * PI / GRID_AZ as f32;
+        let d_el = PI / GRID_EL as f32;
+        // 单元格中心到四角的球面最大半对角线（严格上界：√((Δel/2)² + (Δaz/2)²)）
+        let r_cell = ((0.5 * d_el).powi(2) + (0.5 * d_az).powi(2)).sqrt() + 1e-3;
+
+        let mut offsets = Vec::with_capacity(n_cells + 1);
+        let mut indices = Vec::with_capacity(n_cells * 16);
+        let mut angles: Vec<(f32, u32)> = Vec::with_capacity(dirs.len());
+
+        offsets.push(0);
+        for el_b in 0..GRID_EL {
+            let el = -0.5 * PI + (el_b as f32 + 0.5) * d_el;
+            let (sin_el, cos_el) = el.sin_cos();
+            for az_b in 0..GRID_AZ {
+                let az = -PI + (az_b as f32 + 0.5) * d_az;
+                let center = [cos_el * az.cos(), cos_el * az.sin(), sin_el];
+                angles.clear();
+                for (i, d) in dirs.iter().enumerate() {
+                    let th = dot(*d, center).clamp(-1.0, 1.0).acos();
+                    angles.push((th, i as u32));
+                }
+                let k4 = 3.min(angles.len().saturating_sub(1));
+                angles.select_nth_unstable_by(k4, |a, b| a.0.total_cmp(&b.0));
+                let d4 = angles[k4].0;
+                // 三角不等式精确半径：对格内任意查询 q，其真实全局第 4 近邻必落在距格心 d4 + 2·r_cell 内
+                let cutoff = d4 + 2.0 * r_cell + 1e-3;
+                for &(th, idx) in &angles {
+                    if th <= cutoff {
+                        indices.push(idx);
+                    }
+                }
+                offsets.push(indices.len() as u32);
+            }
+        }
+        Some(Self { offsets, indices })
+    }
+
+    #[inline]
+    fn candidates(&self, d: [f32; 3]) -> &[u32] {
+        let el = d[2].clamp(-1.0, 1.0).asin();
+        let az = d[1].atan2(d[0]); // [-PI, PI]
+        let el_f = (el + 0.5 * PI) / PI * GRID_EL as f32;
+        let az_f = (az + PI) / (2.0 * PI) * GRID_AZ as f32;
+        let el_b = (el_f.floor() as isize).clamp(0, GRID_EL as isize - 1) as usize;
+        let az_b = (az_f.floor() as isize).rem_euclid(GRID_AZ as isize) as usize;
+        let cell = el_b * GRID_AZ + az_b;
+        let lo = self.offsets[cell] as usize;
+        let hi = self.offsets[cell + 1] as usize;
+        &self.indices[lo..hi]
+    }
+}
+
 /// 一个 HRTF 数据集（产物）。
 #[derive(Debug, Clone)]
 pub struct Map {
@@ -88,6 +159,8 @@ pub struct Map {
     pub delay: Vec<[f32; 2]>,
     /// `[dir][ear][tap]`，长度 `n_dirs*2*n_taps`
     taps: Vec<i16>,
+    /// 预构建球面网格索引（加载期一次性构建，音频热路径 O(1) 零分配查表）
+    grid: Option<SphericalGrid>,
 }
 
 impl Map {
@@ -131,7 +204,8 @@ impl Map {
         }
         o += need_taps;
         let scale = rd_f32(o);
-        Ok(Self { fs, align_target, flags, n_taps, scale, dirs, delay, taps })
+        let grid = SphericalGrid::build(&dirs);
+        Ok(Self { fs, align_target, flags, n_taps, scale, dirs, delay, taps, grid })
     }
 
     pub fn from_file(path: impl AsRef<std::path::Path>) -> Result<Self, Box<dyn std::error::Error>> {
@@ -223,6 +297,7 @@ impl Map {
             .map(|v| (v * inv_scale).round().clamp(-32767.0, 32767.0) as i16)
             .collect();
 
+        let grid = self.grid.clone();
         Self {
             fs: target_fs,
             align_target: new_align,
@@ -232,6 +307,7 @@ impl Map {
             dirs: self.dirs.clone(),
             delay: new_delay,
             taps,
+            grid,
         }
     }
 
@@ -309,8 +385,8 @@ impl Map {
         let k_max = n.min(4);
         let mut top_cos = [f32::NEG_INFINITY; 4];
         let mut top_idx = [0usize; 4];
-        for (i, x) in self.dirs.iter().enumerate() {
-            let c = dot(*x, d);
+        let mut consider = |i: usize, x: [f32; 3]| {
+            let c = dot(x, d);
             if c > top_cos[k_max - 1] {
                 let mut pos = k_max - 1;
                 while pos > 0 && c > top_cos[pos - 1] {
@@ -320,6 +396,16 @@ impl Map {
                 }
                 top_cos[pos] = c;
                 top_idx[pos] = i;
+            }
+        };
+        if let Some(ref grid) = self.grid {
+            for &idx in grid.candidates(d) {
+                let i = idx as usize;
+                consider(i, self.dirs[i]);
+            }
+        } else {
+            for (i, x) in self.dirs.iter().enumerate() {
+                consider(i, *x);
             }
         }
         let ang_max = top_cos[0].clamp(-1.0, 1.0).acos();
@@ -980,6 +1066,34 @@ mod frac_delay_tests {
                 assert!(
                     err_db.abs() < 0.15,
                     "fs={target_fs}, f={f} Hz: 通带幅度偏差 {err_db:+.3} dB"
+                );
+            }
+        }
+    }
+
+    /// **Phase B 门禁**：球面网格索引加速后的 `weights4` 必须与全局穷举 `weights(dir, 4)` 在半球任意方向逐项一致。
+    #[test]
+    fn spherical_grid_weights4_matches_exhaustive_search() {
+        let base = Map::parse(include_bytes!("../assets/sadie2_d1_az30_el15.sahrf")).unwrap();
+        assert!(base.grid.is_some(), "146 方向数据集应已构建球面网格索引");
+        let mut st = 0xCAFE_BABEu64;
+        for _ in 0..500 {
+            let mut next = || -> f32 {
+                st ^= st >> 12; st ^= st << 25; st ^= st >> 27;
+                ((st.wrapping_mul(0x2545F4914F6CDD1D) >> 11) as f64 / (1u64 << 53) as f64) as f32
+            };
+            let az = next() * 360.0 - 180.0;
+            let el = next() * 180.0 - 90.0;
+            let dir = dir_from_az_el(az, el);
+            let ref_w = base.weights(dir, 4);
+            let (fast_w, cnt) = base.weights4(dir);
+            assert_eq!(cnt, ref_w.len(), "az={az} el={el} 命中个数不等");
+            for j in 0..cnt {
+                assert!(
+                    (fast_w[j].1 - ref_w[j].1).abs() < 1e-5,
+                    "az={az} el={el} 权重偏差：fast={:?} vs ref={:?}",
+                    &fast_w[..cnt],
+                    ref_w
                 );
             }
         }

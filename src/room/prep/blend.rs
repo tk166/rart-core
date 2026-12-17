@@ -85,10 +85,9 @@ impl MaterialBlender for AreaWeightedMix {
             }
         }
 
-        // 每个 patch 生成一个等效材质
-        let mut created = Vec::new();
-        let mut patch_to_mat = vec![0u32; np];
-        let mut next_id = materials.materials.len() as u32;
+        // 每个 patch 生成一个等效材质（先全部写入 BTreeMap，再统一按最终字典序回查真实 material_id，
+        // 避免已有材质名字典序晚于 "Equivalent_P..." 或 p>=10 时下标全部错位）
+        let mut created = Vec::with_capacity(np);
         for p in 0..np {
             let area = patch_area[p].max(1e-12);
             let name = format!("Equivalent_P{p}");
@@ -102,9 +101,14 @@ impl MaterialBlender for AreaWeightedMix {
                 transmission_loss: Vec::new(),
             });
             created.push(name);
-            patch_to_mat[p] = next_id;
-            next_id += 1;
         }
+        let name_to_id: std::collections::HashMap<String, u32> = materials
+            .materials
+            .keys()
+            .enumerate()
+            .map(|(i, k)| (k.clone(), i as u32))
+            .collect();
+        let patch_to_mat: Vec<u32> = created.iter().map(|n| name_to_id[n]).collect();
 
         // 重写每个三角形的材质 id
         for t in 0..mesh.num_triangles() {
@@ -186,8 +190,12 @@ impl MaterialBlender for ClusterMix {
             assign[p] = best.1;
         }
 
-        // 每类合成一个材质
-        let mut created = Vec::new();
+        // 每类合成一个材质（同样在 BTreeMap 写入后按最终键序反查真实 material_id）
+        let mut absorbed_before = vec![0.0f64; nb];
+        for p in 0..np {
+            for b in 0..nb { absorbed_before[b] += patch_alpha[p][b] * patch_area[p]; }
+        }
+        let mut created = Vec::with_capacity(k);
         for ci in 0..k {
             let mut area = 0.0f64;
             let mut acc = vec![0.0f64; nb];
@@ -204,17 +212,34 @@ impl MaterialBlender for ClusterMix {
             });
             created.push(name);
         }
-        let base = materials.materials.len() as u32 - k as u32;
+        let name_to_id: std::collections::HashMap<String, u32> = materials
+            .materials
+            .keys()
+            .enumerate()
+            .map(|(i, k)| (k.clone(), i as u32))
+            .collect();
+        let cluster_to_mat: Vec<u32> = created.iter().map(|n| name_to_id[n]).collect();
         for t in 0..mesh.num_triangles() {
             let p = mesh.patch_ids[t] as usize;
-            mesh.material_ids[t] = base + assign[p] as u32;
+            mesh.material_ids[t] = cluster_to_mat[assign[p]];
         }
+        let mut absorbed_after = vec![0.0f64; nb];
+        for t in 0..mesh.num_triangles() {
+            let m = &materials.materials[&mat_name(materials, mesh.material_ids[t])];
+            let a = mesh.tri_area(t) as f64;
+            for b in 0..nb { absorbed_after[b] += m.absorption[b] * a; }
+        }
+        let rel: Vec<f64> = (0..nb)
+            .map(|b| if absorbed_before[b].abs() > 1e-12 {
+                (absorbed_after[b] - absorbed_before[b]).abs() / absorbed_before[b]
+            } else { 0.0 })
+            .collect();
 
         BlendReport {
             patches_before: before,
             patches_after: np,
             created_materials: created,
-            absorbed_energy_rel_error: vec![0.0; nb], // 见下方 TODO
+            absorbed_energy_rel_error: rel,
         }
     }
 }
@@ -227,4 +252,49 @@ fn mat_name(materials: &Materials, id: u32) -> String {
         .nth(id as usize)
         .cloned()
         .unwrap_or_else(|| panic!("材质 id {id} 越界（共 {} 个）", materials.materials.len()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::BTreeMap;
+
+    #[test]
+    fn blend_preserves_material_ids_when_names_sort_after_generated_prefix() {
+        // 已有材质名 "plaster" / "wood" 字典序均在 "Equivalent_P*" / "Cluster_C*" 之后；
+        // 旧代码假定新材质插在末尾，会导致 material_ids 全部错位！
+        let mut mats = BTreeMap::new();
+        mats.insert("plaster".into(), crate::bundle::Material {
+            absorption: vec![0.10, 0.10],
+            scattering: vec![0.10, 0.10],
+            transmission_loss: vec![],
+        });
+        mats.insert("wood".into(), crate::bundle::Material {
+            absorption: vec![0.80, 0.80],
+            scattering: vec![0.20, 0.20],
+            transmission_loss: vec![],
+        });
+        let mut materials = Materials {
+            band_centers_hz: vec![500.0, 1000.0],
+            materials: mats,
+        };
+        let mut mesh = Mesh {
+            vertices: vec![0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 1.0, 1.0, 0.0],
+            triangles: vec![0, 1, 2, 1, 3, 2],
+            patch_ids: vec![0, 1],
+            material_ids: vec![0, 1], // tri0 -> plaster(0.1), tri1 -> wood(0.8)
+        };
+        let rep = AreaWeightedMix.blend(&mut mesh, &mut materials);
+        assert!(rep.absorbed_energy_rel_error.iter().all(|&e| e < 1e-9),
+                "AreaWeightedMix 能量不守恒：{:?}", rep.absorbed_energy_rel_error);
+        assert_eq!(mat_name(&materials, mesh.material_ids[0]), "Equivalent_P0");
+        assert_eq!(mat_name(&materials, mesh.material_ids[1]), "Equivalent_P1");
+        assert!((materials.materials["Equivalent_P0"].absorption[0] - 0.10).abs() < 1e-9);
+        assert!((materials.materials["Equivalent_P1"].absorption[0] - 0.80).abs() < 1e-9);
+
+        // 再验 ClusterMix
+        let rep2 = ClusterMix { k: 2 }.blend(&mut mesh, &mut materials);
+        assert!(rep2.absorbed_energy_rel_error.iter().all(|&e| e < 1e-9),
+                "ClusterMix 能量不守恒：{:?}", rep2.absorbed_energy_rel_error);
+    }
 }

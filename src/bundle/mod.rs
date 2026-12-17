@@ -33,8 +33,8 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
-/// 当前写入器支持的格式版本。
-pub const FORMAT_VERSION: Version = Version { major: 1, minor: 0 };
+/// 当前写入器支持的格式版本（v1.1：向后兼容全部 v1.0 产物，新增可选元数据字段与严格校验）。
+pub const FORMAT_VERSION: Version = Version { major: 1, minor: 1 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Version {
@@ -88,6 +88,28 @@ pub struct Recipe {
     /// 频段中心频率（Hz）
     #[serde(default)]
     pub band_centers_hz: Vec<f64>,
+    // ── v1.1 可选契约扩展（全部 #[serde(default)]，老 v1.0 产物无痛兼容）──
+    /// 声学口径（如 `"iso"` / `"raves"`）
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub convention: Option<String>,
+    /// 空气吸收参数：温度（°C）、相对湿度（%）、频带取值口径（`"center"` / `"lower"`）
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub air_temperature_c: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub air_humidity_pct: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub air_band_eval: Option<String>,
+    /// ART 采样器与共面跳过模式
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sampler: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub skip_mode: Option<String>,
+    /// `patches.bin` 内容指纹（FNV-1a64），用于跨流程绑定几何版本
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub geom_hash: Option<String>,
+    /// 可选参考 HRTF 标识（文件名或数据集名）
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hrtf_ref: Option<String>,
 }
 
 // ─────────────────────────────────────────────────────────────
@@ -127,6 +149,11 @@ impl Materials {
         if self.band_centers_hz.is_empty() {
             return Err("band_centers_hz 不能为空".into());
         }
+        for (i, &fc) in self.band_centers_hz.iter().enumerate() {
+            if !fc.is_finite() || fc <= 0.0 {
+                return Err(format!("band_centers_hz[{i}] = {fc} 非法（必须有限且 > 0）"));
+            }
+        }
         let n = self.band_centers_hz.len();
         for (name, m) in &self.materials {
             if m.absorption.len() != n {
@@ -134,11 +161,39 @@ impl Materials {
                     "材质 {name} 的 absorption 长度 {} ≠ 频段数 {n}", m.absorption.len()
                 ));
             }
-            // scattering 允许缺省（空 = 全 0），但非空时必须等长
-            if !m.scattering.is_empty() && m.scattering.len() != n {
-                return Err(format!(
-                    "材质 {name} 的 scattering 长度 {} ≠ 频段数 {n}", m.scattering.len()
-                ));
+            for (i, &a) in m.absorption.iter().enumerate() {
+                if !a.is_finite() || !(0.0..=1.0).contains(&a) {
+                    return Err(format!("材质 {name}.absorption[{i}] = {a} 超出 [0,1]"));
+                }
+            }
+            // scattering 允许缺省（空 = 全 0），但非空时必须等长且在 [0,1]
+            if !m.scattering.is_empty() {
+                if m.scattering.len() != n {
+                    return Err(format!(
+                        "材质 {name} 的 scattering 长度 {} ≠ 频段数 {n}", m.scattering.len()
+                    ));
+                }
+                for (i, &s) in m.scattering.iter().enumerate() {
+                    if !s.is_finite() || !(0.0..=1.0).contains(&s) {
+                        return Err(format!("材质 {name}.scattering[{i}] = {s} 超出 [0,1]"));
+                    }
+                }
+            }
+            // transmission_loss 允许缺省（空 = 不透射），非空时必须等长且有限非负
+            if !m.transmission_loss.is_empty() {
+                if m.transmission_loss.len() != n {
+                    return Err(format!(
+                        "材质 {name} 的 transmission_loss 长度 {} ≠ 频段数 {n}",
+                        m.transmission_loss.len()
+                    ));
+                }
+                for (i, &tl) in m.transmission_loss.iter().enumerate() {
+                    if !tl.is_finite() || tl < 0.0 {
+                        return Err(format!(
+                            "材质 {name}.transmission_loss[{i}] = {tl} 非法（必须有限且 ≥ 0）"
+                        ));
+                    }
+                }
             }
         }
         Ok(())
@@ -166,7 +221,20 @@ impl Materials {
         if key != "Frequencies" {
             return Err(format!("materials.csv 第一行必须以 Frequencies 开头，实际 {key:?}"));
         }
-        let bands: Vec<f64> = it.filter_map(|s| s.trim().parse().ok()).collect();
+        let mut bands = Vec::new();
+        for tok in it {
+            let s = tok.trim();
+            if s.is_empty() || s == "transmission_loss" {
+                continue;
+            }
+            let v: f64 = s
+                .parse()
+                .map_err(|_| format!("materials.csv 首行含非法频率 {s:?}"))?;
+            if !v.is_finite() || v <= 0.0 {
+                return Err(format!("materials.csv 首行频率 {v} 必须有限且 > 0"));
+            }
+            bands.push(v);
+        }
         if bands.is_empty() {
             return Err("materials.csv 首行缺少频段中心频率".into());
         }
@@ -179,16 +247,32 @@ impl Materials {
         let mut expect_s: std::collections::HashSet<String> = Default::default();
         let mut expect_t: std::collections::HashSet<String> = Default::default();
 
-        for line in lines {
+        for (line_no, line) in lines.enumerate() {
             let cols: Vec<&str> = line.split(',').collect();
             let name = cols.first().map(|s| s.trim()).unwrap_or("").to_string();
-            let coeffs: Vec<f64> = cols
-                .iter()
-                .enumerate()
-                .skip(1)
-                .filter(|(i, _)| Some(*i) != tl_col)
-                .filter_map(|(_, s)| s.trim().parse().ok())
-                .collect();
+            let mut coeffs = Vec::new();
+            for (i, raw) in cols.iter().enumerate().skip(1) {
+                if Some(i) == tl_col {
+                    continue;
+                }
+                let s = raw.trim();
+                if s.is_empty() {
+                    continue;
+                }
+                let v: f64 = s.parse().map_err(|_| {
+                    format!(
+                        "materials.csv 第 {} 行（材质 {name}）含无法解析的数值 {s:?}",
+                        line_no + 2
+                    )
+                })?;
+                if !v.is_finite() {
+                    return Err(format!(
+                        "materials.csv 第 {} 行（材质 {name}）含非有限值 {s:?}",
+                        line_no + 2
+                    ));
+                }
+                coeffs.push(v);
+            }
             let full = if coeffs.len() == 1 {
                 vec![coeffs[0]; bands.len()]
             } else if coeffs.len() == bands.len() {
@@ -673,21 +757,36 @@ impl Bundle {
             Ok(())
         };
 
-        put(Self::PATCHES, &self.geometry.to_bytes())?;
-        put(Self::MATERIALS, serde_json::to_vec_pretty(&self.materials).unwrap().as_slice())?;
-        put(Self::POLES, serde_json::to_vec_pretty(&self.poles).unwrap().as_slice())?;
-        put(Self::TOPOLOGY, serde_json::to_vec_pretty(&self.topology).unwrap().as_slice())?;
+        let patches_bytes = self.geometry.to_bytes();
+        if m.recipe.geom_hash.is_none() {
+            m.recipe.geom_hash = Some(fnv1a64_hex(&patches_bytes));
+        }
+        let mat_bytes = serde_json::to_vec_pretty(&self.materials)
+            .map_err(|e| format!("序列化 materials 失败: {e}"))?;
+        let pole_bytes = serde_json::to_vec_pretty(&self.poles)
+            .map_err(|e| format!("序列化 poles 失败: {e}"))?;
+        let topo_bytes = serde_json::to_vec_pretty(&self.topology)
+            .map_err(|e| format!("序列化 topology 失败: {e}"))?;
+
+        put(Self::PATCHES, &patches_bytes)?;
+        put(Self::MATERIALS, &mat_bytes)?;
+        put(Self::POLES, &pole_bytes)?;
+        put(Self::TOPOLOGY, &topo_bytes)?;
         if let Some(k) = &self.kernels {
-            put(Self::KERNELS, serde_json::to_vec_pretty(k).unwrap().as_slice())?;
+            // H5-2：写紧凑 JSON（兼容既有 pretty JSON 读端，大幅减少大矩阵空白膨胀）
+            let kb = serde_json::to_vec(k)
+                .map_err(|e| format!("序列化 kernels 失败: {e}"))?;
+            put(Self::KERNELS, &kb)?;
         }
         // manifest 最后写：此时 files 已齐
-        let mj = serde_json::to_vec_pretty(&m).unwrap();
+        let mj = serde_json::to_vec_pretty(&m)
+            .map_err(|e| format!("序列化 manifest 失败: {e}"))?;
         std::fs::write(dir.join(Self::MANIFEST), &mj)
             .map_err(|e| format!("写 manifest 失败: {e}"))?;
         Ok(())
     }
 
-    /// 从目录读入，并校验版本与校验和。
+    /// 从目录读入，并校验版本、文件完整性、字节数、校验和及数据结构自洽性。
     pub fn read(dir: impl AsRef<Path>) -> Result<Self, String> {
         let dir = dir.as_ref();
         let mj = std::fs::read(dir.join(Self::MANIFEST))
@@ -695,7 +794,7 @@ impl Bundle {
         let manifest: Manifest =
             serde_json::from_slice(&mj).map_err(|e| format!("解析 manifest 失败: {e}"))?;
 
-        // 版本：major 必须一致
+        // 版本：major 必须一致；minor 兼容（v1.0 / v1.1 互通）
         if manifest.version.major != FORMAT_VERSION.major {
             return Err(format!(
                 "格式 major 版本不兼容：产物 {} ≠ 本程序 {}",
@@ -704,15 +803,23 @@ impl Bundle {
         }
 
         let read = |name: &str| -> Result<Vec<u8>, String> {
-            let b = std::fs::read(dir.join(name)).map_err(|e| format!("读 {name} 失败: {e}"))?;
-            if let Some(e) = manifest.files.get(name) {
-                let got = fnv1a64_hex(&b);
-                if got != e.fnv1a64 {
-                    return Err(format!(
-                        "{name} 校验和不符（产物 {} ≠ 实际 {got}）—— 文件已损坏",
-                        e.fnv1a64
-                    ));
-                }
+            let e = manifest.files.get(name).ok_or_else(|| {
+                format!("manifest.files 缺少必需文件 {name} 的完整性记录")
+            })?;
+            let b = std::fs::read(dir.join(name)).map_err(|err| format!("读 {name} 失败: {err}"))?;
+            if b.len() as u64 != e.bytes {
+                return Err(format!(
+                    "{name} 字节数不符（产物 {} B ≠ 实际 {} B）—— 文件已损坏",
+                    e.bytes,
+                    b.len()
+                ));
+            }
+            let got = fnv1a64_hex(&b);
+            if got != e.fnv1a64 {
+                return Err(format!(
+                    "{name} 校验和不符（产物 {} ≠ 实际 {got}）—— 文件已损坏",
+                    e.fnv1a64
+                ));
             }
             Ok(b)
         };
@@ -724,21 +831,25 @@ impl Bundle {
             .map_err(|e| format!("解析 poles 失败: {e}"))?;
         let topology: Topology = serde_json::from_slice(&read(Self::TOPOLOGY)?)
             .map_err(|e| format!("解析 topology 失败: {e}"))?;
-        let kernels = manifest
-            .files
-            .contains_key(Self::KERNELS)
-            .then(|| serde_json::from_slice(&read(Self::KERNELS).unwrap_or_default()))
-            .transpose()
-            .map_err(|e| format!("解析 kernels 失败: {e}"))?;
+        // H5-2：严禁 `.unwrap_or_default()` 吞掉 `kernels.bin` 的校验和与 I/O 错误
+        let kernels = if manifest.files.contains_key(Self::KERNELS) {
+            let kb = read(Self::KERNELS)?;
+            let k: Csr = serde_json::from_slice(&kb)
+                .map_err(|e| format!("解析 kernels 失败: {e}"))?;
+            k.validate()?;
+            Some(k)
+        } else {
+            None
+        };
 
         materials.validate()?;
         geometry.validate()?;
+        if !poles.modes.is_empty() {
+            let np = poles.modes[0].left.len();
+            poles.validate(np)?;
+        }
         // 路径表与几何必须自洽（这对不上的话运行时索引会越界）
         if let Some(t) = &poles.paths {
-            // ⚠️ `[既有 bug，2026-12-11 修]` 这里原来传 `geometry.num_triangles()`，
-            // 但 `PathTable::pairs` 是 **patch × patch**（见结构体文档与 `bake` 的写入侧）。
-            // 只有"1 patch"的退化场景两者才相等 ⇒ 真实房间（patch ≪ 三角形）一读就报
-            // 「pairs 长度 36 ≠ numNodes² = 144」。`[实测]` 6 patch / 12 三角形首次触发。
             let n = geometry.num_patches();
             t.check(&t.pairs.iter().map(|s| s.map(|v| v as i32).unwrap_or(-1)).collect::<Vec<_>>(), n)?;
             let np = poles.modes.first().map_or(0, |m| m.left.len());
@@ -910,5 +1021,92 @@ wall,20,25,30,35,40,45,
         let csv = "Frequencies,125,250\nwall,0.1,0.2\n";
         assert!(Materials::from_raves_csv_str(csv, true).is_err());
         assert!(Materials::from_raves_csv_str(csv, false).is_ok());
+    }
+
+    #[test]
+    fn from_raves_csv_rejects_corrupted_numbers_and_out_of_range() {
+        let bad_num = "Frequencies,125,250\nwall,0.1,oops\nwall,0.1,0.2\n";
+        assert!(Materials::from_raves_csv_str(bad_num, true).is_err());
+        let bad_range = "Frequencies,125,250\nwall,1.5,0.2\nwall,0.1,0.2\n";
+        assert!(Materials::from_raves_csv_str(bad_range, true).is_err());
+    }
+
+    #[test]
+    fn bundle_v1_0_backward_compat_and_h5_2_corrupted_kernels_rejected() {
+        let dir = std::env::temp_dir().join(format!("rart_bundle_v11_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut mats = BTreeMap::new();
+        mats.insert("w".into(), Material {
+            absorption: vec![0.2; 6],
+            scattering: vec![0.1; 6],
+            transmission_loss: vec![],
+        });
+        let b = Bundle {
+            manifest: Manifest {
+                version: FORMAT_VERSION,
+                created_at: "0".into(),
+                generator: "test".into(),
+                files: BTreeMap::new(),
+                recipe: Recipe::default(),
+            },
+            geometry: Geometry {
+                vertices: vec![0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0],
+                triangles: vec![0, 1, 2],
+                normals: vec![0.0, 0.0, 1.0],
+                patch_ids: vec![0],
+                material_ids: vec![0],
+            },
+            materials: Materials {
+                band_centers_hz: vec![125.0, 250.0, 500.0, 1000.0, 2000.0, 4000.0],
+                materials: mats,
+            },
+            poles: Poles {
+                modes: vec![Mode { band: 1, t60: 1.0, left: vec![1.0], right: vec![1.0] }],
+                modes_per_band: BTreeMap::from([(1, 1)]),
+                band_summary: Vec::new(),
+                paths: None,
+            },
+            kernels: Some(Csr {
+                rows: 1,
+                cols: 1,
+                indptr: vec![0, 1],
+                indices: vec![0],
+                data: vec![0.5],
+            }),
+            topology: Topology::default(),
+        };
+        b.write(&dir).expect("write v1.1 bundle");
+
+        // 1. v1.1 正常往返 + geom_hash 已自动填充
+        let back = Bundle::read(&dir).expect("read v1.1 bundle");
+        assert_eq!(back.manifest.version, Version { major: 1, minor: 1 });
+        assert!(back.manifest.recipe.geom_hash.is_some());
+        assert!(back.kernels.is_some());
+
+        // 2. 模拟老 v1.0 manifest（无 v1.1 新字段）必须无痛读回
+        let mf_path = dir.join(Bundle::MANIFEST);
+        let mut v: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&mf_path).unwrap()).unwrap();
+        v["version"]["minor"] = serde_json::json!(0);
+        if let Some(rec) = v["recipe"].as_object_mut() {
+            rec.remove("geom_hash");
+            rec.remove("convention");
+        }
+        std::fs::write(&mf_path, serde_json::to_vec_pretty(&v).unwrap()).unwrap();
+        let back_v10 = Bundle::read(&dir).expect("read legacy v1.0 bundle");
+        assert_eq!(back_v10.manifest.version, Version { major: 1, minor: 0 });
+
+        // 3. H5-2：篡改 kernels.bin 必须直接报校验和/字节数错，不得静默吞掉
+        let kp = dir.join(Bundle::KERNELS);
+        let mut kb = std::fs::read(&kp).unwrap();
+        kb[0] ^= 0xFF;
+        std::fs::write(&kp, &kb).unwrap();
+        let err = Bundle::read(&dir).expect_err("corrupted kernels.bin must fail");
+        assert!(
+            err.contains("校验和不符"),
+            "期望明确的校验和错误，实得：{err}"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

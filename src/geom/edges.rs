@@ -454,20 +454,65 @@ pub fn diffraction_paths_patch_self(
     min_excess: f64, exclude: &[u32], require_shadow: bool,
     check: &dyn Fn(V3) -> bool,
 ) -> Vec<DiffPath> {
-    use std::collections::HashMap;
+    // 一次性计算连通体并用 O(1) 谓词按 patch + 连通体自排除，保留真实原始 `edge: i` 索引
     let mesh = occ.mesh;
-    // patch → 三角形列表（一次构建，所有棱复用）
-    let mut by_patch: HashMap<u32, Vec<u32>> = HashMap::new();
-    for (t, &pid) in mesh.patches.iter().enumerate() {
-        by_patch.entry(pid).or_default().push(t as u32);
+    let comp = triangle_components(mesh);
+    let direct = norm(sub(pr, ps));
+    if require_shadow && !occ.blocked_excluding(ps, pr, None, exclude) {
+        return Vec::new();
+    }
+    let mut ex_mask = vec![false; mesh.faces.len()];
+    for &t in exclude {
+        if let Some(slot) = ex_mask.get_mut(t as usize) { *slot = true; }
     }
     let mut out = Vec::new();
-    for e in edges.iter() {
-        let pid = mesh.patches.get(e.t1).copied().unwrap_or(u32::MAX);
-        let self_faces = by_patch.get(&pid).cloned().unwrap_or_default();
-        out.extend(diffraction_paths_self(
-            occ, std::slice::from_ref(e), ps, pr, min_excess, exclude, &self_faces,
-            require_shadow, check));
+    for (i, e) in edges.iter().enumerate() {
+        let q = fermat_point(e, ps, pr);
+        let s = norm(sub(ps, q));
+        let r = norm(sub(q, pr));
+        if s < 1e-9 || r < 1e-9 { continue }
+        let excess = s + r - direct;
+        if excess < min_excess { continue }
+        let skip = if e.boundary { Some((e.t1, e.t1)) } else { Some((e.t1, e.t2)) };
+        if is_junction_at(mesh, e, q, 1e-3) { continue }
+        if !check(q) { continue }
+        let edge_pid = mesh.patches.get(e.t1).copied().unwrap_or(u32::MAX);
+        let edge_cid = comp.get(e.t1).copied();
+        let is_ex = |t: usize| -> bool {
+            ex_mask.get(t).copied().unwrap_or(false)
+                || mesh.patches.get(t).copied() == Some(edge_pid)
+                || (edge_cid.is_some() && comp.get(t).copied() == edge_cid)
+        };
+        if occ.blocked_pred(ps, q, skip, is_ex) || occ.blocked_pred(q, pr, skip, is_ex) { continue }
+        let t1 = {
+            let mid = mul(add(e.a, e.b), 0.5);
+            let cen = {
+                let [p0, p1, p2] = mesh.tri(e.t1);
+                mul(add(add(p0, p1), p2), 1.0 / 3.0)
+            };
+            let d = sub(cen, mid);
+            let proj = sub(d, mul(e.dir, dot(d, e.dir)));
+            let ln = norm(proj);
+            if ln > 1e-9 { mul(proj, 1.0 / ln) } else { unit(cross(e.n1, e.dir)) }
+        };
+        let t2 = cross(e.dir, t1);
+        let ang = |v: V3| -> f64 {
+            let proj = sub(v, mul(e.dir, dot(v, e.dir)));
+            let a = dot(proj, t2).atan2(dot(proj, t1));
+            if a < 0.0 { a + 2.0 * std::f64::consts::PI } else { a }
+        };
+        let sin2_of = |from: V3| -> f64 {
+            let d = sub(from, q);
+            let ln = norm(d).max(1e-12);
+            let c = dot(d, e.dir) / ln;
+            (1.0 - c * c).clamp(0.0, 1.0)
+        };
+        let sin2_beta0 = sin2_of(ps).max(sin2_of(pr));
+        out.push(DiffPath {
+            edge: i, point: q, s, r, length: s + r, excess,
+            wedge_n: e.wedge_n, phi_s: ang(sub(ps, q)), phi_r: ang(sub(pr, q)),
+            sin2_beta0,
+        });
     }
     out.sort_by(|a, b| a.excess.total_cmp(&b.excess));
     out
@@ -505,6 +550,10 @@ pub fn diffraction_paths_self(
     if require_shadow && !occ.blocked_excluding(ps, pr, None, exclude) {
         return Vec::new(); // 受照区 ⇒ 不算衍射（RAC 的门；此处**只**看 `exclude`）
     }
+    let mut ex_mask = vec![false; mesh.faces.len()];
+    for &t in exclude.iter().chain(self_faces.iter()) {
+        if let Some(slot) = ex_mask.get_mut(t as usize) { *slot = true; }
+    }
     let mut out = Vec::new();
     for (i, e) in edges.iter().enumerate() {
         let q = fermat_point(e, ps, pr);
@@ -518,22 +567,13 @@ pub fn diffraction_paths_self(
         // ⛔ **junction edge**：衍射点压在别的面上（如立在地板上的隔板底边）⇒ 没有声影边界，不计入。
         if is_junction_at(mesh, e, q, 1e-3) { continue }
         if !check(q) { continue }
-        // 可见性：`exclude`（外部指定）∪ `self_faces`（调用方指定）∪ **棱所属连通体**
-        //
-        // `[2026-12-14 统一口径]` 以前"物件自身"要靠调用方传 `self_faces`（`--diff-patch-self` 用整个
-        // patch）或干脆不传（`--diffraction`）。两者都错：
-        //   * 不传 ⇒ 物体自己挡住自己的棱（RS6：箱体的另一半顶面三角挡住"棱→接收" ⇒ **顶棱全丢**）；
-        //   * 传 patch ⇒ patch 常覆盖整间房的所有墙（按 `usemtl` 分组）⇒ 墙不再遮挡，真实场景造出假路径。
-        // 正确口径：按**几何连通体**（共享边并查集）——箱子、隔板、墙各自成一体，与材质/分组无关。
-        let vis_ex: Vec<u32> = {
-            let mut v = exclude.to_vec();
-            v.extend_from_slice(self_faces);
-            if let Some(&cid) = comp.get(e.t1) {
-                v.extend_from_slice(&component_tris(&comp, cid));
-            }
-            v
+        // O(1) 谓词排除：`exclude` ∪ `self_faces` ∪ 棱所属连通体（消除每边分配 Vec + O(T) 线性扫描）
+        let edge_cid = comp.get(e.t1).copied();
+        let is_ex = |t: usize| -> bool {
+            ex_mask.get(t).copied().unwrap_or(false)
+                || (edge_cid.is_some() && comp.get(t).copied() == edge_cid)
         };
-        if occ.blocked_excluding(ps, q, skip, &vis_ex) || occ.blocked_excluding(q, pr, skip, &vis_ex) { continue }
+        if occ.blocked_pred(ps, q, skip, is_ex) || occ.blocked_pred(q, pr, skip, is_ex) { continue }
         // 垂直边平面内的方位角参考 `t1` = **指向材料一侧**的几何方向。
         //
         // ⚠️ `[实测 bug 2026-12-12]` 原来用 `t1 = unit(cross(n1, dir))`——它**随三角形绕序翻转**。

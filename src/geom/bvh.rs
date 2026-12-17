@@ -190,6 +190,17 @@ impl Bvh {
         &self, mesh: &MeshData, o: V3, d: V3, tmin: f64, tmax: f64,
         skip: Option<(usize, usize)>, exclude: &[u32],
     ) -> bool {
+        if exclude.is_empty() {
+            return self.any_hit(mesh, o, d, tmin, tmax, skip);
+        }
+        self.any_hit_pred(mesh, o, d, tmin, tmax, skip, |t| exclude.contains(&(t as u32)))
+    }
+
+    /// 按 O(1) 谓词 `is_excluded(tri_idx)` 排除三角形的 BVH 命中查询（避免对整连通体做线性 `contains`）。
+    pub fn any_hit_pred<F: Fn(usize) -> bool>(
+        &self, mesh: &MeshData, o: V3, d: V3, tmin: f64, tmax: f64,
+        skip: Option<(usize, usize)>, is_excluded: F,
+    ) -> bool {
         if self.nodes.is_empty() { return false }
         let inv = [1.0 / d[0], 1.0 / d[1], 1.0 / d[2]];
         let mut stack: Vec<u32> = Vec::with_capacity(64);
@@ -201,7 +212,7 @@ impl Bvh {
                 for i in 0..nd.count {
                     let t = self.tris[(nd.start + i) as usize] as usize;
                     if let Some((a, b)) = skip { if t == a || t == b { continue } }
-                    if exclude.contains(&(t as u32)) { continue }
+                    if is_excluded(t) { continue }
                     if let Some(hit) = ray_tri(o, d, mesh.tri(t), tmin) {
                         if hit <= tmax { return true }
                     }
@@ -388,6 +399,17 @@ impl<'a> Occluder<'a> {
         if len < 1e-12 { return false }
         let dn = [d[0] / len, d[1] / len, d[2] / len];
         self.bvh.any_hit_ex(self.mesh, p, dn, 1e-6, len - 1e-6, skip, exclude)
+    }
+
+    /// 线段 `p → q` 是否被挡，按 O(1) 谓词排除三角形（供连通体/patch 自排除使用）。
+    pub fn blocked_pred<F: Fn(usize) -> bool>(
+        &self, p: V3, q: V3, skip: Option<(usize, usize)>, is_excluded: F,
+    ) -> bool {
+        let d = [q[0] - p[0], q[1] - p[1], q[2] - p[2]];
+        let len = (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt();
+        if len < 1e-12 { return false }
+        let dn = [d[0] / len, d[1] / len, d[2] / len];
+        self.bvh.any_hit_pred(self.mesh, p, dn, 1e-6, len - 1e-6, skip, is_excluded)
     }
 
     pub fn blocked(&self, p: V3, q: V3, skip: Option<(usize, usize)>) -> bool {

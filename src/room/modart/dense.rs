@@ -128,19 +128,20 @@ impl PoleSolver for DenseSolver {
             ));
         }
 
-        // 组装：只保留**实数**极点（MoD-ART 的 RAVES 模式要求实极点；
-        // raves 也是这么过滤的，见 decomposition.py:imaginary_part_thresh）
+        // 组装：只保留**正实数**极点（与 ArpackSolver 默认 PoleRetain::RealPositive 口径一致）
         let mut pairs: Vec<(f64, Vec<Complex64>, Vec<Complex64>)> = Vec::new();
         let mut i = 0usize;
         while i < n {
             if wi[i].abs() < 1e-7 {
-                // 实极点
+                // 正实极点
                 let lam = wr[i];
-                let v: Vec<Complex64> = (0..n)
-                    .map(|r| Complex64::new(vr[i * n + r], 0.0)).collect();
-                let w: Vec<Complex64> = (0..n)
-                    .map(|r| Complex64::new(vl[i * n + r], 0.0)).collect();
-                pairs.push((lam, v, w));
+                if lam > 0.0 {
+                    let v: Vec<Complex64> = (0..n)
+                        .map(|r| Complex64::new(vr[i * n + r], 0.0)).collect();
+                    let w: Vec<Complex64> = (0..n)
+                        .map(|r| Complex64::new(vl[i * n + r], 0.0)).collect();
+                    pairs.push((lam, v, w));
+                }
                 i += 1;
             } else {
                 // 共轭对：跳过（要复极点的话得另外表达，RAC 当前不支持）
@@ -148,8 +149,9 @@ impl PoleSolver for DenseSolver {
             }
         }
 
-        // 按 |λ| 降序（= T60 降序），与 raves 的 poles_order 一致
+        // 按 |λ| 降序（= T60 降序），按调用方请求的 k 截断
         pairs.sort_by(|a, b| b.0.abs().total_cmp(&a.0.abs()));
+        pairs.truncate(k);
 
         let mut set = PoleSet::default();
         for (lam, mut v, mut w) in pairs {

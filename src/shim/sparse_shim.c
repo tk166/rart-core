@@ -24,42 +24,6 @@ struct sa_sparse_lu {
     double *data;
 };
 
-// 默认符号选项（与 SDK 的 `_SparseDefaultSymbolicFactorOptions` 逐字段一致）
-static SparseSymbolicFactorOptions default_symbolic_options(void) {
-    SparseSymbolicFactorOptions o;
-    memset(&o, 0, sizeof(o));
-    o.control = SparseDefaultControl;
-    // 排序算法可由环境变量覆盖，用于扫参（见 examples/lu_order.rs）
-    const char *ord = getenv("SA_SPARSE_ORDER");
-    int om = SparseOrderDefault;
-    if (ord) {
-        switch (atoi(ord)) {
-        case 1: om = SparseOrderUser; break;
-        case 2: om = SparseOrderAMD; break;
-        case 3: om = SparseOrderMetis; break;
-        case 4: om = SparseOrderCOLAMD; break;
-        default: om = SparseOrderDefault; break;
-        }
-    }
-    o.orderMethod = om;
-    o.order = NULL;
-    o.ignoreRowsAndColumns = NULL;
-    o.malloc = malloc;   // ⚠️ 必须给，全零会 SIGSEGV
-    o.free = free;
-    return o;
-}
-
-static SparseNumericFactorOptions default_numeric_options(void) {
-    SparseNumericFactorOptions o;
-    memset(&o, 0, sizeof(o));
-    o.control = SparseDefaultControl;
-    o.scalingMethod = SparseScalingDefault;
-    o.scaling = NULL;
-    o.pivotTolerance = 0.01;
-    o.zeroTolerance = 1e-4 * __DBL_EPSILON__;
-    return o;
-}
-
 // 返回 0 成功；负数为错误码。
 int sa_sparse_lu_create(long n,
                         const long *column_starts,   // 长度 n+1
@@ -70,17 +34,26 @@ int sa_sparse_lu_create(long n,
                         void **out_handle) {
     if (n <= 0 || !column_starts || !row_indices || !values || !out_handle) return -1;
     long nnz = column_starts[n];
+    if (nnz < 0) return -1;
 
     struct sa_sparse_lu *h = (struct sa_sparse_lu *)calloc(1, sizeof(*h));
     if (!h) return -2;
 
-    h->columnStarts = (long *)malloc((n + 1) * sizeof(long));
-    h->rowIndices = (int *)malloc((nnz > 0 ? nnz : 1) * sizeof(int));
-    h->data = (double *)malloc((nnz > 0 ? nnz : 1) * sizeof(double));
-    if (!h->columnStarts || !h->rowIndices || !h->data) { free(h); return -3; }
-    memcpy(h->columnStarts, column_starts, (n + 1) * sizeof(long));
-    memcpy(h->rowIndices, row_indices, (size_t)nnz * sizeof(int));
-    memcpy(h->data, values, (size_t)nnz * sizeof(double));
+    h->columnStarts = (long *)malloc((size_t)(n + 1) * sizeof(long));
+    h->rowIndices = (int *)malloc((size_t)(nnz > 0 ? nnz : 1) * sizeof(int));
+    h->data = (double *)malloc((size_t)(nnz > 0 ? nnz : 1) * sizeof(double));
+    if (!h->columnStarts || !h->rowIndices || !h->data) {
+        free(h->columnStarts);
+        free(h->rowIndices);
+        free(h->data);
+        free(h);
+        return -3;
+    }
+    memcpy(h->columnStarts, column_starts, (size_t)(n + 1) * sizeof(long));
+    if (nnz > 0) {
+        memcpy(h->rowIndices, row_indices, (size_t)nnz * sizeof(int));
+        memcpy(h->data, values, (size_t)nnz * sizeof(double));
+    }
 
     h->matrix.structure.rowCount = (int)n;
     h->matrix.structure.columnCount = (int)n;
@@ -90,20 +63,18 @@ int sa_sparse_lu_create(long n,
     h->matrix.structure.blockSize = 1;
     h->matrix.data = h->data;
 
-    SparseSymbolicFactorOptions sf = default_symbolic_options();
-    SparseNumericFactorOptions nf = default_numeric_options();
     h->factor = SparseFactor((SparseFactorization_t)factor_type, h->matrix);
 
     if (out_status) *out_status = (long)h->factor.status;
     *out_handle = h;
-    (void)sf; (void)nf;
     return 0;
 }
 
 // 解 (A)x = b。返回 0 成功。
 int sa_sparse_lu_solve(void *handle, long n, const double *b, double *x) {
-    if (!handle || !b || !x) return -1;
+    if (!handle || !b || !x || n <= 0) return -1;
     struct sa_sparse_lu *h = (struct sa_sparse_lu *)handle;
+    if ((long)h->matrix.structure.rowCount != n) return -1;
     DenseMatrix_Double rhs, sol;
     memset(&rhs, 0, sizeof(rhs));
     memset(&sol, 0, sizeof(sol));
@@ -148,15 +119,24 @@ int sa_sparse_lu_complex_create(long n,
                                 void **out_handle) {
     if (n <= 0 || !column_starts || !row_indices || !interleaved_re_im || !out_handle) return -1;
     long nnz = column_starts[n];
+    if (nnz < 0) return -1;
 
     struct sa_sparse_lu_complex *h = calloc(1, sizeof(*h));
     if (!h) return -2;
-    h->columnStarts = malloc((n + 1) * sizeof(long));
-    h->rowIndices = malloc((nnz > 0 ? nnz : 1) * sizeof(int));
-    h->data = malloc((nnz > 0 ? nnz : 1) * sizeof(__SPARSE_double_complex));
-    if (!h->columnStarts || !h->rowIndices || !h->data) { free(h); return -3; }
-    memcpy(h->columnStarts, column_starts, (n + 1) * sizeof(long));
-    memcpy(h->rowIndices, row_indices, (size_t)nnz * sizeof(int));
+    h->columnStarts = malloc((size_t)(n + 1) * sizeof(long));
+    h->rowIndices = malloc((size_t)(nnz > 0 ? nnz : 1) * sizeof(int));
+    h->data = malloc((size_t)(nnz > 0 ? nnz : 1) * sizeof(__SPARSE_double_complex));
+    if (!h->columnStarts || !h->rowIndices || !h->data) {
+        free(h->columnStarts);
+        free(h->rowIndices);
+        free(h->data);
+        free(h);
+        return -3;
+    }
+    memcpy(h->columnStarts, column_starts, (size_t)(n + 1) * sizeof(long));
+    if (nnz > 0) {
+        memcpy(h->rowIndices, row_indices, (size_t)nnz * sizeof(int));
+    }
     for (long i = 0; i < nnz; i++) {
         h->data[i] = interleaved_re_im[2*i] + interleaved_re_im[2*i+1] * I;
     }
@@ -177,8 +157,9 @@ int sa_sparse_lu_complex_create(long n,
 
 int sa_sparse_lu_complex_solve(void *handle, long n,
                                const double *b_re_im, double *x_re_im) {
-    if (!handle || !b_re_im || !x_re_im) return -1;
+    if (!handle || !b_re_im || !x_re_im || n <= 0) return -1;
     struct sa_sparse_lu_complex *h = (struct sa_sparse_lu_complex *)handle;
+    if ((long)h->matrix.structure.rowCount != n) return -1;
 
     __SPARSE_double_complex *b = malloc(n * sizeof(__SPARSE_double_complex));
     __SPARSE_double_complex *x = malloc(n * sizeof(__SPARSE_double_complex));

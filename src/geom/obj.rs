@@ -66,16 +66,27 @@ pub fn parse_obj_raw(txt: &str) -> Result<RawObj, String> {
                 out.verts.push(c);
             }
             Some("usemtl") => {
-                cur_mtl = it.next().unwrap_or("default").to_string();
+                // 保留材质名中的空格（避免按空白截断含空格的材质名）
+                let rest = l.strip_prefix("usemtl").unwrap_or("").trim();
+                cur_mtl = if rest.is_empty() { "default".to_string() } else { rest.to_string() };
             }
             Some("f") => {
                 let nv = out.verts.len() as i64;
-                let idx: Vec<u32> = it.filter_map(|t| t.split('/').next())
-                    .filter_map(|s| s.parse::<i64>().ok())
-                    .map(|i| {
-                        if i < 0 { (nv + i).max(0) as u32 } else { (i - 1).max(0) as u32 }
-                    })
-                    .collect();
+                let mut idx = Vec::new();
+                for tok in it {
+                    let head = tok.split('/').next().unwrap_or("");
+                    if head.is_empty() { continue }
+                    let raw: i64 = head
+                        .parse()
+                        .map_err(|_| format!("OBJ 面顶点下标无法解析: {tok:?}"))?;
+                    let zero_based = if raw < 0 { nv + raw } else { raw - 1 };
+                    if zero_based < 0 || zero_based >= nv {
+                        return Err(format!(
+                            "OBJ 面顶点下标 {raw} 越界（当前仅定义了 {nv} 个顶点）"
+                        ));
+                    }
+                    idx.push(zero_based as u32);
+                }
                 for k in 1..idx.len().saturating_sub(1) {
                     out.faces.push([idx[0], idx[k], idx[k + 1]]);
                     out.raw_mtls.push(cur_mtl.clone());
@@ -161,5 +172,15 @@ f 1/1/1 2/2/1 3/3/1 4/4/1
         assert_eq!(raw.verts.len(), 4);
         assert_eq!(raw.faces, vec![[0, 1, 2], [0, 2, 3]]);
         assert_eq!(raw.raw_mtls, vec!["Patch_2_Mat_wood", "Patch_2_Mat_wood"]);
+    }
+
+    #[test]
+    fn parse_obj_raw_rejects_oob_index_and_keeps_spaced_material_name() {
+        let ok_txt = "v 0 0 0\nv 1 0 0\nv 0 1 0\nusemtl Gypsum Board 12mm\nf 1 2 3\n";
+        let raw = parse_obj_raw(ok_txt).unwrap();
+        assert_eq!(raw.raw_mtls, vec!["Gypsum Board 12mm"]);
+
+        let oob_txt = "v 0 0 0\nv 1 0 0\nv 0 1 0\nf 1 2 99\n";
+        assert!(parse_obj_raw(oob_txt).is_err(), "越界顶点下标必须报错");
     }
 }

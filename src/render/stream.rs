@@ -151,23 +151,46 @@ impl BandHistory {
         }
     }
 
-    /// **读进给定缓冲**（不分配）。与 [`Self::read`] 同一口径。
+    /// **读进给定缓冲**（不分配；4 点三次 Lagrange 分数延迟，消除 2 点线性插值在高频的 -3..-16 dB 滚降）。
     pub fn read_into(&self, out: &mut [f64], d: f64) {
         let cap = self.buf.len();
         let i = d.floor() as isize;
         let f = d - i as f64;
         let len = out.len();
+        let get = |back: isize| -> f64 {
+            if back < 0 || back as usize >= cap {
+                0.0
+            } else {
+                let idx = (self.pos + cap - 1 - (back as usize) % cap) % cap;
+                self.buf[idx]
+            }
+        };
+        if f < 1e-12 {
+            for k in 0..len {
+                let back = (len - 1 - k) as isize + i;
+                out[k] = get(back);
+            }
+            return;
+        }
+        if i <= 0 {
+            // 延迟不足 1 样本时，4 点居中核的 y[-1] 为未来样本；退回严格因果 2 点线性以保持块长无关
+            for k in 0..len {
+                let back_a = (len - 1 - k) as isize + i;
+                out[k] = get(back_a) * (1.0 - f) + get(back_a + 1) * f;
+            }
+            return;
+        }
+        // 4 点居中 Lagrange 权重：插值节点 [-1, 0, +1, +2]（对应 x[k-i+1..k-i-2]，全因果）
+        let wm1 = -f * (f - 1.0) * (f - 2.0) / 6.0;
+        let w0 = (f + 1.0) * (f - 1.0) * (f - 2.0) / 2.0;
+        let w1 = -(f + 1.0) * f * (f - 2.0) / 2.0;
+        let w2 = (f + 1.0) * f * (f - 1.0) / 6.0;
         for k in 0..len {
             let back_a = (len - 1 - k) as isize + i;
-            let back_b = back_a + 1;
-            let get = |back: isize| -> f64 {
-                if back < 0 || back as usize >= cap { 0.0 }
-                else {
-                    let idx = (self.pos + cap - 1 - back as usize % cap) % cap;
-                    self.buf[idx]
-                }
-            };
-            out[k] = get(back_a) * (1.0 - f) + get(back_b) * f;
+            out[k] = wm1 * get(back_a - 1)
+                + w0 * get(back_a)
+                + w1 * get(back_a + 1)
+                + w2 * get(back_a + 2);
         }
     }
 
@@ -265,8 +288,8 @@ impl StreamEngine {
             dmax = dmax.max(t.delay_s)
         }
         for t in cfg.diffuse.iter() { dmax = dmax.max(t.delay_s) }
-        // 环长 = 最大延迟 + 1 块（留出分数延迟的 1 个样本）
-        let hist_len = ((dmax * fs).ceil() as usize + block + 2).max(block + 2);
+        // 环长 = 最大延迟 + 1 块（留出 4 点 Lagrange 延迟余量）
+        let hist_len = ((dmax * fs).ceil() as usize + block + 4).max(block + 4);
         let hist = (0..6).map(|_| BandHistory::new(hist_len)).collect();
         let fx_enabled = cfg.modal.is_some();
         let f_x = cfg.modal.as_ref().map(|(_, fx)| fx.clamp(20.0, fs * 0.45)).unwrap_or(fs * 0.45);
@@ -575,20 +598,52 @@ mod tests {
                 h.push(ch);
                 out.extend(h.read(ch.len(), d_samples));
             }
-            // 期望：线性分数延迟（与 render::Engine::delay_line 同式）
+            // 期望：4 点三次 Lagrange 分数延迟（与 render::Engine::delay_line 严格同式）
             let i = d_samples.floor() as isize;
             let f = d_samples - i as f64;
             let mut want = vec![0.0; x.len()];
-            for k in 0..x.len() {
-                let a = k as isize - i;
-                let b = a - 1;
-                let va = if a >= 0 && (a as usize) < x.len() { x[a as usize] } else { 0.0 };
-                let vb = if b >= 0 && (b as usize) < x.len() { x[b as usize] } else { 0.0 };
-                want[k] = va * (1.0 - f) + vb * f;
+            let at = |idx: isize| -> f64 {
+                if idx >= 0 && (idx as usize) < x.len() { x[idx as usize] } else { 0.0 }
+            };
+            if f < 1e-12 {
+                for k in 0..x.len() { want[k] = at(k as isize - i); }
+            } else if i <= 0 {
+                for k in 0..x.len() {
+                    let a = k as isize - i;
+                    want[k] = at(a) * (1.0 - f) + at(a - 1) * f;
+                }
+            } else {
+                let wm1 = -f * (f - 1.0) * (f - 2.0) / 6.0;
+                let w0 = (f + 1.0) * (f - 1.0) * (f - 2.0) / 2.0;
+                let w1 = -(f + 1.0) * f * (f - 2.0) / 2.0;
+                let w2 = (f + 1.0) * f * (f - 1.0) / 6.0;
+                for k in 0..x.len() {
+                    let a = k as isize - i;
+                    want[k] = wm1 * at(a + 1) + w0 * at(a) + w1 * at(a - 1) + w2 * at(a - 2);
+                }
             }
             let db = rel_db(&out[..x.len()], &want);
             println!("延迟 {d_samples:>6} 样本：环读取 vs delay_line {db:.1} dB");
             assert!(db < -140.0, "环读取口径不一致：{db:.1} dB");
+        }
+        // 高频保真门禁：在最坏半样本偏移 5.5 处，4 点 Lagrange 在 0.25·fs (12 kHz) 解析滚降为 -1.07 dB
+        // （远优于 2 点线性的 -3.01 dB），在 8 kHz (fs/6) 滚降 < 0.25 dB。
+        let n_sin = 2048usize;
+        for (omega, max_loss_db) in [
+            (std::f64::consts::PI / 3.0, 0.25f64), // 8 kHz @ 48k
+            (std::f64::consts::PI / 2.0, 1.15f64), // 12 kHz @ 48k
+        ] {
+            let sine: Vec<f64> = (0..n_sin).map(|k| (omega * k as f64).sin()).collect();
+            let mut h = BandHistory::new(n_sin + 32);
+            h.push(&sine);
+            let y = h.read(n_sin, 5.5);
+            let rms_in: f64 = (sine[128..n_sin - 128].iter().map(|v| v * v).sum::<f64>()).sqrt();
+            let rms_out: f64 = (y[128..n_sin - 128].iter().map(|v| v * v).sum::<f64>()).sqrt();
+            let loss_db = 20.0 * (rms_out / rms_in).log10();
+            assert!(
+                loss_db.abs() < max_loss_db,
+                "4 点 Lagrange 在 ω={omega:.3} rad/samp 滚降过大：{loss_db:+.2} dB (上限 {max_loss_db})"
+            );
         }
     }
 }

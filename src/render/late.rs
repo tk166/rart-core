@@ -104,6 +104,30 @@ impl LateField {
         Self { absorption_area, t60, mean_alpha, surface, volume }
     }
 
+    /// 含空气吸收（`4mV`）与温度相关声速的晚期场（Phase B：避免高频 Sabine/扩散面积偏低）。
+    pub fn with_air(
+        volume: f64,
+        surface: f64,
+        areas: &[f64],
+        ab: &Absorber,
+        air: crate::room::phys::air::AirParams,
+    ) -> Self {
+        let c = (331.3 + 0.606 * air.temperature_c).max(200.0);
+        let mut absorption_area = [0.0f64; N_BANDS];
+        let mut mean_alpha = [0.0f64; N_BANDS];
+        for b in 0..N_BANDS {
+            let mut a_wall = 0.0;
+            for (m, row) in ab.alpha.iter().enumerate() {
+                a_wall += row[b] * areas.get(m).copied().unwrap_or(0.0);
+            }
+            mean_alpha[b] = if surface > 0.0 { a_wall / surface } else { 0.0 };
+            let m_air = air.m_per_m_at_band(crate::room::absorption::OCTAVE_CENTERS_HZ[b]);
+            absorption_area[b] = a_wall + 4.0 * m_air * volume.max(0.0);
+        }
+        let t60 = absorption_area.map(|a| sabine_t60(volume, a, c));
+        Self { absorption_area, t60, mean_alpha, surface, volume }
+    }
+
     /// 默认用 Sabine（与 `PLAN17` 的其余部分同口径）。
     pub fn t60_band(&self, b: usize) -> f64 { self.t60[b] }
 }
@@ -1175,6 +1199,30 @@ struct FdnBand {
     out_gain_to: f64,
 }
 
+fn is_prime(n: usize) -> bool {
+    if n < 2 { return false; }
+    if n % 2 == 0 { return n == 2; }
+    let mut d = 3usize;
+    while d * d <= n {
+        if n % d == 0 { return false; }
+        d += 2;
+    }
+    true
+}
+
+/// 寻找不小于 `start` 且未出现在 `used` 中的最近素数（保证 44.1k / 96k 下全部 96 条 FDN 延迟线两两互质）。
+fn next_unused_prime(start: usize, used: &mut Vec<usize>) -> usize {
+    let mut cand = start.max(31);
+    if cand % 2 == 0 { cand += 1; }
+    loop {
+        if is_prime(cand) && !used.contains(&cand) {
+            used.push(cand);
+            return cand;
+        }
+        cand += 2;
+    }
+}
+
 impl FdnBand {
     fn new(
         band: usize,
@@ -1182,11 +1230,19 @@ impl FdnBand {
         e_diff: f64,
         fs: f64,
         pre_window_s: Option<(f64, f64)>,
+        used_primes: &mut Vec<usize>,
     ) -> Self {
         let scale = (fs / 48000.0).max(0.1);
+        let is_48k = (fs - 48000.0).abs() <= 0.5;
         let bufs: [Vec<f64>; FDN_LINES] = std::array::from_fn(|i| {
-            let len = ((FDN_BASE_PRIMES_48K[band][i] as f64 * scale).round() as usize).max(32);
-            let len = if len % 2 == 0 { len + 1 } else { len };
+            let len = if is_48k {
+                let p = FDN_BASE_PRIMES_48K[band][i];
+                used_primes.push(p);
+                p
+            } else {
+                let raw = ((FDN_BASE_PRIMES_48K[band][i] as f64 * scale).round() as usize).max(31);
+                next_unused_prime(raw, used_primes)
+            };
             vec![0.0f64; len]
         });
         let fb_gain = Self::compute_fb_gains(&bufs, t60, fs);
@@ -1468,8 +1524,9 @@ impl FdnLate {
         let n_chans = n_chans.clamp(1, 2);
         // `Tap::monopole` 含 `ω/(4πr)`，`LateTail::level_sq` 含 `ω²/(πA)`，两者同为 `Q=1` 体积速度口径，
         // 直接使用 `tail.level_sq[b]` 即可保证临界距离 `r_c = √(A/16π)` 处直达与晚期能量严格相等。
+        let mut used_primes = Vec::with_capacity(N_BANDS * FDN_LINES);
         let bands = std::array::from_fn(|b| {
-            FdnBand::new(b, tail.t60[b], tail.level_sq[b], fs, pre_window_s)
+            FdnBand::new(b, tail.t60[b], tail.level_sq[b], fs, pre_window_s, &mut used_primes)
         });
         let scale = (fs / 48000.0).max(0.1);
         let r_ap = [
@@ -1480,8 +1537,16 @@ impl FdnLate {
         Self { fs, n_chans, splitter: PowerBandSplit6::new(fs), bands, r_ap, ramp_remaining: 0, ramp_total }
     }
 
-    /// 在线更新目标电平与 T60（输出增益平滑斜坡，无堆分配）。
+    /// 在线更新目标电平与 T60（输出增益 C⁰ 连续平滑斜坡，无堆分配、无重叠斜坡跳变）。
     pub fn set_tail(&mut self, tail: &LateTail) {
+        // 若上一次斜坡尚未结束，先把当前插值瞬时增益落回 `out_gain_now`，消除重叠更新导致的电平阶跃
+        if self.ramp_remaining > 0 {
+            let a = self.ramp_remaining as f64 / self.ramp_total as f64;
+            for b in 0..N_BANDS {
+                self.bands[b].out_gain_now =
+                    self.bands[b].out_gain_to * (1.0 - a) + self.bands[b].out_gain_now * a;
+            }
+        }
         for b in 0..N_BANDS {
             self.bands[b].fb_gain = FdnBand::compute_fb_gains(&self.bands[b].bufs, tail.t60[b], self.fs);
             self.bands[b].out_gain_to = FdnBand::compute_out_gain(&self.bands[b].fb_gain, tail.level_sq[b]);

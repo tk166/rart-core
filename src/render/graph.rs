@@ -684,18 +684,31 @@ impl Engine {
         Self { split, cfg, late, modal, fs }
     }
 
-    /// 分数延迟（线性插值）。`[判据]` 对齐误差 <1 样本（`§21.4` 纪律 1）。
+    /// 分数延迟（4 点三次 Lagrange 插值，与 `BandHistory::read_into` 严格同口径）。
     fn delay_line(x: &[f64], delay_s: f64, fs: f64) -> Vec<f64> {
         let d = delay_s * fs;
         let i = d.floor() as isize;
         let f = d - i as f64;
-        let mut out = vec![0.0f64; x.len()];
-        for k in 0..x.len() {
+        let n = x.len();
+        let mut out = vec![0.0f64; n];
+        let at = |idx: isize| -> f64 {
+            if idx >= 0 && (idx as usize) < n { x[idx as usize] } else { 0.0 }
+        };
+        if f < 1e-12 {
+            for k in 0..n { out[k] = at(k as isize - i); }
+            return out;
+        }
+        let wm1 = -f * (f - 1.0) * (f - 2.0) / 6.0;
+        let w0 = (f + 1.0) * (f - 1.0) * (f - 2.0) / 2.0;
+        let w1 = -(f + 1.0) * f * (f - 2.0) / 2.0;
+        let w2 = (f + 1.0) * f * (f - 1.0) / 6.0;
+        for k in 0..n {
             let a = k as isize - i;
-            let b = a - 1;
-            let va = if a >= 0 && (a as usize) < x.len() { x[a as usize] } else { 0.0 };
-            let vb = if b >= 0 && (b as usize) < x.len() { x[b as usize] } else { 0.0 };
-            out[k] = va * (1.0 - f) + vb * f;
+            if a >= k as isize {
+                out[k] = at(a) * (1.0 - f) + at(a - 1) * f;
+            } else {
+                out[k] = wm1 * at(a + 1) + w0 * at(a) + w1 * at(a - 1) + w2 * at(a - 2);
+            }
         }
         out
     }

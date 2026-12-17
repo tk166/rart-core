@@ -125,8 +125,12 @@ pub fn build_ssm(kernel: &Csr, delays: &[u32]) -> Result<StateSpace> {
     }
 
     let mut handled = 0usize;
+    let mut skip_ptr = 0usize;
     for i in 0..=p {
-        let is_boundary = i == 0 || skipped.contains(&i);
+        while skip_ptr < skipped.len() && skipped[skip_ptr] < i {
+            skip_ptr += 1;
+        }
+        let is_boundary = i == 0 || (skip_ptr < skipped.len() && skipped[skip_ptr] == i);
         if is_boundary {
             if handled != n {
                 // 该线第一个内部样本 → 最后样本块

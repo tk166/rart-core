@@ -53,6 +53,12 @@ impl ModalBasis {
     /// 落在非活跃体素（阶梯拐角 / 房间外）时回退到**最近的活跃体素**中心，
     /// 再取该体素的 8 节点插值——保证运行时不会因为点贴墙就返回 `None`。
     pub fn sample(&self, mesh: &BrickMesh, p: [f64; 3]) -> Vec<f64> {
+        let (map, _) = mesh.compress_nodes();
+        self.sample_with_map(mesh, &map, p)
+    }
+
+    /// 复用已预计算好的 `mesh.compress_nodes()` 映射表插值模态振型（避免批量导出重复压缩数万次）。
+    pub fn sample_with_map(&self, mesh: &BrickMesh, map: &[usize], p: [f64; 3]) -> Vec<f64> {
         let n_modes = self.modes.len();
         let rel = [
             (p[0] - mesh.origin[0]) / mesh.h[0],
@@ -77,7 +83,6 @@ impl ModalBasis {
                 && mesh.voxel(i as usize, j as usize, k as usize)
         };
         if !active(idx[0], idx[1], idx[2]) {
-            // 最近活跃体素（在 ±2 格内找；找不到就退到 0 号体素）
             let mut best: Option<(f64, [i64; 3])> = None;
             for dk in -2..=2i64 { for dj in -2..=2i64 { for di in -2..=2i64 {
                 let (i, j, k) = (idx[0] + di, idx[1] + dj, idx[2] + dk);
@@ -90,7 +95,6 @@ impl ModalBasis {
                 None => return vec![0.0; n_modes],
             }
         }
-        let (map, _) = mesh.compress_nodes();
         let (i, j, k) = (idx[0] as usize, idx[1] as usize, idx[2] as usize);
         let dense = mesh.hex(i, j, k);
         let mut out = vec![0.0; n_modes];
@@ -241,6 +245,8 @@ pub fn write_modal_bin(
     let n_points = dims[0] * dims[1] * dims[2];
     let n_modes = basis.modes.len();
     let origin = mesh.origin;
+    // 一次性压缩节点映射表，避免在 3 万点循环内重复调用 compress_nodes()
+    let (node_map, _) = mesh.compress_nodes();
     // 先算 psi（模态 × 点）
     let mut psi = vec![0.0f32; n_modes * n_points];
     for k in 0..dims[2] {
@@ -251,7 +257,7 @@ pub fn write_modal_bin(
                     origin[1] + j as f64 * spacing,
                     origin[2] + k as f64 * spacing,
                 ];
-                let v = basis.sample(mesh, p);
+                let v = basis.sample_with_map(mesh, &node_map, p);
                 let idx = i + dims[0] * (j + dims[1] * k);
                 for m in 0..n_modes { psi[m * n_points + idx] = v[m] as f32 }
             }
