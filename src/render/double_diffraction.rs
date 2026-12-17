@@ -158,25 +158,40 @@ impl DoubleGeom {
             // δ 的可用范围：z₂ = zz1 + δ 必须落在窗口 2 内
             let (dlo, dhi) = (z2.0 - zz1, z2.1 - zz1);
             if dhi <= dlo { continue }
-            // 正负两侧分别用 sinh 映射（δ = d0 sinh s）
+            // 正负两侧分别用 sinh 映射（δ = d0 sinh s）+ 复合子区间（每段含 16 点 GL，保证跨多波长绝不混叠）
+            let panel_d = (4.0 * dz).max(1e-6);
+            let z2_len = (z2.1 - z2.0).max(1e-12);
             for (lo, hi) in [(dlo.min(0.0), dhi.min(0.0)), (dlo.max(0.0), dhi.max(0.0))] {
-                if hi - lo <= 1e-15 { continue }
-                // s 的区间：δ = d0 sinh(s)
+                let span_d = hi - lo;
+                if span_d <= 1e-15 { continue }
+                let n_panels = ((span_d / panel_d).ceil() as usize).max(1);
                 let asinh = |v: f64| (v / d0 + ((v / d0).powi(2) + 1.0).sqrt()).ln();
-                let (slo, shi) = (asinh(lo), asinh(hi));
-                let smid = 0.5 * (slo + shi);
-                let shalf = 0.5 * (shi - slo);
-                for (&xs, &ws) in gl_x.iter().zip(gl_w.iter()) {
-                    let sv = smid + shalf * xs;
-                    let delta = d0 * sv.sinh();
-                    let zz2 = zz1 + delta;
-                    let Some((core, path)) = self.kernel(d0, zz1, zz2) else { continue };
-                    // core 含 1/d；乘回 d 把奇异约掉，权重是 dδ = d0·cosh(sv)·ds
-                    let dd = (d0 * d0 + delta * delta).sqrt();
-                    let amp = pref * core * dd * ws * shalf * step1 * tap1;
-                    let phase = -k * path;
-                    re += amp * phase.cos();
-                    im += amp * phase.sin();
+                let (slo_all, shi_all) = (asinh(lo), asinh(hi));
+                let ds_panel = (shi_all - slo_all) / n_panels as f64;
+                for p in 0..n_panels {
+                    let slo = slo_all + ds_panel * p as f64;
+                    let shi = slo + ds_panel;
+                    let smid = 0.5 * (slo + shi);
+                    let shalf = 0.5 * (shi - slo);
+                    for (&xs, &ws) in gl_x.iter().zip(gl_w.iter()) {
+                        let sv = smid + shalf * xs;
+                        let delta = d0 * sv.sinh();
+                        let zz2 = zz1 + delta;
+                        let frac2 = ((zz2 - z2.0) / z2_len).clamp(0.0, 1.0);
+                        let t2 = (frac2 - 0.5).abs() * 2.0;
+                        let tap2 = if t2 <= 0.8 {
+                            1.0
+                        } else {
+                            0.5 + 0.5 * (PI * ((t2 - 0.8) / 0.2).min(1.0)).cos()
+                        };
+                        let Some((core, path)) = self.kernel(d0, zz1, zz2) else { continue };
+                        // core 含 1/d；乘回 d 把奇异约掉，权重是 dδ = d0·cosh(sv)·ds
+                        let dd = (d0 * d0 + delta * delta).sqrt();
+                        let amp = pref * core * dd * ws * shalf * step1 * tap1 * tap2;
+                        let phase = -k * path;
+                        re += amp * phase.cos();
+                        im += amp * phase.sin();
+                    }
                 }
             }
         }
@@ -273,5 +288,58 @@ mod tests {
             }
             prev = Some(mag);
         }
+    }
+
+    /// **Phase D 物理定标钉子**：在远离阴影边界与贴面奇异区的 3D 远场渐近区，
+    /// `DoubleGeom`（3D BTM 二重积分 `pref = ν²/(16π²)`）的幅值必须严格收敛到
+    /// 3D 级联 UTD `|D₁|·|D₂| / √(s·d₀·r·(s+d₀+r))`（`p_free = 1/R` 口径），
+    /// 证明 `DoubleGeom` 本身已是严格 3D 点源归一化（不缺 `4π` 也不缺 2D→3D 因子）。
+    #[test]
+    fn double_btm_matches_3d_cascaded_utd_in_asymptotic_far_field() {
+        use crate::render::diffraction::WedgeGeom;
+
+        // 两条远离影界与反射界的 90° 硬楔（n=1.5 ⇒ θ_w=4.712 rad, ν=2/3）
+        let (s, d0, r) = (1.5, 1.2, 1.5);
+        let (phi_s1, phi_a1) = (0.3, 4.1);
+        let (phi_b2, phi_r2) = (0.3, 4.1);
+        let g = DoubleGeom {
+            nu: 2.0 / 3.0,
+            r_s: s,
+            d0,
+            r_r: r,
+            z_s: 0.0,
+            z_r: 0.0,
+            th_s1: phi_s1,
+            th_a1: phi_a1,
+            th_b2: phi_b2,
+            th_r2: phi_r2,
+            weight: 1.0,
+        };
+        let f = 4000.0;
+        let k = 2.0 * PI * f / 343.0;
+        let (re_sq, im_sq) = g.line_2d(k, 1.8, grid_step(f));
+        let btm_sq = (re_sq * re_sq + im_sq * im_sq).sqrt();
+        let (re, im) = g.integrate_segment(k, (-1.8, 1.8), (-1.8, 1.8), grid_step(f));
+        let btm_seg = (re * re + im * im).sqrt();
+
+        // 独立 3D 级联 UTD：D₁（源→棱1→棱2）× D₂（棱1→棱2→收）× 3D 扩散因子
+        let w1 = WedgeGeom {
+            n: 1.5, s, r: d0, phi_s: phi_s1, phi_r: phi_a1, sin2_beta0: 1.0, reflection_sign: 1.0,
+        };
+        let w2 = WedgeGeom {
+            n: 1.5, s: d0, r, phi_s: phi_b2, phi_r: phi_r2, sin2_beta0: 1.0, reflection_sign: 1.0,
+        };
+        let d1 = { let (a, b) = w1.bare(k); (a * a + b * b).sqrt() };
+        let d2 = { let (a, b) = w2.bare(k); (a * a + b * b).sqrt() };
+        let spread3d = 1.0 / (s * d0 * r * (s + d0 + r)).sqrt();
+        let utd_mag = d1 * d2 * spread3d;
+
+        let ratio_sq = btm_sq / utd_mag;
+        let ratio_seg = btm_seg / utd_mag;
+        println!("3D 远场渐近对拍：line_2d={btm_sq:.6e} (ratio={ratio_sq:.4}), seg={btm_seg:.6e} (ratio={ratio_seg:.4}), UTD={utd_mag:.6e}");
+        assert!(
+            (ratio_sq - 1.0).abs() < 0.05 && (ratio_seg - 1.0).abs() < 0.05,
+            "3D 远场渐近区 BTM 与 UTD 应趋于 1.0：ratio_sq={ratio_sq:.4} ratio_seg={ratio_seg:.4}"
+        );
     }
 }

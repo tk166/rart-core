@@ -70,6 +70,7 @@ fn shoebox() -> Bundle {
         materials: Materials { band_centers_hz: vec![250.0, 500.0, 1000.0, 2000.0, 4000.0], materials },
         poles: Poles { modes, modes_per_band: BTreeMap::new(), band_summary: Vec::new(), paths: None },
         kernels: None,
+        fem_modes: None,
         topology: Topology { surface_m2: 6.0, volume_m3: 1.0, normals_inward: true, ..Default::default() },
     }
 }
@@ -182,4 +183,60 @@ fn wrong_magic_is_rejected() {
     let mut bytes = shoebox().geometry.to_bytes();
     bytes[0] = b'X';
     assert!(Geometry::from_bytes(&bytes).is_err());
+}
+
+/// Phase D 门禁：`.sabundle` 独立 `fem_modes.bin` 往返、三线性插值、`4π` 声压口径与损坏拦截。
+#[test]
+fn fem_modes_roundtrip_trilinear_and_corruption_check() {
+    let dir = std::env::temp_dir().join(format!("rart_fem_modes_rt_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+
+    // 2x2x2 规则网格，步长 2.0 m，线性场 ψ_0(x,y,z) = x / 2.0
+    let mut psi = vec![0.0f32; 8];
+    for k in 0..2 {
+        for j in 0..2 {
+            for i in 0..2 {
+                psi[i + 2 * (j + 2 * k)] = i as f32;
+            }
+        }
+    }
+    let fm = FemModes {
+        dims: [2, 2, 2],
+        origin: [0.0, 0.0, 0.0],
+        spacing: 2.0,
+        freq_hz: vec![85.0],
+        zeta: vec![0.02],
+        mass_norm: vec![1e-3],
+        psi,
+    };
+    let mut b = shoebox();
+    b.fem_modes = Some(fm);
+    b.write(&dir).expect("write bundle with fem_modes");
+
+    let back = Bundle::read(&dir).expect("read bundle with fem_modes");
+    let fm2 = back.fem_modes.as_ref().expect("fem_modes 必须存在");
+    assert_eq!(fm2.n_modes(), 1);
+    assert_eq!(fm2.dims, [2, 2, 2]);
+    // 中心点 x=1.0 => 三线性插值应精确为 0.5
+    let s = fm2.sample_at([1.0, 1.0, 1.0]);
+    assert!((s[0] - 0.5).abs() < 1e-6, "三线性插值应为 0.5，实得 {}", s[0]);
+
+    let pp = fm2.eval_pressure_params([1.0, 1.0, 1.0], [2.0, 1.0, 1.0], 200.0);
+    let vp = fm2.eval_volume_velocity_params([1.0, 1.0, 1.0], [2.0, 1.0, 1.0], 200.0);
+    assert_eq!(pp.len(), 1);
+    assert_eq!(vp.len(), 1);
+    let ratio = pp[0].2 / vp[0].2;
+    assert!(
+        (ratio - 4.0 * std::f64::consts::PI).abs() < 1e-9,
+        "声压口径增益与体积速度口径之比必须精确等于 4π，实得 {ratio}"
+    );
+
+    // 破坏 fem_modes.bin 必须触发校验和拦截
+    let fp = dir.join(Bundle::FEM_MODES);
+    let mut raw = std::fs::read(&fp).unwrap();
+    raw[20] ^= 0x55;
+    std::fs::write(&fp, raw).unwrap();
+    assert!(Bundle::read(&dir).is_err(), "损坏的 fem_modes.bin 必须被拦截");
+
+    let _ = std::fs::remove_dir_all(&dir);
 }

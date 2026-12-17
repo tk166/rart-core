@@ -507,42 +507,78 @@ fn cross(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
 }
 fn norm(a: [f64; 3]) -> f64 { (a[0] * a[0] + a[1] * a[1] + a[2] * a[2]).sqrt() }
 
+/// 模态路驱动口径（`PLAN23_1 Phase D`）：
+/// - [`ModalDrive::VolumeVelocity`]：体积速度源 `Q=1`（`Pa/(m³/s)`），输入经一阶差分 `×jω`；
+/// - [`ModalDrive::Pressure`]：1 m 自由场声压参考口径（`p_1m = 1`），`jω` 与 `P_1m = jωQ/(4π)` 精确约掉，
+///   输入直接驱动谐振器组（无 `+6 dB/oct` 倾斜），与 `Tap::pressure_dir` 及 `LateTail::build_pressure` 严格同口径。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ModalDrive {
+    #[default]
+    VolumeVelocity,
+    Pressure,
+}
+
 /// 模态路（`§21.1` 第 4 路）：并联谐振器组。
-///
-/// `[驱动信号要微分]` `PLAN17 §15.1`：FEM 弱形式右端是 `ρ·dQ/dt`（体积**加速度**），
-/// 所以谐振器组给的是"对 `dQ/dt` 的响应"；要换成"对 `Q` 的响应"必须乘 `jω`
-/// ⇒ 驱动信号先过一阶差分（`/T` 归一到 gain≈ω）。
 pub struct ModalPath {
     pub bank: crate::fem::resonator::ResonatorBank,
     /// 只用于诊断：本路覆盖到哪个频率（`f_x`）
     pub f_x: f64,
+    pub drive: ModalDrive,
     prev: f64,
 }
 
 impl ModalPath {
+    /// 体积速度源口径（兼容 `Q=1` 两路对拍测试）。
     pub fn new(fs: f64, params: Vec<(f64, f64, f64)>, f_x: f64) -> Self {
-        Self { bank: crate::fem::resonator::ResonatorBank::from_params(fs, &params), f_x, prev: 0.0 }
+        Self::with_drive(fs, params, f_x, ModalDrive::VolumeVelocity)
     }
 
-    /// ⚠️ `[踩过]` 驱动信号必须是**全带输入**，不能先滤成"`中心 < f_x` 的带"。
-    /// 第一版这么做了，结果模态频率（172~500 Hz）**落在 125 带之外 ⇒ 几乎没被激励**
-    /// （实测整路输出比几何低 ~90 dB，看起来像"模态路没接上"）。
-    /// 物理上正确答案就是全带：线性谐振器只在自己 `f_n` 附近响应，多余频率不会被"用错"。
+    /// 1 m 自由场声压参考口径（无 `×jω` 微分器，用于实时 `BinauralEngine`）。
+    pub fn new_pressure(fs: f64, params: Vec<(f64, f64, f64)>, f_x: f64) -> Self {
+        Self::with_drive(fs, params, f_x, ModalDrive::Pressure)
+    }
+
+    pub fn with_drive(fs: f64, params: Vec<(f64, f64, f64)>, f_x: f64, drive: ModalDrive) -> Self {
+        Self {
+            bank: crate::fem::resonator::ResonatorBank::from_params(fs, &params),
+            f_x,
+            drive,
+            prev: 0.0,
+        }
+    }
+
+    /// 全带输入处理。
     pub fn process(&mut self, x: &[f64], fs: f64) -> Vec<f64> {
         let mut out = vec![0.0f64; x.len()];
         self.process_into(x, fs, &mut out);
         out
     }
 
-    /// 零分配处理（一阶差分 + 并联谐振器组），写入 `out`。
+    /// 零分配处理（按 `drive` 选择是否施加 `×jω` 微分器 + 并联谐振器组），写入 `out`。
     pub fn process_into(&mut self, x: &[f64], fs: f64, out: &mut [f64]) {
-        for k in 0..x.len() {
-            let v = if x[k].is_finite() { x[k] } else { 0.0 };
-            let d = (v - self.prev) * fs;
-            self.prev = v;
-            let mut acc = 0.0;
-            for s in &mut self.bank.sections { acc += s.tick(d) }
-            out[k] = acc;
+        match self.drive {
+            ModalDrive::VolumeVelocity => {
+                for k in 0..x.len() {
+                    let v = if x[k].is_finite() { x[k] } else { 0.0 };
+                    let d = (v - self.prev) * fs;
+                    self.prev = v;
+                    let mut acc = 0.0;
+                    for s in &mut self.bank.sections {
+                        acc += s.tick(d);
+                    }
+                    out[k] = acc;
+                }
+            }
+            ModalDrive::Pressure => {
+                for k in 0..x.len() {
+                    let v = if x[k].is_finite() { x[k] } else { 0.0 };
+                    let mut acc = 0.0;
+                    for s in &mut self.bank.sections {
+                        acc += s.tick(v);
+                    }
+                    out[k] = acc;
+                }
+            }
         }
     }
 }
@@ -682,6 +718,14 @@ impl Engine {
         let late = cfg.tail.as_ref().map(|t| FdnLate::new(t, fs, 1, 20.0, pre_win));
         let modal = cfg.modal.as_ref().map(|(p, fx)| ModalPath::new(fs, p.clone(), *fx));
         Self { split, cfg, late, modal, fs }
+    }
+
+    /// 切换模态路驱动口径（`VolumeVelocity` vs `Pressure`）。
+    pub fn with_modal_drive(mut self, drive: ModalDrive) -> Self {
+        if let Some(m) = self.modal.as_mut() {
+            m.drive = drive;
+        }
+        self
     }
 
     /// 分数延迟（4 点三次 Lagrange 插值，与 `BandHistory::read_into` 严格同口径）。
@@ -949,6 +993,38 @@ mod three_paths {
         let mut mp2 = ModalPath::new(fs, vec![], 100.0);
         let y2 = mp2.process(&x, fs);
         assert!(y2.iter().all(|v| *v == 0.0), "空模态组不应有输出");
+    }
+
+    /// **Phase D 门禁**：`ModalDrive::Pressure` 绝不施加 `×jω` 微分器；在谐振峰 `ω_n` 处，
+    /// 稳态幅值必须匹配连续解 `|g / (2 ζ ω_n²)|`（而 `VolumeVelocity` 恰好大 `ω_n` 倍）。
+    #[test]
+    fn modal_path_pressure_drive_has_no_differentiator_tilt() {
+        let fs = 48000.0;
+        let f0 = 120.0;
+        let zeta = 0.04;
+        let w0 = 2.0 * std::f64::consts::PI * f0;
+        let g = 2.0 * zeta * w0 * w0; // 让谐振峰处连续稳态增益精确等于 1.0
+        let n = 48000;
+        let x: Vec<f64> = (0..n).map(|k| (w0 * k as f64 / fs).sin()).collect();
+
+        let mut mp_p = ModalPath::new_pressure(fs, vec![(f0, zeta, g)], 300.0);
+        let yp = mp_p.process(&x, fs);
+        let rms_p = (yp[n / 2..].iter().map(|v| v * v).sum::<f64>() / (n / 2) as f64).sqrt();
+        let rms_in = (x[n / 2..].iter().map(|v| v * v).sum::<f64>() / (n / 2) as f64).sqrt();
+        let gain_p = rms_p / rms_in;
+        assert!(
+            (gain_p - 1.0).abs() < 0.03,
+            "ModalDrive::Pressure 谐振峰增益应 ≈ 1.0（无 ×jω 倾斜），实得 {gain_p:.4}"
+        );
+
+        let mut mp_v = ModalPath::new(fs, vec![(f0, zeta, g)], 300.0);
+        let yv = mp_v.process(&x, fs);
+        let rms_v = (yv[n / 2..].iter().map(|v| v * v).sum::<f64>() / (n / 2) as f64).sqrt();
+        let ratio = rms_v / rms_p;
+        assert!(
+            (ratio / w0 - 1.0).abs() < 0.03,
+            "VolumeVelocity / Pressure 之比应 ≈ ω₀={w0:.1}，实得 {ratio:.1}"
+        );
     }
 
     /// **极点尾接入判据**：用极点 T60 建 `LateTail` 后，渲染出的尾巴衰减率与之相符。

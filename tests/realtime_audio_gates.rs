@@ -385,7 +385,7 @@ fn zero_heap_allocations_steady_state_and_head_turn_crossfade() {
     let mut sp = SpatialRenderer::new(
         &m,
         cfg,
-        SpatialConfig { block, fs: FS, ir_update_deg: 2.0, diffuse_coherence: 0.3 },
+        SpatialConfig { block, fs: FS, ir_update_deg: 2.0, diffuse_coherence: 0.3, ..Default::default() },
     );
     let x: Vec<f32> = (0..block).map(|k| (k as f32 * 0.07).sin() * 0.25).collect();
     let mut ol = vec![0.0f32; block];
@@ -498,7 +498,7 @@ fn nan_injection_recovers_to_finite() {
     let mut sp = SpatialRenderer::new(
         &m,
         cfg,
-        SpatialConfig { block, fs: FS, ir_update_deg: 2.0, diffuse_coherence: 0.3 },
+        SpatialConfig { block, fs: FS, ir_update_deg: 2.0, diffuse_coherence: 0.3, ..Default::default() },
     );
     let mut ol = vec![0.0f32; block];
     let mut or = vec![0.0f32; block];

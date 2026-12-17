@@ -3,7 +3,7 @@
 //! ⚠️ `[实测 2026-12-14]` 参照实现在**薄屏**上不收敛（d0=1 mm 时 ppw 8.5→34 变 30 %），
 //! 因为核里的 `1/d` 在对角线上奇异、而 `dz` 比 `d0` 粗。厚屏（`dz < d0`）在 ppw=8.5 就收敛到 1e-6。
 //! ⇒ 对拍**必须用厚屏**，薄屏只用来做结构性判据（非零 / 连续）。
-use rart_core::render::double_diffraction::{grid_step, DoubleGeom};
+use rart_core::render::double_diffraction::DoubleGeom;
 use std::f64::consts::PI;
 
 fn main() {

@@ -714,6 +714,278 @@ pub struct Topology {
 }
 
 // ─────────────────────────────────────────────────────────────
+// fem_modes.bin（可选独立低频 FEM 声压本征模态段，PLAN23_1 Phase D）
+// ─────────────────────────────────────────────────────────────
+
+/// 独立 FEM 声压驻波模态网格的二进制魔数（小端）。
+///
+/// 与 MoD-ART 能量包络极点（`poles.json`）**物理范畴严格隔离**：
+/// - `poles.json` 描述倍频程声能量衰减包络；
+/// - `fem_modes.bin` 描述 Schroeder 频率以下的声压本征驻波 `(f_n, ζ_n, M_n, ψ_n(x))`。
+pub const FEM_MODES_MAGIC: &[u8; 8] = b"SAMODAL2";
+
+#[derive(Debug, Clone)]
+pub struct FemModes {
+    /// 3D 规则采样网格维度 `[nx, ny, nz]`
+    pub dims: [u32; 3],
+    /// 网格原点（世界坐标，米）
+    pub origin: [f64; 3],
+    /// 网格步长（米，> 0）
+    pub spacing: f64,
+    /// 各阶声压本征频率（Hz，已色散反演），长度 = `n_modes`
+    pub freq_hz: Vec<f64>,
+    /// 各阶模态阻尼比 `ζ_n ∈ [0, 1)`，长度 = `n_modes`
+    pub zeta: Vec<f64>,
+    /// 各阶模态广义质量 `M_n = ψᵀ M ψ = (1/c²) ∫ ψ_n² dV`（单位 `s²·m`，> 0），长度 = `n_modes`
+    pub mass_norm: Vec<f64>,
+    /// 网格振型值 `psi[m * n_points + idx]`（行主序，`idx = i + nx * (j + ny * k)`）
+    pub psi: Vec<f32>,
+}
+
+impl FemModes {
+    pub fn n_modes(&self) -> usize {
+        self.freq_hz.len()
+    }
+
+    pub fn n_points(&self) -> usize {
+        (self.dims[0] as usize)
+            .saturating_mul(self.dims[1] as usize)
+            .saturating_mul(self.dims[2] as usize)
+    }
+
+    pub fn validate(&self) -> Result<(), String> {
+        if self.dims.iter().any(|&d| d == 0) {
+            return Err(format!("fem_modes dims 含 0: {:?}", self.dims));
+        }
+        if !self.spacing.is_finite() || self.spacing <= 0.0 {
+            return Err(format!("fem_modes spacing 非法: {}", self.spacing));
+        }
+        if self.origin.iter().any(|v| !v.is_finite()) {
+            return Err(format!("fem_modes origin 含非有限值: {:?}", self.origin));
+        }
+        let nm = self.freq_hz.len();
+        if self.zeta.len() != nm || self.mass_norm.len() != nm {
+            return Err(format!(
+                "fem_modes 长度不一致: freq={} zeta={} mass_norm={}",
+                nm,
+                self.zeta.len(),
+                self.mass_norm.len()
+            ));
+        }
+        let np = (self.dims[0] as usize)
+            .checked_mul(self.dims[1] as usize)
+            .and_then(|v| v.checked_mul(self.dims[2] as usize))
+            .ok_or_else(|| "fem_modes dims 乘积溢出".to_string())?;
+        let expect_psi = nm
+            .checked_mul(np)
+            .ok_or_else(|| "fem_modes n_modes * n_points 溢出".to_string())?;
+        if self.psi.len() != expect_psi {
+            return Err(format!(
+                "fem_modes psi 长度 {} ≠ n_modes({}) * n_points({}) = {}",
+                self.psi.len(),
+                nm,
+                np,
+                expect_psi
+            ));
+        }
+        for i in 0..nm {
+            if !self.freq_hz[i].is_finite() || self.freq_hz[i] <= 0.0 {
+                return Err(format!("fem_modes[{i}] freq_hz={} 必须有限且 > 0", self.freq_hz[i]));
+            }
+            if !self.zeta[i].is_finite() || self.zeta[i] < 0.0 || self.zeta[i] >= 1.0 {
+                return Err(format!("fem_modes[{i}] zeta={} 必须落在 [0, 1)", self.zeta[i]));
+            }
+            if !self.mass_norm[i].is_finite() || self.mass_norm[i] <= 0.0 {
+                return Err(format!("fem_modes[{i}] mass_norm={} 必须有限且 > 0", self.mass_norm[i]));
+            }
+        }
+        Ok(())
+    }
+
+    pub fn to_bytes(&self) -> Result<Vec<u8>, String> {
+        self.validate()?;
+        let nm = self.n_modes();
+        let np = self.n_points();
+        let cap = 8 + 4 + 4 + 12 + 24 + 8 + nm * 24 + self.psi.len() * 4;
+        let mut out = Vec::with_capacity(cap);
+        out.extend_from_slice(FEM_MODES_MAGIC);
+        out.extend_from_slice(&(nm as u32).to_le_bytes());
+        out.extend_from_slice(&(np as u32).to_le_bytes());
+        for d in self.dims {
+            out.extend_from_slice(&d.to_le_bytes());
+        }
+        for o in self.origin {
+            out.extend_from_slice(&o.to_le_bytes());
+        }
+        out.extend_from_slice(&self.spacing.to_le_bytes());
+        for &f in &self.freq_hz {
+            out.extend_from_slice(&f.to_le_bytes());
+        }
+        for &z in &self.zeta {
+            out.extend_from_slice(&z.to_le_bytes());
+        }
+        for &m in &self.mass_norm {
+            out.extend_from_slice(&m.to_le_bytes());
+        }
+        for &v in &self.psi {
+            out.extend_from_slice(&v.to_le_bytes());
+        }
+        Ok(out)
+    }
+
+    pub fn from_bytes(b: &[u8]) -> Result<Self, String> {
+        const HDR: usize = 8 + 4 + 4 + 12 + 24 + 8;
+        if b.len() < HDR {
+            return Err(format!("fem_modes.bin 太短: {} < {HDR}", b.len()));
+        }
+        if &b[0..8] != FEM_MODES_MAGIC {
+            return Err(format!("fem_modes.bin magic 不匹配: {:?}", &b[0..8]));
+        }
+        let rd_u32 = |o: usize| u32::from_le_bytes(b[o..o + 4].try_into().unwrap());
+        let rd_f64 = |o: usize| f64::from_le_bytes(b[o..o + 8].try_into().unwrap());
+        let rd_f32 = |o: usize| f32::from_le_bytes(b[o..o + 4].try_into().unwrap());
+
+        let nm = rd_u32(8) as usize;
+        let np_hdr = rd_u32(12) as usize;
+        let dims = [rd_u32(16), rd_u32(20), rd_u32(24)];
+        let origin = [rd_f64(28), rd_f64(36), rd_f64(44)];
+        let spacing = rd_f64(52);
+        let np = (dims[0] as usize)
+            .checked_mul(dims[1] as usize)
+            .and_then(|v| v.checked_mul(dims[2] as usize))
+            .ok_or_else(|| "fem_modes.bin dims 溢出".to_string())?;
+        if np != np_hdr {
+            return Err(format!("fem_modes.bin n_points={np_hdr} 与 dims {:?} 不符", dims));
+        }
+        let psi_len = nm
+            .checked_mul(np)
+            .ok_or_else(|| "fem_modes.bin psi 长度溢出".to_string())?;
+        let need = HDR
+            .checked_add(nm.checked_mul(24).ok_or("fem_modes.bin 长度溢出")?)
+            .and_then(|v| v.checked_add(psi_len.checked_mul(4)?))
+            .ok_or("fem_modes.bin 总字节数溢出")?;
+        if b.len() != need {
+            return Err(format!("fem_modes.bin 长度 {} ≠ 期望 {need}", b.len()));
+        }
+
+        let mut o = HDR;
+        let mut freq_hz = Vec::with_capacity(nm);
+        for _ in 0..nm {
+            freq_hz.push(rd_f64(o));
+            o += 8;
+        }
+        let mut zeta = Vec::with_capacity(nm);
+        for _ in 0..nm {
+            zeta.push(rd_f64(o));
+            o += 8;
+        }
+        let mut mass_norm = Vec::with_capacity(nm);
+        for _ in 0..nm {
+            mass_norm.push(rd_f64(o));
+            o += 8;
+        }
+        let mut psi = Vec::with_capacity(psi_len);
+        for _ in 0..psi_len {
+            psi.push(rd_f32(o));
+            o += 4;
+        }
+        let fm = Self { dims, origin, spacing, freq_hz, zeta, mass_norm, psi };
+        fm.validate()?;
+        Ok(fm)
+    }
+
+    /// 在任意世界坐标 `p` 处做三线性插值求各阶振型值 `ψ_m(p)`（越界自动夹到网格边界）。
+    pub fn sample_at(&self, p: [f64; 3]) -> Vec<f64> {
+        let nm = self.n_modes();
+        let nx = self.dims[0] as usize;
+        let ny = self.dims[1] as usize;
+        let nz = self.dims[2] as usize;
+        let np = nx * ny * nz;
+        if nm == 0 || np == 0 {
+            return Vec::new();
+        }
+        let gx = ((p[0] - self.origin[0]) / self.spacing).clamp(0.0, (nx - 1) as f64);
+        let gy = ((p[1] - self.origin[1]) / self.spacing).clamp(0.0, (ny - 1) as f64);
+        let gz = ((p[2] - self.origin[2]) / self.spacing).clamp(0.0, (nz - 1) as f64);
+        let ix = (gx.floor() as usize).min(nx.saturating_sub(2));
+        let iy = (gy.floor() as usize).min(ny.saturating_sub(2));
+        let iz = (gz.floor() as usize).min(nz.saturating_sub(2));
+        let tx = if nx > 1 { gx - ix as f64 } else { 0.0 };
+        let ty = if ny > 1 { gy - iy as f64 } else { 0.0 };
+        let tz = if nz > 1 { gz - iz as f64 } else { 0.0 };
+        let ix1 = (ix + 1).min(nx - 1);
+        let iy1 = (iy + 1).min(ny - 1);
+        let iz1 = (iz + 1).min(nz - 1);
+
+        let idx = |i: usize, j: usize, k: usize| i + nx * (j + ny * k);
+        let corners = [
+            (idx(ix, iy, iz), (1.0 - tx) * (1.0 - ty) * (1.0 - tz)),
+            (idx(ix1, iy, iz), tx * (1.0 - ty) * (1.0 - tz)),
+            (idx(ix, iy1, iz), (1.0 - tx) * ty * (1.0 - tz)),
+            (idx(ix1, iy1, iz), tx * ty * (1.0 - tz)),
+            (idx(ix, iy, iz1), (1.0 - tx) * (1.0 - ty) * tz),
+            (idx(ix1, iy, iz1), tx * (1.0 - ty) * tz),
+            (idx(ix, iy1, iz1), (1.0 - tx) * ty * tz),
+            (idx(ix1, iy1, iz1), tx * ty * tz),
+        ];
+
+        let mut out = Vec::with_capacity(nm);
+        for m in 0..nm {
+            let base = m * np;
+            let mut v = 0.0f64;
+            for &(ci, w) in &corners {
+                v += w * self.psi[base + ci] as f64;
+            }
+            out.push(v);
+        }
+        out
+    }
+
+    /// 1 m 自由场声压参考口径（`p_1m = 1`，与 `Tap::pressure_dir` 严格同口径）：
+    /// `g_m = 4π · ψ_m(src) · ψ_m(dst) / M_m`（其中 `jω` 精确约掉，配合 `ModalDrive::Pressure`）。
+    pub fn eval_pressure_params(
+        &self,
+        src: [f64; 3],
+        dst: [f64; 3],
+        max_hz: f64,
+    ) -> Vec<(f64, f64, f64)> {
+        let ps = self.sample_at(src);
+        let pd = self.sample_at(dst);
+        let four_pi = 4.0 * std::f64::consts::PI;
+        let mut out = Vec::new();
+        for m in 0..self.n_modes() {
+            let f = self.freq_hz[m];
+            if f <= max_hz && self.mass_norm[m] > 0.0 {
+                let g = four_pi * ps[m] * pd[m] / self.mass_norm[m];
+                out.push((f, self.zeta[m], g));
+            }
+        }
+        out
+    }
+
+    /// 体积速度源口径（`Q = 1`，配合 `ModalDrive::VolumeVelocity` 的 `×jω` 微分器）：
+    /// `g_m = ψ_m(src) · ψ_m(dst) / M_m`。
+    pub fn eval_volume_velocity_params(
+        &self,
+        src: [f64; 3],
+        dst: [f64; 3],
+        max_hz: f64,
+    ) -> Vec<(f64, f64, f64)> {
+        let ps = self.sample_at(src);
+        let pd = self.sample_at(dst);
+        let mut out = Vec::new();
+        for m in 0..self.n_modes() {
+            let f = self.freq_hz[m];
+            if f <= max_hz && self.mass_norm[m] > 0.0 {
+                let g = ps[m] * pd[m] / self.mass_norm[m];
+                out.push((f, self.zeta[m], g));
+            }
+        }
+        out
+    }
+}
+
+// ─────────────────────────────────────────────────────────────
 // Bundle 读写
 // ─────────────────────────────────────────────────────────────
 
@@ -725,6 +997,8 @@ pub struct Bundle {
     pub poles: Poles,
     /// `None` 表示没写 kernels.bin（例如只验证模态分解）
     pub kernels: Option<Csr>,
+    /// 可选独立低频 FEM 声压本征模态段（`fem_modes.bin`，与 MoD-ART `poles` 严格分离）
+    pub fem_modes: Option<FemModes>,
     pub topology: Topology,
 }
 
@@ -734,6 +1008,7 @@ impl Bundle {
     pub const MATERIALS: &'static str = "materials.json";
     pub const POLES: &'static str = "poles.json";
     pub const KERNELS: &'static str = "kernels.bin";
+    pub const FEM_MODES: &'static str = "fem_modes.bin";
     pub const TOPOLOGY: &'static str = "topology.json";
 
     /// 写出到目录。
@@ -777,6 +1052,10 @@ impl Bundle {
             let kb = serde_json::to_vec(k)
                 .map_err(|e| format!("序列化 kernels 失败: {e}"))?;
             put(Self::KERNELS, &kb)?;
+        }
+        if let Some(fm) = &self.fem_modes {
+            let fb = fm.to_bytes()?;
+            put(Self::FEM_MODES, &fb)?;
         }
         // manifest 最后写：此时 files 已齐
         let mj = serde_json::to_vec_pretty(&m)
@@ -861,7 +1140,14 @@ impl Bundle {
             }
         }
 
-        Ok(Self { manifest, geometry, materials, poles, kernels, topology })
+        let fem_modes = if manifest.files.contains_key(Self::FEM_MODES) {
+            let fb = read(Self::FEM_MODES)?;
+            Some(FemModes::from_bytes(&fb)?)
+        } else {
+            None
+        };
+
+        Ok(Self { manifest, geometry, materials, poles, kernels, fem_modes, topology })
     }
 }
 
@@ -1073,6 +1359,7 @@ wall,20,25,30,35,40,45,
                 indices: vec![0],
                 data: vec![0.5],
             }),
+            fem_modes: None,
             topology: Topology::default(),
         };
         b.write(&dir).expect("write v1.1 bundle");

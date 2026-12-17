@@ -37,10 +37,20 @@ pub struct SpatialConfig {
     /// `[为什么要有这个旋钮]` 自由场扩散声的实测 IACC 落在 0.2~0.5 之间，不是 0 也不是 1。
     /// 真实值取决于房间与头部，所以留一个可标定的旋钮，默认 `0.3`。
     pub diffuse_coherence: f64,
+    /// 模态路驱动口径（默认 `VolumeVelocity` 保持兼容；声压参考引擎使用 `ModalDrive::Pressure`）
+    pub modal_drive: crate::render::graph::ModalDrive,
 }
 
 impl Default for SpatialConfig {
-    fn default() -> Self { Self { block: 128, fs: 48000.0, ir_update_deg: 2.0, diffuse_coherence: 0.3 } }
+    fn default() -> Self {
+        Self {
+            block: 128,
+            fs: 48000.0,
+            ir_update_deg: 2.0,
+            diffuse_coherence: 0.3,
+            modal_drive: crate::render::graph::ModalDrive::VolumeVelocity,
+        }
+    }
 }
 
 struct Path {
@@ -88,7 +98,8 @@ impl SpatialRenderer {
             map.clone()
         };
         // 晚期尾巴出**两个正交独立通道**（扩散场两耳去相关）
-        let room = StreamEngine::with_late_channels(cfg.fs, cfg.block, room_cfg, 2);
+        let room = StreamEngine::with_late_channels(cfg.fs, cfg.block, room_cfg, 2)
+            .with_modal_drive(cfg.modal_drive);
         let d = map.diffuse_hrir();
         let il = apply_delay_sinc(&d.taps_l, d.delay_l, DELAY_HALF);
         let ir = apply_delay_sinc(&d.taps_r, d.delay_r, DELAY_HALF);

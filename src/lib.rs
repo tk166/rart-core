@@ -52,6 +52,8 @@ pub mod render;
 pub mod room;
 #[cfg(feature = "runtime")]
 pub mod runtime;
+#[cfg(feature = "bundle")]
+pub mod scene;
 #[cfg(feature = "verify")]
 pub mod verify;
 

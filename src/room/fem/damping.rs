@@ -232,6 +232,62 @@ impl ModalBasis {
 ///
 /// 点顺序 `i + nx*(j + ny*k)`。`f32` 存振型：`max|ψ|=1` 时 24 位尾数远超听感分辨率，
 /// 而体积只有 `f64` 的一半（CR2 319 阶 × 3 万个点 ≈ 38 MB → 19 MB）。
+/// 将 FEM 模态基与阻尼结果打包为 `.sabundle` 独立的 [`crate::bundle::FemModes`] 段。
+pub fn to_bundle_fem_modes(
+    mesh: &BrickMesh,
+    basis: &ModalBasis,
+    damps: &[ModeDamping],
+    spacing: f64,
+) -> crate::bundle::FemModes {
+    let dims = [
+        ((mesh.dims[0] as f64) * mesh.h[0] / spacing).ceil() as usize + 1,
+        ((mesh.dims[1] as f64) * mesh.h[1] / spacing).ceil() as usize + 1,
+        ((mesh.dims[2] as f64) * mesh.h[2] / spacing).ceil() as usize + 1,
+    ];
+    let n_points = dims[0] * dims[1] * dims[2];
+    let n_modes = basis.modes.len();
+    let origin = mesh.origin;
+    let (node_map, _) = mesh.compress_nodes();
+    let mut psi = vec![0.0f32; n_modes * n_points];
+    for k in 0..dims[2] {
+        for j in 0..dims[1] {
+            for i in 0..dims[0] {
+                let p = [
+                    origin[0] + i as f64 * spacing,
+                    origin[1] + j as f64 * spacing,
+                    origin[2] + k as f64 * spacing,
+                ];
+                let v = basis.sample_with_map(mesh, &node_map, p);
+                let idx = i + dims[0] * (j + dims[1] * k);
+                for m in 0..n_modes {
+                    psi[m * n_points + idx] = v[m] as f32;
+                }
+            }
+        }
+    }
+    let freq_hz: Vec<f64> = basis.modes.iter().map(|m| m.f).collect();
+    let zeta: Vec<f64> = (0..n_modes)
+        .map(|i| damps.get(i).map(|d| d.zeta).unwrap_or(0.01))
+        .collect();
+    let mass_norm: Vec<f64> = basis
+        .modes
+        .iter()
+        .map(|m| {
+            let mn = super::resonator::mnorm(basis, m);
+            (mn * mn).max(1e-30)
+        })
+        .collect();
+    crate::bundle::FemModes {
+        dims: [dims[0] as u32, dims[1] as u32, dims[2] as u32],
+        origin,
+        spacing,
+        freq_hz,
+        zeta,
+        mass_norm,
+        psi,
+    }
+}
+
 pub fn write_modal_bin(
     path: &std::path::Path, mesh: &BrickMesh, basis: &ModalBasis,
     damps: &[ModeDamping], spacing: f64,

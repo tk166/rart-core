@@ -24,7 +24,7 @@
 //! `[实测]` 17 个 tap × 6 带若各用一环是 102 个环（~10 MB），现在 6 个环（~0.6 MB）。
 
 use crate::late::FdnLate;
-use crate::render::{EngineConfig, LateTransition, ModalPath};
+use crate::render::{EngineConfig, LateTransition, ModalDrive, ModalPath};
 use crate::render::split::{Biquad2, Lr4, Lr4Split};
 
 /// 流式分带器（LR-4 树的全通补偿版，带持久状态）。
@@ -325,6 +325,14 @@ impl StreamEngine {
             out_modal,
             out_late,
         }
+    }
+
+    /// 指定模态路驱动口径（`VolumeVelocity` vs `Pressure`）。
+    pub fn with_modal_drive(mut self, drive: ModalDrive) -> Self {
+        if let Some(m) = self.modal.as_mut() {
+            m.drive = drive;
+        }
+        self
     }
 
     pub fn block(&self) -> usize { self.block }
