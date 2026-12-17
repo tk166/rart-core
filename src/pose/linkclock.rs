@@ -158,10 +158,15 @@ impl LinkClock {
                     let host_delta_us = prev_host_ns
                         .filter(|&ph| ph > 0 && host_ns > ph)
                         .map(|ph| (host_ns - ph) / 1000);
+                    // ⚠️ `host_delta_us` 为 None（同批帧共用同一个 host_ns / host_ns=0 的回放）
+                    // 时**不能默认判成回绕**（旧版 `map_or(true, …)` 会把重启误判成 +4294 s）。
+                    // 此时只有"确实在 u32 边界附近"才算回绕。已知残留边界：头端在启动
+                    // <1 s 内二次重启时 `prev < 1e6` ⇒ 走不到这个分支，会被当作小幅倒退
+                    // （`step=0`，最多冻结到 `t_us` 追平旧值）；属低频边界，未在实机观察到。
                     let looks_like_wrap = near_u32_boundary
-                        || host_delta_us.map_or(true, |hd| {
-                            (wrap_step as i64 - hd as i64).abs() < 5_000_000
-                        });
+                        || host_delta_us
+                            .map(|hd| (wrap_step as i64 - hd as i64).abs() < 5_000_000)
+                            .unwrap_or(false);
                     if looks_like_wrap {
                         self.wraps += 1;
                         wrap_step

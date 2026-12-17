@@ -34,8 +34,11 @@ pub const RX_MAGIC: u8 = 0x5A;
 pub const RX_HDR_LEN: usize = 4;
 /// 接收板状态帧最大载荷长（与 `sa_link.h::SA_RX_MAX_PAYLOAD` 一致）。
 pub const RX_MAX_PAYLOAD: usize = 120;
-/// 接收板 `STATS` 载荷长（与 `sa_link.h::SA_RXSTAT_LEN` 一致）。
-pub const RXSTAT_LEN: usize = 40;
+/// 接收板 `STATS` 载荷长（与 `sa_link.h::SA_RXSTAT_LEN` 一致）：44 B（v4，尾部含 `fwd_drop`）。
+pub const RXSTAT_LEN: usize = 44;
+/// 历史 `STATS` 载荷长（v3，40 B，无 `fwd_drop`）。解码器**同时接受** 40 / 44 B，
+/// 以便回放旧抓包；新固件发 44 B。
+pub const RXSTAT_LEN_MIN: usize = 40;
 
 pub mod rx_type {
     pub const STATS: u8 = 0x01;
@@ -369,7 +372,7 @@ impl Event {
     }
 }
 
-/// 接收板 1 Hz 遥测统计帧（`0x5A`, `type = 0x01`, 40 B 载荷，与 `fw_receiver/src/main.c` 对齐）。
+/// 接收板 1 Hz 遥测统计帧（`0x5A`, `type = 0x01`, 44 B 载荷，与 `fw_receiver/src/main.c` 对齐）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct RxStats {
     pub seq: u8,
@@ -386,11 +389,13 @@ pub struct RxStats {
     pub boot_count: u16,
     pub reset_cause: u8,
     pub telem_drop: u8,
+    /// 数据帧（`0xA5`）因 USB TX 缓冲满而没转发出去的字节数（44 B 版本才有；40 B 旧帧为 0）。
+    pub fwd_drop: u32,
 }
 
 impl RxStats {
     pub fn decode_payload(seq: u8, p: &[u8]) -> Result<Self, FrameError> {
-        if p.len() < RXSTAT_LEN {
+        if p.len() < RXSTAT_LEN_MIN {
             return Err(FrameError::Short);
         }
         let u32_at = |o: usize| u32::from_le_bytes([p[o], p[o + 1], p[o + 2], p[o + 3]]);
@@ -410,10 +415,11 @@ impl RxStats {
             boot_count: u16_at(36),
             reset_cause: p[38],
             telem_drop: p[39],
+            fwd_drop: if p.len() >= RXSTAT_LEN { u32_at(40) } else { 0 },
         })
     }
 
-    /// 编码为完整的 `0x5A` 46 B 帧（测试与自检用）。
+    /// 编码为完整的 `0x5A` 50 B 帧（测试与自检用）。
     pub fn encode_frame(&self) -> [u8; RX_HDR_LEN + RXSTAT_LEN + 2] {
         let mut out = [0u8; RX_HDR_LEN + RXSTAT_LEN + 2];
         out[0] = RX_MAGIC;
@@ -434,6 +440,7 @@ impl RxStats {
         p[36..38].copy_from_slice(&self.boot_count.to_le_bytes());
         p[38] = self.reset_cause;
         p[39] = self.telem_drop;
+        p[40..44].copy_from_slice(&self.fwd_drop.to_le_bytes());
         let crc = crc16(&out[..RX_HDR_LEN + RXSTAT_LEN]);
         out[RX_HDR_LEN + RXSTAT_LEN..].copy_from_slice(&crc.to_le_bytes());
         out
@@ -517,7 +524,8 @@ impl Deframer {
                 let rtype = rem[2];
                 let plen = rem[3] as usize;
                 let valid_type = matches!(rtype, rx_type::STATS | rx_type::TEXT | rx_type::RAW);
-                if !valid_type || plen > RX_MAX_PAYLOAD || (rtype == rx_type::STATS && plen != RXSTAT_LEN) {
+                let stats_len_ok = plen == RXSTAT_LEN || plen == RXSTAT_LEN_MIN;
+                if !valid_type || plen > RX_MAX_PAYLOAD || (rtype == rx_type::STATS && !stats_len_ok) {
                     self.bad_magic += 1;
                     self.head += 1;
                     continue;

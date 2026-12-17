@@ -596,6 +596,7 @@ mod tests {
             boot_count: 1,
             reset_cause: 0,
             telem_drop: 0,
+            fwd_drop: 0x0000_1234,
         };
         let mut wire = Vec::new();
         wire.extend_from_slice(&make_sample(0, 1_000, [0, 0, 16_384], [0, 0, 0], 0).encode());
