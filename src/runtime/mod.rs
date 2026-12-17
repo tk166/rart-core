@@ -79,6 +79,8 @@ impl PoseQueue {
 
     pub fn newest(&self) -> Option<PoseStamp> { self.buf.back().copied() }
     pub fn len(&self) -> usize { self.buf.len() }
+    /// 清空队列（用于时钟重锚或外部时间戳倒退归零时恢复，不释放底层容量）。
+    pub fn clear(&mut self) { self.buf.clear(); }
     /// O(1) 丢掉最旧一帧。
     pub fn drop_oldest(&mut self) { self.buf.pop_front(); }
     pub fn is_empty(&self) -> bool { self.buf.is_empty() }
@@ -274,6 +276,12 @@ impl PoseTracker {
         self.pose_smoothed = Some(q);
         self.last_pose_t_us = Some(target);
         q
+    }
+
+    /// 时钟重锚/时间戳倒退时清空队列并复位 `last_pose_t_us`，但保留 `pose_smoothed` 防止声像跳变（零分配）。
+    pub fn reset_timebase(&mut self) {
+        self.queue.clear();
+        self.last_pose_t_us = None;
     }
 
     /// 最近一次输出的有效姿态（尚未收到帧时为 `fallback`）。

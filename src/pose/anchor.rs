@@ -185,6 +185,16 @@ pub struct AnchorOut {
     pub lock_yaw_ref_deg: Option<f64>,
 }
 
+/// 将任意角度（度）包裹到最短弧 `(-180°, +180°]`，防止跨 `±180°` 回中时兜 358° 大圈。
+#[inline]
+pub fn wrap180(deg: f64) -> f64 {
+    let mut d = (deg + 180.0).rem_euclid(360.0) - 180.0;
+    if d == -180.0 && deg > 0.0 {
+        d = 180.0;
+    }
+    d
+}
+
 /// 环形缓冲（定长，无分配；`drift_history` 可调到很大也只要一次分配）。
 #[derive(Debug, Clone)]
 struct Ring<T: Copy, const N: usize> {
@@ -207,8 +217,10 @@ impl<T: Copy, const N: usize> Ring<T, N> {
             self.len += 1;
         }
     }
+    /// 按时间先后顺序（最旧 → 最新）遍历，避免满容回绕后物理下标导致 `dt < 0`（REV-P0-3）。
     fn iter(&self) -> impl Iterator<Item = &T> {
-        self.buf[..N].iter().flatten()
+        let start = if self.len < N { 0 } else { self.pos };
+        (0..self.len).filter_map(move |k| self.buf[(start + k) % N].as_ref())
     }
     fn clear(&mut self) {
         self.buf = [None; N];
@@ -394,6 +406,9 @@ pub struct YawAnchor {
     pub yaw_offset_deg: f64,
     /// 正在 slewing 的目标偏移
     target_offset_deg: f64,
+    /// 本次手动回中尚未消耗完的相对偏航步进（度，经 `wrap180` 包裹，走单通道平滑限速，
+    /// 完成后归零且绝不被 10 s 后的自动静止分支撤销，REV-P0-3）。
+    manual_slew_remaining_deg: f64,
     /// 重锚历史（SlimeVR 的 driftQuats）
     events: Ring<AnchorEvent, 16>,
     /// 历次重锚时刻（用于 cooldown；与 events 同步）
@@ -420,6 +435,7 @@ impl YawAnchor {
             yaw_bias_dps: 0.0,
             yaw_offset_deg: 0.0,
             target_offset_deg: 0.0,
+            manual_slew_remaining_deg: 0.0,
             events: Ring::new(),
             last_anchor_t: None,
             auto_enabled: true,
@@ -443,16 +459,20 @@ impl YawAnchor {
         self.anchor_events += 1;
     }
 
-    /// 用户复位：把**当前**朝向定义为 `target_deg`（走同一条输出限速）。
+    /// 用户复位：把**当前**朝向平滑旋转至 `target_deg`（经 `wrap180` 走最短弧 + 限速，
+    /// 同步更新 `locked_yaw_ref_deg` 且保留已收敛零偏，绝不在 10 s 后被静止分支撤销，REV-P0-3）。
     pub fn request_recentre(&mut self, current_yaw_deg: f64, target_deg: f64, t_s: f64,
                             temp_c: Option<f64>) {
-        let delta = target_deg - current_yaw_deg;
-        self.target_offset_deg = self.yaw_offset_deg + delta;
+        let delta = wrap180(target_deg - current_yaw_deg);
+        self.manual_slew_remaining_deg = wrap180(self.manual_slew_remaining_deg + delta);
+        self.locked_yaw_ref_deg = Some(target_deg);
+        self.anchored_once = true;
         self.record_event(t_s, delta, temp_c);
     }
 
     pub fn recentring(&self) -> bool {
-        (self.target_offset_deg - self.yaw_offset_deg).abs() > 1e-9
+        self.manual_slew_remaining_deg.abs() > 1e-9
+            || (self.target_offset_deg - self.yaw_offset_deg).abs() > 1e-9
     }
 
     fn record_event(&mut self, t_s: f64, drift_deg: f64, temp_c: Option<f64>) {
@@ -582,19 +602,30 @@ impl YawAnchor {
             }
         }
 
-        // ── ③ 输出端限速（**平滑在这里，不在零偏上**）──
+        // ── ③ 输出端限速（单通道平滑步进，REV-P0-3）──
         let rate = self.cfg.manual_rate_dps.unwrap_or(self.cfg.output_rate_dps);
         let max_step = rate * dt;
-        let d = self.target_offset_deg - self.yaw_offset_deg;
         let mut step = 0.0;
-        if d.abs() <= max_step {
-            if d != 0.0 {
-                step = d;
-                self.yaw_offset_deg = self.target_offset_deg;
+        if self.manual_slew_remaining_deg.abs() > 1e-9 {
+            let rem = self.manual_slew_remaining_deg;
+            if rem.abs() <= max_step {
+                step = rem;
+                self.manual_slew_remaining_deg = 0.0;
+            } else {
+                step = max_step.copysign(rem);
+                self.manual_slew_remaining_deg -= step;
             }
         } else {
-            step = max_step.copysign(d);
-            self.yaw_offset_deg += step;
+            let d = self.target_offset_deg - self.yaw_offset_deg;
+            if d.abs() <= max_step {
+                if d != 0.0 {
+                    step = d;
+                    self.yaw_offset_deg = self.target_offset_deg;
+                }
+            } else {
+                step = max_step.copysign(d);
+                self.yaw_offset_deg += step;
+            }
         }
         if step != 0.0 {
             self.offsets_applied += 1;
@@ -886,5 +917,65 @@ mod tests {
             );
             t += DT;
         }
+    }
+
+    /// **判据 12（REV-P0-3）**：手动回中跨 `±180°` 必须走最短弧，且完成后静止 20 s 绝不撤销也不清零偏。
+    #[test]
+    fn manual_recenter_takes_shortest_arc_and_never_reverts_after_stillness() {
+        let mut a = YawAnchor::new(AnchorConfig {
+            still_window_s: 1.0,
+            drift_cooldown_s: 2.0,
+            ..Default::default()
+        });
+        a.yaw_bias_dps = 0.35;
+
+        // 1) 从 +170° 回中到 -175°（最短弧应为 +15°，绝非 -345°）
+        a.request_recentre(170.0, -175.0, 0.0, None);
+        let mut total_step = 0.0;
+        let mut t = 0.0;
+        while t < 2.0 {
+            let out = a.update(t, [0.0; 3], A_UP, q_yaw(0.0), [0.0; 3], DT, None, -175.0);
+            total_step += out.offset_step_deg;
+            t += DT;
+        }
+        assert!(
+            (total_step - 15.0).abs() < 1e-4,
+            "跨 ±180° 应走 +15° 最短弧，实得 {total_step:.4}°"
+        );
+
+        // 2) 从 +40° 回中到 0°，随后静止 20 s（跨越 cooldown 与 6 s 静止窗）绝不撤销、不丢零偏
+        a.request_recentre(40.0, 0.0, t, None);
+        let mut step_sum = 0.0;
+        let t_end = t + 20.0;
+        while t < t_end {
+            let cur_yaw = 40.0 + step_sum;
+            let out = a.update(t, [0.0; 3], A_UP, q_yaw(cur_yaw), [0.0; 3], DT, None, cur_yaw);
+            step_sum += out.offset_step_deg;
+            assert!(
+                out.lock_yaw_ref_deg.is_none(),
+                "手动回中后静止不应触发反向 lock_yaw_ref_deg 撤销（t={t:.2}s）"
+            );
+            t += DT;
+        }
+        assert!((step_sum + 40.0).abs() < 1e-4, "静止 20 s 后总步进仍应保持 -40°，实得 {step_sum:.4}°");
+    }
+
+    /// **判据 13（REV-P0-3）**：`Ring::iter()` 满 16 条回绕后仍严格按时间正序，`drift_rate_dps()` 不出现负 dt。
+    #[test]
+    fn ring_wraparound_preserves_chronological_drift_rate() {
+        let mut a = YawAnchor::new(AnchorConfig {
+            drift_cooldown_s: 0.0,
+            ..Default::default()
+        });
+        for i in 0..25 {
+            a.record_event(i as f64 * 10.0, i as f64 * 2.0, Some(25.0));
+        }
+        let h = a.history();
+        assert_eq!(h.len(), 16);
+        for w in h.windows(2) {
+            assert!(w[1].t_s > w[0].t_s, "历史必须严格时间递增：{:?}", h);
+        }
+        let r = a.drift_rate_dps();
+        assert!((r - 0.2).abs() < 1e-4, "满容回绕后漂移率应精确为 0.2 dps，实得 {r:.4}");
     }
 }

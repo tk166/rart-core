@@ -316,10 +316,11 @@ impl ModeSelector {
                 }
             }
             TrackMode::Frozen => {
-                let (t_last, q_last, p_last) = self.last.expect("Frozen 要求有历史");
+                let (t_last, q_last, _p_last) = self.last.expect("Frozen 要求有历史");
                 ModeOut {
                     q: q_last,
-                    p: p_last,
+                    // 冻结态同样返回冻结后的有效平移 `last_trans`，避免降级期间未冻结的 p 泄漏
+                    p: self.last_trans,
                     // ⚠️ 用**最后可信时刻**，不是当前时刻：渲染侧按时戳排队时
                     // 会自然重复最后一帧，而不是把它当成"刚采到的"。
                     t_ms: t_last,

@@ -24,11 +24,21 @@ pub struct FusionConfig {
     pub max_dt_s: f64,
     /// 判定"加速度可信"的阈值：`| |a|/G − 1 |` 超过它就不做倾斜修正（人在加速时）。
     pub accel_trust_tol: f64,
+    /// 角速度软门控下限（dps，默认 `15.0`）：`≤ lo` 时加速度计重力修正满权重（`Open-2`）。
+    pub accel_gyro_soft_lo_dps: f64,
+    /// 角速度软门控上限（dps，默认 `40.0`）：`≥ hi` 时暂缓重力倾斜修正，防止快速抬头切向加速度耦合进 yaw（`Open-2`）。
+    pub accel_gyro_soft_hi_dps: f64,
 }
 
 impl Default for FusionConfig {
     fn default() -> Self {
-        Self { accel_tilt_tau_s: 0.5, max_dt_s: 0.05, accel_trust_tol: 0.10 }
+        Self {
+            accel_tilt_tau_s: 0.5,
+            max_dt_s: 0.05,
+            accel_trust_tol: 0.10,
+            accel_gyro_soft_lo_dps: 15.0,
+            accel_gyro_soft_hi_dps: 40.0,
+        }
     }
 }
 
@@ -78,12 +88,23 @@ impl Fusion {
         let w = [gyro_dps[0].to_radians(), gyro_dps[1].to_radians(), gyro_dps[2].to_radians()];
         self.q = self.q.integrate_body_rate(w, dt);
 
-        // ② 倾斜修正（只动 roll/pitch）
+        // ② 倾斜修正（只动 roll/pitch；叠加角速度软门控抑制快速抬头切向加速度污染，Open-2）
         let a_norm = norm(accel_g);
+        let g_norm = norm(gyro_dps);
+        let w_gyro = if g_norm <= self.cfg.accel_gyro_soft_lo_dps {
+            1.0
+        } else if g_norm >= self.cfg.accel_gyro_soft_hi_dps
+            || self.cfg.accel_gyro_soft_hi_dps <= self.cfg.accel_gyro_soft_lo_dps
+        {
+            0.0
+        } else {
+            (self.cfg.accel_gyro_soft_hi_dps - g_norm)
+                / (self.cfg.accel_gyro_soft_hi_dps - self.cfg.accel_gyro_soft_lo_dps)
+        };
         let mut used = false;
         // ⚠️ `[踩过]` `accel_g` 是**以 g 为单位**的（`D02 §6.1` 的 ±4 g 量程），
         // 不能拿 `a_norm / G` 去比（那会得到 1/9.8，永远判成"不可信"）。
-        if a_norm > 1e-6 && (a_norm - 1.0).abs() < self.cfg.accel_trust_tol {
+        if w_gyro > 0.0 && a_norm > 1e-6 && (a_norm - 1.0).abs() < self.cfg.accel_trust_tol {
             let up_meas = scale(accel_g, 1.0 / a_norm);
             let up_pred = self.q.rotate_inv([0.0, 0.0, 1.0]);
             let axis = cross(up_pred, up_meas); // 体坐标系
@@ -91,8 +112,8 @@ impl Fusion {
             let c = dot(up_pred, up_meas).clamp(-1.0, 1.0);
             if s > 1e-12 {
                 let angle = s.atan2(c);
-                // 增益：k = dt/τ（一阶低通），但单步不许超过角误差本身
-                let k = (dt / self.cfg.accel_tilt_tau_s).min(1.0);
+                // 增益：k = (dt/τ) * w_gyro（一阶低通 + 角速度软降权），单步不许超过角误差本身
+                let k = ((dt / self.cfg.accel_tilt_tau_s) * w_gyro).min(1.0);
                 let axis_world = self.q.rotate(scale(axis, 1.0 / s));
                 // ⚠️ `[踩过]` 这里必须 **取负**：`cross(up_pred, up_meas)` 给的是
                 // "把 up_pred 转到 up_meas"的方向，而我们是在**左乘世界旋转**去修 `q`，
@@ -196,5 +217,41 @@ mod tests {
         }
         println!("线性加速下采信次数 0 / 拒绝 {} 次", f.accel_rejected);
         assert!(f.accel_rejected >= 100, "不该采信偏离重力的比力");
+    }
+
+    /// **判据（Open-2）**：低头 40° 后以 100 dps 快速抬头（伴随 0.15 g 垂直于重力的切向加速度，
+    /// 合成模长 1.011 g 会穿透旧 `<0.10 g` 标量门控），软角速度门控必须阻止该干扰耦合进世界系 yaw。
+    #[test]
+    fn rapid_pitch_up_with_tangential_accel_does_not_leak_into_yaw() {
+        let mut f = Fusion::new(FusionConfig::default());
+        let dt_us = (1e6 / FS) as u64;
+        let mut t = 0u64;
+        // 先平滑低头至 +40° pitch，并带轻微 8° 歪头（放大跨轴耦合敏感度）
+        let mut q_true = Quat::from_ypr_deg(0.0, 40.0, 8.0);
+        f.q = q_true;
+
+        // 以 100 dps 快速抬头回 0°（持续 0.4 s），同时叠加垂直于重力的 0.15 g 侧向/切向线加速度
+        let rate_y: f64 = -100.0;
+        let steps = (0.4 * FS) as usize;
+        for _ in 0..steps {
+            t += dt_us;
+            let w_rad = [0.0, rate_y.to_radians(), 0.0];
+            q_true = q_true.integrate_body_rate(w_rad, 1.0 / FS);
+            let g_body = q_true.rotate_inv([0.0, 0.0, 1.0]);
+            // 叠加水平切向加速度（合成模长 ≈ 1.011 g < 1.10 g，专门检验角速度软门控）
+            let a_pert = [g_body[0], g_body[1] + 0.15, g_body[2]];
+            f.step([0.0, rate_y, 0.0], a_pert, Some(t));
+        }
+        // 抬头后静止 1 s 让 roll/pitch 稳定
+        for _ in 0..FS as usize {
+            t += dt_us;
+            let g_body = q_true.rotate_inv([0.0, 0.0, 1.0]);
+            f.step([0.0, 0.0, 0.0], g_body, Some(t));
+        }
+        let yaw_err = (f.yaw_deg() - q_true.to_ypr_deg().0).abs();
+        assert!(
+            yaw_err < 0.5,
+            "快速抬头伴随切向加速度后残余 yaw 漂移应 < 0.5°，实测 {yaw_err:.3}°"
+        );
     }
 }

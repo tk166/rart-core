@@ -367,8 +367,8 @@ pub fn make_sample(seq: u8, t_us: u32, accel20: [i32; 3], gyro20: [i32; 3], dev_
     for i in 0..3 {
         let hi = (accel20[i] >> 4) as i16;
         raw[1 + 2 * i..3 + 2 * i].copy_from_slice(&hi.to_le_bytes());
-        // 低 4 bit：accel 在高半字节；bit0 恒 0（datasheet）
-        raw[17 + i] = (((accel20[i] & 0x0E) as u8) << 3) & 0xF0;
+        // 低 4 bit：accel 在高半字节（bit 7:4）；bit 0 恒 0（datasheet）
+        raw[17 + i] = (((accel20[i] & 0x0E) as u8) << 4) & 0xF0;
     }
     for i in 0..3 {
         let hi = (gyro20[i] >> 4) as i16;
