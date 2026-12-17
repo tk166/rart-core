@@ -378,6 +378,12 @@ impl Geometry {
         self.patch_ids.iter().copied().max().map_or(0, |m| m as usize + 1)
     }
 
+    /// 规范几何指纹（与 `Bundle::write` 的 `manifest.recipe.geom_hash` / `patches.bin`
+    /// 校验和同源：对 `self.to_bytes()` 计算 16 位小写十六进制 FNV-1a-64）。
+    pub fn geom_hash(&self) -> String {
+        fnv1a64_hex(&self.to_bytes())
+    }
+
     /// 检查长度自洽。**不检查几何是否闭合**（那是 `sacore` 的事）。
     pub fn validate(&self) -> Result<(), String> {
         let nt = self.num_triangles();

@@ -165,7 +165,7 @@ impl DoubleGeom {
                 let span_d = hi - lo;
                 if span_d <= 1e-15 { continue }
                 let n_panels = ((span_d / panel_d).ceil() as usize).max(1);
-                let asinh = |v: f64| (v / d0 + ((v / d0).powi(2) + 1.0).sqrt()).ln();
+                let asinh = |v: f64| (v / d0).asinh();
                 let (slo_all, shi_all) = (asinh(lo), asinh(hi));
                 let ds_panel = (shi_all - slo_all) / n_panels as f64;
                 for p in 0..n_panels {
