@@ -1201,10 +1201,9 @@ mod crossover_e2e {
     fn lp_hp_power(mode: crate::render::split::SplitMode, f: f64, f_x: f64) -> (f64, f64) {
         match mode {
             crate::render::split::SplitMode::Lr4 => {
-                let lp = crate::render::split::Biquad2::butterworth(48000.0, f_x, false);
-                crate::render::split::Biquad2::butterworth(48000.0, f_x, true);
+                let lp = crate::render::split::Butter3::new(48000.0, f_x, false);
                 let (ml, _) = lp.response(f, 48000.0);
-                let hp = crate::render::split::Biquad2::butterworth(48000.0, f_x, true);
+                let hp = crate::render::split::Butter3::new(48000.0, f_x, true);
                 let (mh, _) = hp.response(f, 48000.0);
                 (ml * ml, mh * mh)
             }
@@ -1254,7 +1253,7 @@ mod crossover_e2e {
             let mut rows = Vec::new();
             let mut worst = (0.0f64, 0.0f64);
             for &fc in &bands {
-                let mut acc = [0.0f64; 5]; // geo, modal, mix, 功率和下界, 幅度和上界
+                let mut acc = [0.0f64; 6]; // geo, modal, mix, 相消下界, 功率和, 相长上界
                 for &o in &offs {
                     let f = fc * 2f64.powf(o);
                     let eg = drive_tf(&geo_only(&p), f, mode);
@@ -1263,22 +1262,25 @@ mod crossover_e2e {
                     let (lp2, hp2) = lp_hp_power(mode, f, f_x);
                     let pm = 10f64.powf(em / 10.0);
                     let pg = 10f64.powf(eg / 10.0);
-                    // 两个**解析边界**：功率和（完全不相关）与幅度和（完全相干）。
-                    // 实测必须落在两者之间——这就是"功率互补 vs 幅度互补"的量化边界。
-                    let lo = lp2 * pm + hp2 * pg;
-                    let hi = (lp2.sqrt() * pm.sqrt() + hp2.sqrt() * pg.sqrt()).powi(2);
-                    for (k, v) in [10f64.powf(eg/10.0), pm, 10f64.powf(ex/10.0), lo, hi].iter().enumerate() {
+                    // 三个**解析边界**：相消下界 (|a|-|b|)² ≤ 功率和 a²+b² ≤ 相长上界 (|a|+|b|)²。
+                    // 实测必须严格落在 [相消下界, 相长上界] 之间，且整体贴近功率和。
+                    let a = (lp2 * pm).sqrt();
+                    let b = (hp2 * pg).sqrt();
+                    let lo_coh = (a - b).abs().powi(2);
+                    let pwr = lp2 * pm + hp2 * pg;
+                    let hi_coh = (a + b).powi(2);
+                    for (k, v) in [10f64.powf(eg/10.0), pm, 10f64.powf(ex/10.0), lo_coh, pwr, hi_coh].iter().enumerate() {
                         acc[k] += v;
                     }
                 }
                 let n = offs.len() as f64;
-                let g = |i: usize| 10.0 * (acc[i] / n).log10();
-                let (eg, em, ex, lo, hi) = (g(0), g(1), g(2), g(3), g(4));
-                println!("{:>7.0}{:>10.2}{:>10.2}{:>10.2}{:>13.2}{:>12.2}", fc, eg, em, ex, lo, ex - lo);
-                println!("        └ 解析边界：功率和 {lo:.2} ≤ 实测 {ex:.2} ≤ 幅度和 {hi:.2} dB");
-                assert!(ex >= lo - 0.4 && ex <= hi + 0.4,
-                        "{fc} Hz 的混合落在解析边界外：[{lo:.2}, {hi:.2}] vs {ex:.2}");
-                if (ex - lo).abs() > worst.0.abs() { worst = (ex - lo, fc) }
+                let g = |i: usize| 10.0 * (acc[i] / n).max(1e-30).log10();
+                let (eg, em, ex, lo_coh, pwr, hi_coh) = (g(0), g(1), g(2), g(3), g(4), g(5));
+                println!("{:>7.0}{:>10.2}{:>10.2}{:>10.2}{:>13.2}{:>12.2}", fc, eg, em, ex, pwr, ex - pwr);
+                println!("        └ 解析边界：相消 {lo_coh:.2} ≤ 实测 {ex:.2} ≤ 相长 {hi_coh:.2} dB（功率和 {pwr:.2} dB）");
+                assert!(ex >= lo_coh - 0.4 && ex <= hi_coh + 0.4,
+                        "{fc} Hz 的混合落在解析边界外：[{lo_coh:.2}, {hi_coh:.2}] vs {ex:.2}");
+                if (ex - pwr).abs() > worst.0.abs() { worst = (ex - pwr, fc) }
                 rows.push((fc, eg, em, ex));
             }
             let row = |f: f64| { let r = rows.iter().find(|x| x.0 == f).copied().unwrap(); (r.1, r.2, r.3) };

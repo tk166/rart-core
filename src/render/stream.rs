@@ -25,7 +25,7 @@
 
 use crate::late::FdnLate;
 use crate::render::{EngineConfig, LateTransition, ModalDrive, ModalPath};
-use crate::render::split::{Biquad2, Lr4, Lr4Split};
+use crate::render::split::{Butter3, Lr4, Lr4Split};
 
 /// 流式分带器（LR-4 树的全通补偿版，带持久状态）。
 ///
@@ -243,10 +243,10 @@ pub struct StreamEngine {
     /// 每个带的输入历史（供所有 tap 共享）
     hist: Vec<BandHistory>,
     hist_len: usize,
-    /// `f_x` 低通（模态支）
-    fx_lp: Biquad2,
-    /// `f_x` 高通（**每路一个**：线性滤波器各自独立、初值为 0 ⇒ 逐路滤波之和 = 求和后滤波）
-    fx_hp: Vec<Biquad2>,
+    /// `f_x` 3 阶 Butterworth 低通（模态支，功率互补 + 90° 正交全通）
+    fx_lp: Butter3,
+    /// `f_x` 3 阶 Butterworth 高通（**每路一个**：线性滤波器各自独立、初值为 0 ⇒ 逐路滤波之和 = 求和后滤波）
+    fx_hp: Vec<Butter3>,
     /// 是否启用 `f_x` 交叉（没有模态路时旁路）
     fx_enabled: bool,
     /// 晚期尾巴的通道数（1 = 单声道兼容；2 = 扩散场两耳独立）
@@ -300,7 +300,7 @@ impl StreamEngine {
         let modal = cfg.modal.as_ref().map(|(p, fx)| ModalPath::new(fs, p.clone(), *fx));
         let trans = cfg.late_transition;
         let n_hp = if fx_enabled { 1 + cfg.early.len() + cfg.diffuse.len() + late_chans } else { 0 };
-        let fx_hp = (0..n_hp).map(|_| Biquad2::butterworth(fs, f_x, true)).collect();
+        let fx_hp = (0..n_hp).map(|_| Butter3::new(fs, f_x, true)).collect();
 
         // 预分配全部总线缓冲
         let n_paths = 1 + cfg.early.len() + cfg.diffuse.len();
@@ -313,7 +313,7 @@ impl StreamEngine {
 
         Self {
             cfg, fs, block, split, hist, hist_len,
-            fx_lp: Biquad2::butterworth(fs, f_x, false),
+            fx_lp: Butter3::new(fs, f_x, false),
             fx_hp,
             fx_enabled,
             late_chans,

@@ -82,6 +82,11 @@ impl Biquad2 {
         self.z2 = 0.0;
     }
 
+    /// 由直接归一化系数构造二阶节（供 `Butter3` 的 `Q=1` 二阶节复用）。
+    pub(crate) fn from_coeffs(b0: f64, b1: f64, b2: f64, a1: f64, a2: f64) -> Self {
+        Self { b0, b1, b2, a1, a2, z1: 0.0, z2: 0.0 }
+    }
+
     /// 幅频与相位（弧度），用于滤波器自证。
     pub fn response(&self, f: f64, fs: f64) -> (f64, f64) {
         let w = 2.0 * PI * f / fs;
@@ -95,6 +100,105 @@ impl Biquad2 {
         let re = (nr * dr + ni * di) / den;
         let im = (ni * dr - nr * di) / den;
         ((re * re + im * im).sqrt(), im.atan2(re))
+    }
+}
+
+/// 一阶双线性节（transposed direct form II，专供 [`Butter3`] 实极点节使用）。
+#[derive(Debug, Clone, Copy)]
+struct OnePole1 {
+    b0: f64,
+    b1: f64,
+    a1: f64,
+    z1: f64,
+}
+
+impl OnePole1 {
+    fn butterworth_1st(fs: f64, fc: f64, highpass: bool) -> Self {
+        let k = (PI * fc / fs).tan();
+        let a0 = 1.0 + k;
+        let (b0, b1) = if highpass {
+            (1.0 / a0, -1.0 / a0)
+        } else {
+            (k / a0, k / a0)
+        };
+        Self {
+            b0,
+            b1,
+            a1: (k - 1.0) / a0,
+            z1: 0.0,
+        }
+    }
+
+    #[inline]
+    fn step(&mut self, x: f64) -> f64 {
+        let y = self.b0 * x + self.z1;
+        let z1 = self.b1 * x - self.a1 * y;
+        self.z1 = if z1.abs() < 1e-30 || !z1.is_finite() { 0.0 } else { z1 };
+        y
+    }
+
+    fn reset(&mut self) {
+        self.z1 = 0.0;
+    }
+
+    fn response(&self, f: f64, fs: f64) -> (f64, f64) {
+        let w = 2.0 * PI * f / fs;
+        let (c1, s1) = ((-w).cos(), (-w).sin());
+        let nr = self.b0 + self.b1 * c1;
+        let ni = self.b1 * s1;
+        let dr = 1.0 + self.a1 * c1;
+        let di = self.a1 * s1;
+        let den = dr * dr + di * di;
+        let re = (nr * dr + ni * di) / den;
+        let im = (ni * dr - nr * di) / den;
+        ((re * re + im * im).sqrt(), im.atan2(re))
+    }
+}
+
+/// 3 阶 Butterworth 分频滤波器（`-18 dB/oct`，1 阶实极点节 × `Q=1` 二阶节，零堆分配）。
+///
+/// 相比 2 阶 Butterworth（全频段相差 `180°`，同相相干直接相加在 `f_x` 处抵消为 `−∞ dB` 深谷、
+/// 极性翻转后又呈 `+3 dB` 尖峰），奇数阶 3 阶 Butterworth 同时具备两项严格性质：
+/// 1. **功率互补**（不相干信号如晚期 FDN vs 低频模态）：`|H_LP3|² + |H_HP3|² ≡ 1`；
+/// 2. **幅度全通**（相干信号如直达声 vs 低频模态）：全频段严格 `90°` 正交相位差，
+///    `|H_LP3 + H_HP3| ≡ 1` 且 `|H_LP3 − H_HP3| ≡ 1`（既无深谷也无尖峰）。
+#[derive(Debug, Clone, Copy)]
+pub struct Butter3 {
+    s1: OnePole1,
+    s2: Biquad2,
+}
+
+impl Butter3 {
+    pub fn new(fs: f64, fc: f64, highpass: bool) -> Self {
+        let k = (PI * fc / fs).tan();
+        let k2 = k * k;
+        let a0 = 1.0 + k + k2;
+        let (b0, b1, b2) = if highpass {
+            (1.0 / a0, -2.0 / a0, 1.0 / a0)
+        } else {
+            (k2 / a0, 2.0 * k2 / a0, k2 / a0)
+        };
+        Self {
+            s1: OnePole1::butterworth_1st(fs, fc, highpass),
+            s2: Biquad2::from_coeffs(b0, b1, b2, 2.0 * (k2 - 1.0) / a0, (1.0 - k + k2) / a0),
+        }
+    }
+
+    #[inline]
+    pub fn step(&mut self, x: f64) -> f64 {
+        self.s2.step(self.s1.step(x))
+    }
+
+    pub fn reset(&mut self) {
+        self.s1.reset();
+        self.s2.reset();
+    }
+
+    /// 幅频与相位（弧度），用于滤波器自证。
+    pub fn response(&self, f: f64, fs: f64) -> (f64, f64) {
+        let (m1, p1) = self.s1.response(f, fs);
+        let (m2, p2) = self.s2.response(f, fs);
+        (m1 * m2, p1 + p2)
     }
 }
 
@@ -233,22 +337,21 @@ impl Lr4Split {
         out
     }
 
-    /// **`f_x` 交叉必须用功率互补（Butterworth-2 对），不能用 LR-4。**
+    /// **`f_x` 交叉使用 3 阶 Butterworth（[`Butter3`]），同时兼顾不相干功率平坦与相干全通。**
     ///
-    /// `[为什么]` 两条路不是"同一个信号的两半"，而是**同一物理场的两个不同估计**
-    /// （模态和 vs 路径追踪和）：幅值同、**相位任意**。
-    /// - LR-4 是**幅度**互补（`|LP+HP|=1`，在 `f_x` 各 −6 dB 且**同相**）⇒
-    ///   把两个相位任意的信号各乘 0.5 再相加，**可能对消到 0**（`f_x` 处纯靠运气）；
-    /// - Butterworth-2 是**功率**互补（`|LP|²+|HP|² ≡ 1`，在 `f_x` 各 −3 dB 且**相差 90°**）⇒
-    ///   功率恒为 `0.5P_模态 + 0.5P_几何`，与相位无关。
-    ///
-    /// `[实测]` `|LP|²+|HP|²` 在 20 Hz~20 kHz 恒为 1（误差 <1e−12）。
-    /// 这就是 `SteamAudio` 的混合混响走"能量场"而不是"幅度"的同一个理由。
+    /// `[为什么]` 模态支（低频 FEM 驻波）与几何支（直达 + 早反 + 晚期 FDN）在 `f_x` 处
+    /// 既包含不相干成分（晚期尾），也包含部分相干成分（直达声与低频模态）：
+    /// - LR-4 仅**幅度**互补（交叉点各 −6 dB、同相），对不相干晚期尾会产生 −3 dB 功率凹陷；
+    /// - Butterworth-2 虽功率互补，但 LP/HP 全频段相差 **180°**：同相相干直接相加在 `f_x` 处
+    ///   抵消为 −∞ dB 深谷，极性翻转后又呈 +3 dB 尖峰；
+    /// - **Butterworth-3** 全频段严格 **90° 正交**（各 −3.01 dB），同时满足：
+    ///   - 功率互补：`|LP3|² + |HP3|² ≡ 1`（不相干功率恒平坦）；
+    ///   - 幅度全通：`|LP3 ± HP3| ≡ 1`（同相/反相相干相加均严格 0 dB 平坦，无深谷也无尖峰）。
     pub fn crossover(&self, x: &[f64], f_x: f64) -> (Vec<f64>, Vec<f64>) {
-        let mut lp = Biquad2::butterworth(self.fs, f_x, false);
-        let mut hp = Biquad2::butterworth(self.fs, f_x, true);
-        (x.iter().map(|&v| lp.tick(v)).collect(),
-         x.iter().map(|&v| hp.tick(v)).collect())
+        let mut lp = Butter3::new(self.fs, f_x, false);
+        let mut hp = Butter3::new(self.fs, f_x, true);
+        (x.iter().map(|&v| lp.step(v)).collect(),
+         x.iter().map(|&v| hp.step(v)).collect())
     }
 
     /// 名义群延迟（秒）：`1/(2π·fc)` 量级的两级串联近似，仅作**上报**用；
@@ -457,23 +560,39 @@ mod tests {
         assert!(worst > 0.0 && worst < 0.02, "群延迟异常：{worst:.4} s");
     }
 
-    /// **判据 5（交叉口径）**：Butterworth-2 对的 `|LP|²+|HP|²` 必须恒为 1（功率互补），
-    /// 且 LR-4 的 `|LP+HP|` 恒为 1（幅度互补）——两者**不可混用**。
+    /// **判据 5（交叉口径）**：
+    /// - `Butter3` 对必须同时满足功率互补 `|LP3|²+|HP3|² ≡ 1` 与同相/反相幅度全通 `|LP3±HP3| ≡ 1`（90° 正交）；
+    /// - `Biquad2`（Butter-2）满足功率互补 `|LP2|²+|HP2|² ≡ 1`（180° 反相）；
+    /// - `LR-4` 满足幅度互补 `|LP+HP| ≡ 1`。
     #[test]
     fn crossover_pairs_are_power_and_amplitude_complementary() {
         let fs = FS;
-        let mut worst_pow = 0.0f64;
+        let mut worst_pow2 = 0.0f64;
+        let mut worst_pow3 = 0.0f64;
+        let mut worst_allpass3_plus = 0.0f64;
+        let mut worst_allpass3_minus = 0.0f64;
         let mut worst_amp = 0.0f64;
         for &fc in &[250.0f64, 1000.0] {
             let lp2 = Biquad2::butterworth(fs, fc, false);
             let hp2 = Biquad2::butterworth(fs, fc, true);
+            let lp3 = Butter3::new(fs, fc, false);
+            let hp3 = Butter3::new(fs, fc, true);
             let lr_l = Lr4::new(fs, fc, false);
             let lr_h = Lr4::new(fs, fc, true);
             let mut f = 20.0;
             while f < 20000.0 {
                 let (ml, _) = lp2.response(f, fs);
                 let (mh, _) = hp2.response(f, fs);
-                worst_pow = worst_pow.max(((ml * ml + mh * mh) - 1.0).abs());
+                worst_pow2 = worst_pow2.max(((ml * ml + mh * mh) - 1.0).abs());
+                let (m3l, p3l) = lp3.response(f, fs);
+                let (m3h, p3h) = hp3.response(f, fs);
+                worst_pow3 = worst_pow3.max(((m3l * m3l + m3h * m3h) - 1.0).abs());
+                let re_p = m3l * p3l.cos() + m3h * p3h.cos();
+                let im_p = m3l * p3l.sin() + m3h * p3h.sin();
+                worst_allpass3_plus = worst_allpass3_plus.max(((re_p * re_p + im_p * im_p).sqrt() - 1.0).abs());
+                let re_m = m3l * p3l.cos() - m3h * p3h.cos();
+                let im_m = m3l * p3l.sin() - m3h * p3h.sin();
+                worst_allpass3_minus = worst_allpass3_minus.max(((re_m * re_m + im_m * im_m).sqrt() - 1.0).abs());
                 // LR-4：复数相加的模
                 let (a1, p1) = lr_l.s1.response(f, fs);
                 let (a2, p2) = lr_l.s2.response(f, fs);
@@ -487,9 +606,13 @@ mod tests {
                 f *= 1.05;
             }
         }
-        println!("Butterworth-2 功率互补最差偏差 = {worst_pow:.2e}（应 ≈0）");
+        println!("Butterworth-2 功率互补最差偏差 = {worst_pow2:.2e}（应 ≈0）");
+        println!("Butterworth-3 功率互补最差偏差 = {worst_pow3:.2e}，全通 |LP+HP| = {worst_allpass3_plus:.2e}，|LP-HP| = {worst_allpass3_minus:.2e}");
         println!("LR-4 幅度互补最差偏差 = {worst_amp:.2e}（应 ≈0）");
-        assert!(worst_pow < 1e-9, "Butterworth-2 不是功率互补：{worst_pow:.2e}");
+        assert!(worst_pow2 < 1e-9, "Butterworth-2 不是功率互补：{worst_pow2:.2e}");
+        assert!(worst_pow3 < 1e-9, "Butterworth-3 不是功率互补：{worst_pow3:.2e}");
+        assert!(worst_allpass3_plus < 1e-9, "Butterworth-3 |LP+HP| 不是全通：{worst_allpass3_plus:.2e}");
+        assert!(worst_allpass3_minus < 1e-9, "Butterworth-3 |LP-HP| 不是全通：{worst_allpass3_minus:.2e}");
         assert!(worst_amp < 1e-9, "LR-4 不是幅度互补：{worst_amp:.2e}");
     }
 
