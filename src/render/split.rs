@@ -113,8 +113,8 @@ struct OnePole1 {
 }
 
 impl OnePole1 {
-    fn butterworth_1st(fs: f64, fc: f64, highpass: bool) -> Self {
-        let k = (PI * fc / fs).tan();
+    /// 由已预畸变参数 `k = tan(π·fc/fs)` 构造一阶双线性 Butterworth 节，避免与 `Butter3` 重复算 `tan()`。
+    fn from_tan(k: f64, highpass: bool) -> Self {
         let a0 = 1.0 + k;
         let (b0, b1) = if highpass {
             (1.0 / a0, -1.0 / a0)
@@ -170,6 +170,14 @@ pub struct Butter3 {
 
 impl Butter3 {
     pub fn new(fs: f64, fc: f64, highpass: bool) -> Self {
+        assert!(
+            fs.is_finite() && fs > 0.0,
+            "Butter3::new 采样率 fs 必须为有限正数，实得 {fs}"
+        );
+        assert!(
+            fc.is_finite() && fc > 0.0 && fc < 0.495 * fs,
+            "Butter3::new 截止频率 fc 必须满足 0 < fc < 0.495*fs，实得 fc={fc}, fs={fs}"
+        );
         let k = (PI * fc / fs).tan();
         let k2 = k * k;
         let a0 = 1.0 + k + k2;
@@ -179,7 +187,7 @@ impl Butter3 {
             (k2 / a0, 2.0 * k2 / a0, k2 / a0)
         };
         Self {
-            s1: OnePole1::butterworth_1st(fs, fc, highpass),
+            s1: OnePole1::from_tan(k, highpass),
             s2: Biquad2::from_coeffs(b0, b1, b2, 2.0 * (k2 - 1.0) / a0, (1.0 - k + k2) / a0),
         }
     }
@@ -614,6 +622,53 @@ mod tests {
         assert!(worst_allpass3_plus < 1e-9, "Butterworth-3 |LP+HP| 不是全通：{worst_allpass3_plus:.2e}");
         assert!(worst_allpass3_minus < 1e-9, "Butterworth-3 |LP-HP| 不是全通：{worst_allpass3_minus:.2e}");
         assert!(worst_amp < 1e-9, "LR-4 不是幅度互补：{worst_amp:.2e}");
+    }
+
+    /// **时域核验**：直接向 `Butter3::step()` 喂单位脉冲，验证时域脉冲响应的 DFT 与 `response()` 解析式
+    /// 幅频/相频一致，且 Parseval 能量与同相/反相叠加全通能量均严格守恒（防 `step()` 符号或系数错位回归）。
+    #[test]
+    fn butter3_time_domain_step_matches_analytic_response_and_allpass() {
+        let fs = FS;
+        let fc = 250.0;
+        let n = 8192usize;
+        let mut lp = Butter3::new(fs, fc, false);
+        let mut hp = Butter3::new(fs, fc, true);
+        let mut h_lp = Vec::with_capacity(n);
+        let mut h_hp = Vec::with_capacity(n);
+        for i in 0..n {
+            let x = if i == 0 { 1.0 } else { 0.0 };
+            h_lp.push(lp.step(x));
+            h_hp.push(hp.step(x));
+        }
+
+        // 1) Parseval 时域总能量：LP²+HP² = 1，且 (LP+HP)² = 1、(LP-HP)² = 1（全通）
+        let e_pow: f64 = h_lp.iter().zip(&h_hp).map(|(a, b)| a * a + b * b).sum();
+        let e_plus: f64 = h_lp.iter().zip(&h_hp).map(|(a, b)| (a + b).powi(2)).sum();
+        let e_minus: f64 = h_lp.iter().zip(&h_hp).map(|(a, b)| (a - b).powi(2)).sum();
+        assert!((e_pow - 1.0).abs() < 1e-5, "时域功率互补能量偏差过大: {e_pow}");
+        assert!((e_plus - 1.0).abs() < 1e-5, "时域 |LP3+HP3| 全通能量偏差过大: {e_plus}");
+        assert!((e_minus - 1.0).abs() < 1e-5, "时域 |LP3-HP3| 全通能量偏差过大: {e_minus}");
+
+        // 2) 多频点 DFT 幅频/复数响应逐点对拍 `response(f, fs)`
+        for &f in &[60.0, 125.0, 250.0, 500.0, 1000.0, 4000.0] {
+            let w = 2.0 * PI * f / fs;
+            for (h, filt, label) in [(&h_lp, &lp, "LP3"), (&h_hp, &hp, "HP3")] {
+                let (mut re, mut im) = (0.0, 0.0);
+                for (k, &v) in h.iter().enumerate() {
+                    let ang = -w * (k as f64);
+                    re += v * ang.cos();
+                    im += v * ang.sin();
+                }
+                let (mag_a, pha_a) = filt.response(f, fs);
+                let re_a = mag_a * pha_a.cos();
+                let im_a = mag_a * pha_a.sin();
+                let err = ((re - re_a).powi(2) + (im - im_a).powi(2)).sqrt();
+                assert!(
+                    err < 1e-4,
+                    "{label} @ {f} Hz 时域 step() 与解析 response() 复数偏差过大: {err:.2e}"
+                );
+            }
+        }
     }
 
     /// **判据 6**：与 FFT 分带**互为独立仪器**——两者都必须"不丢能量"。

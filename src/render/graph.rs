@@ -1285,6 +1285,12 @@ mod crossover_e2e {
             }
             let row = |f: f64| { let r = rows.iter().find(|x| x.0 == f).copied().unwrap(); (r.1, r.2, r.3) };
             println!("[预测对拍] 实测−功率和 最差 {:+.2} dB @ {:.0} Hz（该差值是部分相干，不是错误）", worst.0, worst.1);
+            assert!(
+                worst.0.abs() < 2.2,
+                "带内实测相对功率和偏差过大：{:+.2} dB @ {:.0} Hz（防深谷/增益退化硬门禁）",
+                worst.0,
+                worst.1
+            );
 
             // ③ `f_x` 处 = 两条路功率均值（功率互补的定义，对相位不敏感）
             let (eg250, em250, ex250) = row(250.0);
