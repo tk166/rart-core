@@ -89,6 +89,8 @@ pub struct SpatialRenderer {
     max_early_updates_per_block: usize,
     /// 直达路径是否从旧引擎无缝移交（移交后哪怕 `blocks == 0` 也只走平滑 crossfade，避免硬切咔哒）
     direct_carried: bool,
+    /// 淡出期冻结 HRIR 刷新（淡出旧引擎不再触发任何 HRIR FFT 计算，显著压低热切换峰值尖刺）
+    freeze_hrir_updates: bool,
     // ── 预分配音频热路径缓冲（`PLAN22_6 Phase 1` 零堆分配）──
     xd: Vec<f64>,
     sig_f32: Vec<f32>,
@@ -102,6 +104,18 @@ pub struct SpatialRenderer {
 
 impl SpatialRenderer {
     pub fn new(map: &Map, room_cfg: EngineConfig, cfg: SpatialConfig) -> Self {
+        Self::new_with_initial_pose(map, room_cfg, cfg, Quat::IDENTITY)
+    }
+
+    /// 构造逐路空间化渲染器并直接在后台线程按当前头姿 `init_q` 预对齐全部路径 HRIR，
+    /// 彻底消除热切换 Block 0 在实时音频线程上的集中 HRIR FFT 尖刺。
+    pub fn new_with_initial_pose(
+        map: &Map,
+        room_cfg: EngineConfig,
+        cfg: SpatialConfig,
+        init_q: Quat,
+    ) -> Self {
+        let init_q = init_q.normalize();
         let map = if (map.fs as f64 - cfg.fs).abs() > 0.5 {
             map.resample_to(cfg.fs as f32)
         } else {
@@ -114,18 +128,18 @@ impl SpatialRenderer {
         let il = apply_delay_sinc(&d.taps_l, d.delay_l, DELAY_HALF);
         let ir = apply_delay_sinc(&d.taps_r, d.delay_r, DELAY_HALF);
         let n_taps = map.n_taps;
-        // 构造期一次性预建并预热全部路径卷积器（初始姿态 = Quat::IDENTITY），
-        // 避免 Block 0 在音频回调线程冷启动触发全量 HRIR 刷新尖刺。
+        // 构造期在后台线程一次性按 `init_q` 预建全部路径卷积器，避免 Block 0 触发全量 HRIR 刷新尖刺。
         let mut paths = Vec::with_capacity(room.out_paths().len());
         for (_, dir) in room.out_paths() {
-            let h = map.interp([dir[0] as f32, dir[1] as f32, dir[2] as f32]);
+            let head_dir = init_q.rotate_inv(*dir);
+            let h = map.interp([head_dir[0] as f32, head_dir[1] as f32, head_dir[2] as f32]);
             let pl = apply_delay_sinc(&h.taps_l, h.delay_l, DELAY_HALF);
             let pr = apply_delay_sinc(&h.taps_r, h.delay_r, DELAY_HALF);
             paths.push(Path {
                 conv: BinauralConvolver::new(cfg.block, &pl, &pr),
                 world: *dir,
-                pose: Some(Quat::IDENTITY),
-                last_head_dir: Some(*dir),
+                pose: Some(init_q),
+                last_head_dir: Some(head_dir),
                 last_gain: (0.0, 0.0),
             });
         }
@@ -135,7 +149,7 @@ impl SpatialRenderer {
             modal: Path {
                 conv: BinauralConvolver::new(cfg.block, &il, &ir),
                 world: [0.0, 0.0, 1.0],
-                pose: Some(Quat::IDENTITY),
+                pose: Some(init_q),
                 last_head_dir: Some([0.0, 0.0, 1.0]),
                 last_gain: (0.0, 0.0),
             },
@@ -143,8 +157,9 @@ impl SpatialRenderer {
             late_r: crate::hrtf::conv::Convolver::new(cfg.block, &ir),
             late_pose: None,
             ir_updates: 0, blocks: 0,
-            max_early_updates_per_block: 4,
+            max_early_updates_per_block: 2,
             direct_carried: false,
+            freeze_hrir_updates: false,
             xd: vec![0.0f64; cfg.block],
             sig_f32: vec![0.0f32; cfg.block],
             late_l_in: vec![0.0f32; cfg.block],
@@ -166,9 +181,15 @@ impl SpatialRenderer {
         )
     }
 
-    /// 配置单块最多刷新的早期/漫射路径条数（直达路径始终优先立即刷新；默认 4）。
+    /// 配置单块最多刷新的早期/漫射路径条数（直达路径始终优先立即刷新；默认 2）。
     pub fn set_max_early_updates_per_block(&mut self, max_updates: usize) {
         self.max_early_updates_per_block = max_updates.max(1);
+    }
+
+    /// 冻结或恢复 HRIR 刷新（淡出旧引擎调用 `set_freeze_hrir_updates(true)`，零额外 FFT 尖刺）。
+    #[inline]
+    pub fn set_freeze_hrir_updates(&mut self, freeze: bool) {
+        self.freeze_hrir_updates = freeze;
     }
 
     /// 零分配在线更新直达声世界方向（听点→声源）与 6 带目标增益（供漫游每块平滑直驱）。
@@ -274,11 +295,15 @@ impl SpatialRenderer {
         self.room.process_block_into(&self.xd);
 
         let n_paths = self.paths.len().min(self.room.out_paths().len());
+        let is_fading_only = direct_out.is_none();
+        let allow_hrir_refresh = !self.freeze_hrir_updates && !is_fading_only;
         if let Some((dl, dr)) = direct_out {
             assert_eq!(dl.len(), n);
             assert_eq!(dr.len(), n);
             if n_paths > 0 {
-                self.refresh(0, false, q);
+                if allow_hrir_refresh {
+                    self.refresh(0, false, q);
+                }
                 let bus = &self.room.out_paths()[0].0;
                 for k in 0..n {
                     self.sig_f32[k] = bus[k] as f32;
@@ -291,24 +316,26 @@ impl SpatialRenderer {
             assert_eq!(el.len(), n);
             assert_eq!(er.len(), n);
             if n_paths > 1 {
-                if self.blocks == 0 {
-                    for i in 1..n_paths {
-                        self.refresh(i, false, q);
-                    }
-                } else {
-                    let budget = self.max_early_updates_per_block;
-                    for _ in 0..budget {
-                        let mut best: Option<(usize, f64)> = None;
+                if allow_hrir_refresh {
+                    if self.blocks == 0 && !self.direct_carried {
                         for i in 1..n_paths {
-                            let ang = self.path_delta_deg(i, false, q);
-                            if ang >= self.cfg.ir_update_deg
-                                && best.map_or(true, |(_, ba)| ang > ba)
-                            {
-                                best = Some((i, ang));
-                            }
+                            self.refresh(i, false, q);
                         }
-                        let Some((idx, _)) = best else { break };
-                        self.refresh_now(idx, false, q, false);
+                    } else {
+                        let budget = self.max_early_updates_per_block;
+                        for _ in 0..budget {
+                            let mut best: Option<(usize, f64)> = None;
+                            for i in 1..n_paths {
+                                let ang = self.path_delta_deg(i, false, q);
+                                if ang >= self.cfg.ir_update_deg
+                                    && best.map_or(true, |(_, ba)| ang > ba)
+                                {
+                                    best = Some((i, ang));
+                                }
+                            }
+                            let Some((idx, _)) = best else { break };
+                            self.refresh_now(idx, false, q, false);
+                        }
                     }
                 }
                 for i in 1..n_paths {
@@ -349,9 +376,9 @@ impl SpatialRenderer {
 
         // ── 逐路（直达立即更新，早期路径在稳态块按角度差最大优先分摊限流，消除转头尖刺）──
         let n_paths = self.paths.len().min(self.room.out_paths().len());
-        if n_paths > 0 {
+        if n_paths > 0 && !self.freeze_hrir_updates {
             self.refresh(0, false, q);
-            if self.blocks == 0 {
+            if self.blocks == 0 && !self.direct_carried {
                 // 第 0 块（非 IDENTITY 初始姿态场景）直接对齐全部早期路径，保持块长无关性
                 for i in 1..n_paths {
                     self.refresh(i, false, q);
