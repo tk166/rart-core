@@ -130,6 +130,19 @@ impl StreamSplit {
     /// 读回 [`Self::process_into`] 写好的 6 条带。
     pub fn bands(&self) -> &[Vec<f64>] { &self.bands }
 
+    /// 零分配复制另一台同采样率分带器的内部 IIR 滤波状态（供热切换预热新引擎，消除冷启动瞬态）。
+    pub fn copy_state_from(&mut self, other: &StreamSplit) {
+        if (self.fs - other.fs).abs() > 0.5 || self.ap.len() != other.ap.len() {
+            return;
+        }
+        self.hp = other.hp;
+        self.lp = other.lp;
+        for (dst_row, src_row) in self.ap.iter_mut().zip(other.ap.iter()) {
+            let m = dst_row.len().min(src_row.len());
+            dst_row[..m].copy_from_slice(&src_row[..m]);
+        }
+    }
+
     /// 兼容旧接口（会分配；流式路径请用 [`Self::process_into`]）。
     pub fn process_block(&mut self, x: &[f64]) -> Vec<Vec<f64>> {
         self.process_into(x);
@@ -151,6 +164,24 @@ impl BandHistory {
             self.buf[self.pos] = v;
             self.pos = (self.pos + 1) % self.buf.len();
         }
+    }
+
+    /// 零分配拷贝源历史环中最近的 `min(self.cap, src.cap)` 个样本，保持严格时间序
+    /// （供漫游热切换时预热新早期反射延迟环，避免新引擎第 0 块读到全零）。
+    fn copy_recent_from(&mut self, src: &BandHistory) {
+        let dst_cap = self.buf.len();
+        let src_cap = src.buf.len();
+        if dst_cap == 0 || src_cap == 0 {
+            return;
+        }
+        self.buf.fill(0.0);
+        let n = dst_cap.min(src_cap);
+        for back in 0..n {
+            let src_idx = (src.pos + src_cap - 1 - back) % src_cap;
+            let dst_idx = n - 1 - back;
+            self.buf[dst_idx] = src.buf[src_idx];
+        }
+        self.pos = n % dst_cap;
     }
 
     /// **读进给定缓冲**（不分配；4 点三次 Lagrange 分数延迟，消除 2 点线性插值在高频的 -3..-16 dB 滚降）。
@@ -257,6 +288,10 @@ pub struct StreamEngine {
     trans: Option<LateTransition>,
     /// 已处理样本数（诊断计数；不再用于静音早场！）
     pub n_samples: u64,
+    // ── 直达声逐样本平滑增益状态（供漫游连续更新，稳态时与 `cfg.direct.gain` 逐位一致）──
+    direct_gain_cur: [f64; 6],
+    direct_gain_target: [f64; 6],
+    direct_gain_alpha: f64,
     // ── 预分配热路径缓冲（`PLAN22_6 Phase 1` 零堆分配）──
     /// 非有限值（NaN/Inf）清洗后的输入块缓冲
     in_clean: Vec<f64>,
@@ -311,6 +346,9 @@ impl StreamEngine {
         let out_modal = if modal.is_some() { Some(vec![0.0f64; block]) } else { None };
         let out_late = if late.is_some() { Some(vec![vec![0.0f64; block]; late_chans]) } else { None };
 
+        let direct_gain = cfg.direct.gain;
+        let direct_gain_alpha = 1.0 - (-1.0 / (0.012 * fs).max(1.0)).exp();
+
         Self {
             cfg, fs, block, split, hist, hist_len,
             fx_lp: Butter3::new(fs, f_x, false),
@@ -318,6 +356,9 @@ impl StreamEngine {
             fx_enabled,
             late_chans,
             f_x, modal, late, trans, n_samples: 0,
+            direct_gain_cur: direct_gain,
+            direct_gain_target: direct_gain,
+            direct_gain_alpha,
             in_clean: vec![0.0f64; block],
             read_buf: vec![0.0f64; block],
             modal_tmp: vec![0.0f64; block],
@@ -339,6 +380,32 @@ impl StreamEngine {
 
     /// **算法延迟 0**（LR-4 是因果 IIR、tap 延迟是显式路径延迟）。
     pub fn latency_samples(&self) -> usize { 0 }
+
+    /// 在线更新直达声 6 频带目标增益（逐样本指数平滑，零堆分配，供连续漫游直驱）。
+    #[inline]
+    pub fn set_direct_gain(&mut self, gain: [f64; 6]) {
+        self.direct_gain_target = gain;
+        self.cfg.direct.gain = gain;
+    }
+
+    /// 零分配从旧引擎预热 6 带分频器状态、早期反射历史环及可选直达声状态。
+    pub fn warm_state_from(&mut self, prev: &StreamEngine, carry_direct_state: bool) {
+        self.split.copy_state_from(&prev.split);
+        let nb = self.hist.len().min(prev.hist.len());
+        for b in 0..nb {
+            self.hist[b].copy_recent_from(&prev.hist[b]);
+        }
+        if carry_direct_state {
+            self.direct_gain_cur = prev.direct_gain_cur;
+            if self.fx_enabled
+                && prev.fx_enabled
+                && !self.fx_hp.is_empty()
+                && !prev.fx_hp.is_empty()
+            {
+                self.fx_hp[0] = prev.fx_hp[0];
+            }
+        }
+    }
 
     /// 零分配读回上次 [`Self::process_block_into`] 写好的逐路总线。
     pub fn out_paths(&self) -> &[(Vec<f64>, [f64; 3])] { &self.out_paths }
@@ -372,9 +439,41 @@ impl StreamEngine {
         // ── ② 逐路总线（直达 + 早期镜面 + 早期散射；常开不被全局时间静音）──
         let n_early = self.cfg.early.len();
         for pi in 0..self.out_paths.len() {
-            let (gain, delay_s) = if pi == 0 {
-                (&self.cfg.direct.gain, self.cfg.direct.delay_s)
-            } else if pi <= n_early {
+            if pi == 0 {
+                let d = self.cfg.direct.delay_s * self.fs;
+                let bus = &mut self.out_paths[0].0;
+                bus.fill(0.0);
+                let alpha = self.direct_gain_alpha;
+                for b in 0..6 {
+                    let cur = self.direct_gain_cur[b];
+                    let tgt = self.direct_gain_target[b];
+                    if cur == 0.0 && tgt == 0.0 {
+                        continue;
+                    }
+                    self.hist[b].read_into(&mut self.read_buf, d);
+                    if (cur - tgt).abs() <= 1e-12 {
+                        self.direct_gain_cur[b] = tgt;
+                        for k in 0..n {
+                            bus[k] += tgt * self.read_buf[k];
+                        }
+                    } else {
+                        let mut g = cur;
+                        for k in 0..n {
+                            g += alpha * (tgt - g);
+                            bus[k] += g * self.read_buf[k];
+                        }
+                        self.direct_gain_cur[b] = if (g - tgt).abs() <= 1e-12 { tgt } else { g };
+                    }
+                }
+                if self.fx_enabled {
+                    let hp = &mut self.fx_hp[0];
+                    for k in 0..n {
+                        bus[k] = hp.step(bus[k]);
+                    }
+                }
+                continue;
+            }
+            let (gain, delay_s) = if pi <= n_early {
                 let t = &self.cfg.early[pi - 1];
                 (&t.gain, t.delay_s)
             } else {

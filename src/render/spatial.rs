@@ -59,9 +59,17 @@ struct Path {
     world: [f64; 3],
     /// 上次换 IR 的姿态
     pose: Option<Quat>,
+    /// 上次换 IR 时的头系相对到达方向 `q⁻¹ · world`（同时感知转头与听者平动位移）
+    last_head_dir: Option<[f64; 3]>,
     /// 最近一次的耳间能量比（诊断）
     #[allow(dead_code)]
     pub last_gain: (f64, f64),
+}
+
+#[inline]
+fn angle_between_dirs_deg(a: [f64; 3], b: [f64; 3]) -> f64 {
+    let dot = (a[0] * b[0] + a[1] * b[1] + a[2] * b[2]).clamp(-1.0, 1.0);
+    dot.acos().to_degrees()
 }
 
 /// 逐路空间化渲染器（稳态处理与头动交叉换 IR 全程零堆分配）。
@@ -79,6 +87,8 @@ pub struct SpatialRenderer {
     pub blocks: u64,
     /// 单块最大非直达路径 HRIR 刷新数（分摊限流，防大房间多反射转头尖刺；直达路径永远立即刷新）
     max_early_updates_per_block: usize,
+    /// 直达路径是否从旧引擎无缝移交（移交后哪怕 `blocks == 0` 也只走平滑 crossfade，避免硬切咔哒）
+    direct_carried: bool,
     // ── 预分配音频热路径缓冲（`PLAN22_6 Phase 1` 零堆分配）──
     xd: Vec<f64>,
     sig_f32: Vec<f32>,
@@ -115,19 +125,26 @@ impl SpatialRenderer {
                 conv: BinauralConvolver::new(cfg.block, &pl, &pr),
                 world: *dir,
                 pose: Some(Quat::IDENTITY),
+                last_head_dir: Some(*dir),
                 last_gain: (0.0, 0.0),
             });
         }
         Self {
             cfg, map, room,
             paths,
-            modal: Path { conv: BinauralConvolver::new(cfg.block, &il, &ir), world: [0.0, 0.0, 1.0],
-                          pose: Some(Quat::IDENTITY), last_gain: (0.0, 0.0) },
+            modal: Path {
+                conv: BinauralConvolver::new(cfg.block, &il, &ir),
+                world: [0.0, 0.0, 1.0],
+                pose: Some(Quat::IDENTITY),
+                last_head_dir: Some([0.0, 0.0, 1.0]),
+                last_gain: (0.0, 0.0),
+            },
             late_l: crate::hrtf::conv::Convolver::new(cfg.block, &il),
             late_r: crate::hrtf::conv::Convolver::new(cfg.block, &ir),
             late_pose: None,
             ir_updates: 0, blocks: 0,
             max_early_updates_per_block: 4,
+            direct_carried: false,
             xd: vec![0.0f64; cfg.block],
             sig_f32: vec![0.0f32; cfg.block],
             late_l_in: vec![0.0f32; cfg.block],
@@ -154,6 +171,38 @@ impl SpatialRenderer {
         self.max_early_updates_per_block = max_updates.max(1);
     }
 
+    /// 零分配在线更新直达声世界方向（听点→声源）与 6 带目标增益（供漫游每块平滑直驱）。
+    pub fn update_direct_live(&mut self, world_dir: [f64; 3], gain: [f64; 6]) {
+        let n = (world_dir[0] * world_dir[0]
+            + world_dir[1] * world_dir[1]
+            + world_dir[2] * world_dir[2])
+            .sqrt();
+        let unit = if n > 1e-12 {
+            [world_dir[0] / n, world_dir[1] / n, world_dir[2] / n]
+        } else {
+            [1.0, 0.0, 0.0]
+        };
+        if !self.paths.is_empty() {
+            self.paths[0].world = unit;
+        }
+        self.room.set_direct_gain(gain);
+    }
+
+    /// 零分配从旧渲染器移交常驻直达卷积器，并预热 6 带分频状态与早期反射历史环。
+    ///
+    /// 调用后：`self` 拥有热态的 `StreamSplit`、`BandHistory` 与连续直达路径；
+    /// `prev` 仍保留其完整的 `StreamSplit`、`BandHistory` 与早期/模态路径用于平滑淡出
+    /// （淡出期间仅调用 `process_split_add_into(..., None, Some(...))`，不再触碰 `prev.paths[0]`）。
+    pub fn carry_over_from(&mut self, prev: &mut SpatialRenderer) {
+        self.room.warm_state_from(&prev.room, true);
+        if !self.paths.is_empty() && !prev.paths.is_empty() {
+            std::mem::swap(&mut self.paths[0].conv, &mut prev.paths[0].conv);
+            self.paths[0].pose = prev.paths[0].pose;
+            self.paths[0].last_head_dir = prev.paths[0].last_head_dir;
+            self.direct_carried = true;
+        }
+    }
+
     /// 立即强制刷新某一路的 HRIR（方向 = `q⁻¹ · world`；全程零堆分配）。
     fn refresh_now(&mut self, idx: usize, is_aux: bool, q: Quat, direct_set: bool) {
         let world = if is_aux { self.modal.world } else { self.paths[idx].world };
@@ -173,20 +222,111 @@ impl SpatialRenderer {
             p.conv.crossfade(&self.hrir_del_l, &self.hrir_del_r);
         }
         p.pose = Some(q);
+        p.last_head_dir = Some(d);
         self.ir_updates += 1;
     }
 
-    /// 按需更新某一路的 HRIR（方向 = `q⁻¹ · world`；全程零堆分配）。
+    fn path_delta_deg(&self, idx: usize, is_aux: bool, q: Quat) -> f64 {
+        let p = if is_aux { &self.modal } else { &self.paths[idx] };
+        let pose_ang = match p.pose {
+            None => f64::INFINITY,
+            Some(p0) => p0.angle_to(q),
+        };
+        let dir_ang = match p.last_head_dir {
+            None => f64::INFINITY,
+            Some(d0) => angle_between_dirs_deg(d0, q.rotate_inv(p.world)),
+        };
+        pose_ang.max(dir_ang)
+    }
+
+    /// 按需更新某一路的 HRIR（同时感知头部位姿旋转与听者平动导致的世界方向变化；全程零堆分配）。
     fn refresh(&mut self, idx: usize, is_aux: bool, q: Quat) {
         let prev = if is_aux { self.modal.pose } else { self.paths[idx].pose };
-        let need = match prev {
-            None => true,
-            Some(p0) => p0.angle_to(q) >= self.cfg.ir_update_deg,
-        };
-        if !need { return }
-        // ⚠️ `[踩过]` 首次块（blocks == 0）直接 `set_ir`，避免块长变化引起首块交叉差异。
-        let direct_set = prev.is_none() || self.blocks == 0;
+        let ang = self.path_delta_deg(idx, is_aux, q);
+        if ang < self.cfg.ir_update_deg {
+            return;
+        }
+        // ⚠️ `[踩过]` 首次块（blocks == 0）直接 `set_ir`，避免块长变化引起首块交叉差异；
+        // 但若直达路径是从旧引擎连续移交的，绝不做硬切 `set_ir`，始终平滑 crossfade。
+        let is_carried_direct = !is_aux && idx == 0 && self.direct_carried;
+        let direct_set = !is_carried_direct && (prev.is_none() || self.blocks == 0);
         self.refresh_now(idx, is_aux, q, direct_set);
+    }
+
+    /// **零堆分配**分离渲染并累加（`+=`）至独立缓冲：
+    /// - `direct_out`：`Some((dl, dr))` 时渲染直达路径（`paths[0]`）；`None` 时跳过直达路径；
+    /// - `early_modal_out`：`Some((el, er))` 时渲染全部早期镜面/散射路径（`paths[1..]`）与低频模态路。
+    ///
+    /// 专供 `MultiSourceEngine` 三段式连续漫游（直达与 FDN 恒常 1.0 连续、仅早反+模态长淡化）。
+    pub fn process_split_add_into(
+        &mut self,
+        x: &[f32],
+        q: Quat,
+        direct_out: Option<(&mut [f32], &mut [f32])>,
+        early_modal_out: Option<(&mut [f32], &mut [f32])>,
+    ) {
+        let n = self.cfg.block;
+        assert_eq!(x.len(), n, "输入块长必须等于 block");
+        for k in 0..n {
+            let v = x[k];
+            self.xd[k] = if v.is_finite() { v as f64 } else { 0.0 };
+        }
+        self.room.process_block_into(&self.xd);
+
+        let n_paths = self.paths.len().min(self.room.out_paths().len());
+        if let Some((dl, dr)) = direct_out {
+            assert_eq!(dl.len(), n);
+            assert_eq!(dr.len(), n);
+            if n_paths > 0 {
+                self.refresh(0, false, q);
+                let bus = &self.room.out_paths()[0].0;
+                for k in 0..n {
+                    self.sig_f32[k] = bus[k] as f32;
+                }
+                self.paths[0].conv.process_add_into(&self.sig_f32, dl, dr);
+            }
+        }
+
+        if let Some((el, er)) = early_modal_out {
+            assert_eq!(el.len(), n);
+            assert_eq!(er.len(), n);
+            if n_paths > 1 {
+                if self.blocks == 0 {
+                    for i in 1..n_paths {
+                        self.refresh(i, false, q);
+                    }
+                } else {
+                    let budget = self.max_early_updates_per_block;
+                    for _ in 0..budget {
+                        let mut best: Option<(usize, f64)> = None;
+                        for i in 1..n_paths {
+                            let ang = self.path_delta_deg(i, false, q);
+                            if ang >= self.cfg.ir_update_deg
+                                && best.map_or(true, |(_, ba)| ang > ba)
+                            {
+                                best = Some((i, ang));
+                            }
+                        }
+                        let Some((idx, _)) = best else { break };
+                        self.refresh_now(idx, false, q, false);
+                    }
+                }
+                for i in 1..n_paths {
+                    let bus = &self.room.out_paths()[i].0;
+                    for k in 0..n {
+                        self.sig_f32[k] = bus[k] as f32;
+                    }
+                    self.paths[i].conv.process_add_into(&self.sig_f32, el, er);
+                }
+            }
+            if let Some(m) = self.room.out_modal() {
+                for k in 0..n {
+                    self.sig_f32[k] = m[k] as f32;
+                }
+                self.modal.conv.process_add_into(&self.sig_f32, el, er);
+            }
+        }
+        self.blocks += 1;
     }
 
     /// **零堆分配**实时处理一块：六路逐路总线 → 逐路 HRTF → 双耳求和写入 `(out_l, out_r)`。
@@ -221,10 +361,7 @@ impl SpatialRenderer {
                 for _ in 0..budget {
                     let mut best: Option<(usize, f64)> = None;
                     for i in 1..n_paths {
-                        let ang = match self.paths[i].pose {
-                            None => f64::INFINITY,
-                            Some(p0) => p0.angle_to(q),
-                        };
+                        let ang = self.path_delta_deg(i, false, q);
                         if ang >= self.cfg.ir_update_deg
                             && best.map_or(true, |(_, ba)| ang > ba)
                         {
