@@ -28,6 +28,8 @@
 
 use std::f64::consts::PI;
 
+use serde::{Deserialize, Serialize};
+
 /// 二阶节（RBJ，transposed direct form II）。`Q=1/√2` ⇒ Butterworth。
 #[derive(Debug, Clone, Copy)]
 pub struct Biquad2 {
@@ -85,6 +87,90 @@ impl Biquad2 {
     /// 由直接归一化系数构造二阶节（供 `Butter3` 的 `Q=1` 二阶节复用）。
     pub(crate) fn from_coeffs(b0: f64, b1: f64, b2: f64, a1: f64, a2: f64) -> Self {
         Self { b0, b1, b2, a1, a2, z1: 0.0, z2: 0.0 }
+    }
+
+    /// 恒等直通二阶节（`H(z) = 1`）。
+    pub const fn bypass() -> Self {
+        Self {
+            b0: 1.0,
+            b1: 0.0,
+            b2: 0.0,
+            a1: 0.0,
+            a2: 0.0,
+            z1: 0.0,
+            z2: 0.0,
+        }
+    }
+
+    /// RBJ 标准参数均衡（Peaking EQ）。
+    pub fn peaking(fs: f64, fc: f64, q: f64, gain_db: f64) -> Self {
+        if !gain_db.is_finite() || gain_db.abs() < 1e-6 || !fs.is_finite() || fs <= 0.0 {
+            return Self::bypass();
+        }
+        let fc = fc.clamp(5.0, fs * 0.48);
+        let q = q.clamp(0.1, 24.0);
+        let a = 10f64.powf(gain_db / 40.0);
+        let w0 = 2.0 * PI * fc / fs;
+        let (sn, cs) = w0.sin_cos();
+        let alpha = sn / (2.0 * q);
+        let a0 = 1.0 + alpha / a;
+        Self {
+            b0: (1.0 + alpha * a) / a0,
+            b1: (-2.0 * cs) / a0,
+            b2: (1.0 - alpha * a) / a0,
+            a1: (-2.0 * cs) / a0,
+            a2: (1.0 - alpha / a) / a0,
+            z1: 0.0,
+            z2: 0.0,
+        }
+    }
+
+    /// RBJ 标准低频搁架均衡（Low-Shelf EQ）。
+    pub fn low_shelf(fs: f64, fc: f64, q: f64, gain_db: f64) -> Self {
+        if !gain_db.is_finite() || gain_db.abs() < 1e-6 || !fs.is_finite() || fs <= 0.0 {
+            return Self::bypass();
+        }
+        let fc = fc.clamp(5.0, fs * 0.48);
+        let q = q.clamp(0.1, 12.0);
+        let a = 10f64.powf(gain_db / 40.0);
+        let w0 = 2.0 * PI * fc / fs;
+        let (sn, cs) = w0.sin_cos();
+        let alpha = sn / (2.0 * q);
+        let two_sqrt_a_alpha = 2.0 * a.sqrt() * alpha;
+        let a0 = (a + 1.0) + (a - 1.0) * cs + two_sqrt_a_alpha;
+        Self {
+            b0: (a * ((a + 1.0) - (a - 1.0) * cs + two_sqrt_a_alpha)) / a0,
+            b1: (2.0 * a * ((a - 1.0) - (a + 1.0) * cs)) / a0,
+            b2: (a * ((a + 1.0) - (a - 1.0) * cs - two_sqrt_a_alpha)) / a0,
+            a1: (-2.0 * ((a - 1.0) + (a + 1.0) * cs)) / a0,
+            a2: ((a + 1.0) + (a - 1.0) * cs - two_sqrt_a_alpha) / a0,
+            z1: 0.0,
+            z2: 0.0,
+        }
+    }
+
+    /// RBJ 标准高频搁架均衡（High-Shelf EQ）。
+    pub fn high_shelf(fs: f64, fc: f64, q: f64, gain_db: f64) -> Self {
+        if !gain_db.is_finite() || gain_db.abs() < 1e-6 || !fs.is_finite() || fs <= 0.0 {
+            return Self::bypass();
+        }
+        let fc = fc.clamp(5.0, fs * 0.48);
+        let q = q.clamp(0.1, 12.0);
+        let a = 10f64.powf(gain_db / 40.0);
+        let w0 = 2.0 * PI * fc / fs;
+        let (sn, cs) = w0.sin_cos();
+        let alpha = sn / (2.0 * q);
+        let two_sqrt_a_alpha = 2.0 * a.sqrt() * alpha;
+        let a0 = (a + 1.0) - (a - 1.0) * cs + two_sqrt_a_alpha;
+        Self {
+            b0: (a * ((a + 1.0) + (a - 1.0) * cs + two_sqrt_a_alpha)) / a0,
+            b1: (-2.0 * a * ((a - 1.0) + (a + 1.0) * cs)) / a0,
+            b2: (a * ((a + 1.0) + (a - 1.0) * cs - two_sqrt_a_alpha)) / a0,
+            a1: (2.0 * ((a - 1.0) - (a + 1.0) * cs)) / a0,
+            a2: ((a + 1.0) - (a - 1.0) * cs - two_sqrt_a_alpha) / a0,
+            z1: 0.0,
+            z2: 0.0,
+        }
     }
 
     /// 幅频与相位（弧度），用于滤波器自证。
@@ -458,6 +544,223 @@ impl Splitter {
     }
 }
 
+/// 单路声源实时 DSP 链最大级联 Biquad 节数（固定栈数组，实时音频热路径严格零堆分配）。
+pub const MAX_DSP_BIQUADS: usize = 8;
+
+/// 参数均衡频段类型（RBJ Audio EQ Cookbook）。
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub enum PeqKind {
+    Peaking,
+    LowShelf,
+    HighShelf,
+}
+
+/// 单段参数均衡配置。
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct PeqBand {
+    pub kind: PeqKind,
+    pub freq_hz: f64,
+    pub q: f64,
+    pub gain_db: f64,
+}
+
+/// 音箱有源分频滤波器（LR4 = 两级 Butterworth-2 串联，交叉点各 -6.02 dB、同相求和全通平坦）。
+#[derive(Debug, Clone, Copy, PartialEq, Default, Serialize, Deserialize)]
+pub enum CrossoverFilter {
+    #[default]
+    None,
+    /// 4 阶 Linkwitz-Riley 高通（如线阵 80 Hz HPF）。
+    Lr4HighPass(f64),
+    /// 4 阶 Linkwitz-Riley 低通（如超低音 80 Hz LPF）。
+    Lr4LowPass(f64),
+}
+
+/// 单路声源前端 DSP 配置（有源分频 + PEQ 调音 + 声程时间对齐延迟 + 增益/极性）。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SourceDspSpec {
+    #[serde(default)]
+    pub crossover: CrossoverFilter,
+    #[serde(default)]
+    pub peq: Vec<PeqBand>,
+    #[serde(default)]
+    pub gain_db: f64,
+    #[serde(default)]
+    pub delay_ms: f64,
+    #[serde(default)]
+    pub invert_polarity: bool,
+}
+
+impl Default for SourceDspSpec {
+    fn default() -> Self {
+        Self::bypass()
+    }
+}
+
+impl SourceDspSpec {
+    pub fn bypass() -> Self {
+        Self {
+            crossover: CrossoverFilter::None,
+            peq: Vec::new(),
+            gain_db: 0.0,
+            delay_ms: 0.0,
+            invert_polarity: false,
+        }
+    }
+
+    pub fn is_bypass(&self) -> bool {
+        matches!(self.crossover, CrossoverFilter::None)
+            && self.peq.iter().all(|b| b.gain_db.abs() < 1e-6)
+            && self.gain_db.abs() < 1e-6
+            && self.delay_ms <= 1e-6
+            && !self.invert_polarity
+    }
+
+    /// 计算该 DSP 链在频率 `freq_hz` 处的解析功率响应 `|H_dsp(f)|²`（用于多路分频声源的逐带扩散场功率加权）。
+    pub fn magnitude_sq_at(&self, freq_hz: f64, fs: f64) -> f64 {
+        let chain = SourceDspChain::new(self, fs);
+        let mut mag = chain.gain_lin.abs();
+        for i in 0..chain.n_biquads {
+            let (m, _) = chain.biquads[i].response(freq_hz, fs);
+            mag *= m;
+        }
+        mag * mag
+    }
+}
+
+/// 实时声源前端 DSP 处理链（`[Biquad2; MAX_DSP_BIQUADS]` + 预分配整数样本对齐环，热路径零堆分配）。
+#[derive(Debug, Clone)]
+pub struct SourceDspChain {
+    biquads: [Biquad2; MAX_DSP_BIQUADS],
+    n_biquads: usize,
+    gain_lin: f64,
+    delay_buf: Vec<f64>,
+    delay_pos: usize,
+    delay_samples: usize,
+    is_bypass: bool,
+}
+
+impl SourceDspChain {
+    pub fn new(spec: &SourceDspSpec, fs: f64) -> Self {
+        if spec.is_bypass() {
+            return Self {
+                biquads: [Biquad2::bypass(); MAX_DSP_BIQUADS],
+                n_biquads: 0,
+                gain_lin: 1.0,
+                delay_buf: Vec::new(),
+                delay_pos: 0,
+                delay_samples: 0,
+                is_bypass: true,
+            };
+        }
+        let mut biquads = [Biquad2::bypass(); MAX_DSP_BIQUADS];
+        let mut n = 0usize;
+        match spec.crossover {
+            CrossoverFilter::None => {}
+            CrossoverFilter::Lr4HighPass(fc) => {
+                let fc = fc.clamp(15.0, fs * 0.45);
+                biquads[n] = Biquad2::butterworth(fs, fc, true);
+                biquads[n + 1] = Biquad2::butterworth(fs, fc, true);
+                n += 2;
+            }
+            CrossoverFilter::Lr4LowPass(fc) => {
+                let fc = fc.clamp(15.0, fs * 0.45);
+                biquads[n] = Biquad2::butterworth(fs, fc, false);
+                biquads[n + 1] = Biquad2::butterworth(fs, fc, false);
+                n += 2;
+            }
+        }
+        for band in &spec.peq {
+            if n >= MAX_DSP_BIQUADS {
+                break;
+            }
+            if !band.gain_db.is_finite() || band.gain_db.abs() < 1e-6 {
+                continue;
+            }
+            biquads[n] = match band.kind {
+                PeqKind::Peaking => Biquad2::peaking(fs, band.freq_hz, band.q, band.gain_db),
+                PeqKind::LowShelf => Biquad2::low_shelf(fs, band.freq_hz, band.q, band.gain_db),
+                PeqKind::HighShelf => Biquad2::high_shelf(fs, band.freq_hz, band.q, band.gain_db),
+            };
+            n += 1;
+        }
+        let sign = if spec.invert_polarity { -1.0 } else { 1.0 };
+        let gain_lin = sign * 10f64.powf(spec.gain_db.clamp(-60.0, 24.0) / 20.0);
+        let delay_samples = if spec.delay_ms.is_finite() && spec.delay_ms > 0.0 {
+            (spec.delay_ms.clamp(0.0, 50.0) * 1e-3 * fs).round() as usize
+        } else {
+            0
+        };
+        let delay_buf = if delay_samples > 0 {
+            vec![0.0f64; delay_samples]
+        } else {
+            Vec::new()
+        };
+        Self {
+            biquads,
+            n_biquads: n,
+            gain_lin,
+            delay_buf,
+            delay_pos: 0,
+            delay_samples,
+            is_bypass: false,
+        }
+    }
+
+    #[inline]
+    pub fn is_bypass(&self) -> bool {
+        self.is_bypass
+    }
+
+    #[inline]
+    pub fn process_sample(&mut self, x: f64) -> f64 {
+        if self.is_bypass {
+            return x;
+        }
+        let mut y = x * self.gain_lin;
+        for i in 0..self.n_biquads {
+            y = self.biquads[i].step(y);
+        }
+        if self.delay_samples > 0 {
+            let out = self.delay_buf[self.delay_pos];
+            self.delay_buf[self.delay_pos] = y;
+            self.delay_pos += 1;
+            if self.delay_pos >= self.delay_samples {
+                self.delay_pos = 0;
+            }
+            out
+        } else {
+            y
+        }
+    }
+
+    /// 严格零堆分配处理一整块 `f32` 输入到预分配 `out` 缓冲。
+    #[inline]
+    pub fn process_f32_into(&mut self, input: &[f32], out: &mut [f32]) {
+        debug_assert_eq!(input.len(), out.len());
+        if self.is_bypass {
+            out.copy_from_slice(input);
+            return;
+        }
+        for (dst, &src) in out.iter_mut().zip(input.iter()) {
+            let x = if src.is_finite() { src as f64 } else { 0.0 };
+            *dst = self.process_sample(x) as f32;
+        }
+    }
+
+    /// 零堆分配继承上一帧同通道 DSP 滤波器与延迟线状态（避免同房间移动重算早反时产生滤波瞬态咔哒）。
+    pub fn carry_over_state_from(&mut self, prev: &SourceDspChain) {
+        let m = self.n_biquads.min(prev.n_biquads);
+        for i in 0..m {
+            self.biquads[i].z1 = prev.biquads[i].z1;
+            self.biquads[i].z2 = prev.biquads[i].z2;
+        }
+        if self.delay_samples > 0 && self.delay_samples == prev.delay_samples {
+            self.delay_buf.copy_from_slice(&prev.delay_buf);
+            self.delay_pos = prev.delay_pos;
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -719,5 +1022,66 @@ mod tests {
             txt.push_str(&format!(" 带{i} {:+.1}/{:+.1} dB；", 20.0 * ga.log10(), 20.0 * gb.log10()));
         }
         println!("{txt}");
+    }
+
+    #[test]
+    fn source_dsp_lr4_crossover_peq_and_delay_are_exact() {
+        let fs = 48_000.0;
+        let fc = 80.0;
+        // 1) LR4 80 Hz HPF + LPF 同相求和全通平坦，且在 80 Hz 处各为 -6.02 dB
+        let hp_spec = SourceDspSpec {
+            crossover: CrossoverFilter::Lr4HighPass(fc),
+            ..SourceDspSpec::bypass()
+        };
+        let lp_spec = SourceDspSpec {
+            crossover: CrossoverFilter::Lr4LowPass(fc),
+            ..SourceDspSpec::bypass()
+        };
+        let hp_db_at_fc = 10.0 * hp_spec.magnitude_sq_at(fc, fs).log10();
+        let lp_db_at_fc = 10.0 * lp_spec.magnitude_sq_at(fc, fs).log10();
+        assert!((hp_db_at_fc + 6.0206).abs() < 0.02, "LR4 HPF @ fc: {hp_db_at_fc}");
+        assert!((lp_db_at_fc + 6.0206).abs() < 0.02, "LR4 LPF @ fc: {lp_db_at_fc}");
+        assert!(10.0 * lp_spec.magnitude_sq_at(1000.0, fs).log10() < -75.0);
+        assert!(10.0 * hp_spec.magnitude_sq_at(1000.0, fs).log10().abs() < 0.02);
+
+        // 时域冲激验证 LR4 HP + LP 复数频响求和全通 (|H_hp + H_lp| == 1)
+        let mut hp_ch = SourceDspChain::new(&hp_spec, fs);
+        let mut lp_ch = SourceDspChain::new(&lp_spec, fs);
+        let n = 4096;
+        let mut sum_ir = Vec::with_capacity(n);
+        for i in 0..n {
+            let x = if i == 0 { 1.0 } else { 0.0 };
+            sum_ir.push(hp_ch.process_sample(x) + lp_ch.process_sample(x));
+        }
+        let total_e: f64 = sum_ir.iter().map(|v| v * v).sum();
+        assert!((total_e - 1.0).abs() < 1e-4, "LR4 HP+LP 时域全通总能量应为 1.0，实测 {total_e}");
+
+        // 2) RBJ Peaking / HighShelf / LowShelf 精确增益校验
+        let pk = Biquad2::peaking(fs, 1000.0, 2.0, 6.0);
+        let (m_pk, _) = pk.response(1000.0, fs);
+        assert!((20.0 * m_pk.log10() - 6.0).abs() < 0.02);
+        let hs = Biquad2::high_shelf(fs, 4000.0, 0.707, 3.0);
+        let (m_hs_hi, _) = hs.response(16000.0, fs);
+        let (m_hs_lo, _) = hs.response(100.0, fs);
+        assert!((20.0 * m_hs_hi.log10() - 3.0).abs() < 0.15);
+        assert!((20.0 * m_hs_lo.log10()).abs() < 0.05);
+
+        // 3) 毫秒延迟对齐精确到样本
+        let del_spec = SourceDspSpec {
+            delay_ms: 2.5, // 120 samples @ 48 kHz
+            ..SourceDspSpec::bypass()
+        };
+        let mut del_ch = SourceDspChain::new(&del_spec, fs);
+        let mut inp = vec![0.0f32; 256];
+        inp[0] = 1.0;
+        let mut out = vec![0.0f32; 256];
+        del_ch.process_f32_into(&inp, &mut out);
+        let peak_idx = out
+            .iter()
+            .enumerate()
+            .max_by(|a, b| a.1.abs().partial_cmp(&b.1.abs()).unwrap())
+            .unwrap()
+            .0;
+        assert_eq!(peak_idx, 120, "2.5 ms @ 48 kHz 延迟应精确落在第 120 样本");
     }
 }
