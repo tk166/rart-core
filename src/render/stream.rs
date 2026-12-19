@@ -184,6 +184,16 @@ impl BandHistory {
         self.pos = n % dst_cap;
     }
 
+    /// 按需扩容历史环并完整保留最近的时间序样本（仅在更远新反射延迟超出当前环长时触发）。
+    fn ensure_len(&mut self, min_len: usize) {
+        if min_len <= self.buf.len() {
+            return;
+        }
+        let mut next = BandHistory::new(min_len);
+        next.copy_recent_from(self);
+        *self = next;
+    }
+
     /// **读进给定缓冲**（不分配；4 点三次 Lagrange 分数延迟，消除 2 点线性插值在高频的 -3..-16 dB 滚降）。
     pub fn read_into(&self, out: &mut [f64], d: f64) {
         let cap = self.buf.len();
@@ -301,6 +311,11 @@ pub struct StreamEngine {
     modal_tmp: Vec<f64>,
     /// 预分配逐路总线输出：`(信号, 世界方向)`
     out_paths: Vec<(Vec<f64>, [f64; 3])>,
+    /// 原位早期反射无缝交叉淡化状态（仅在调用 [`Self::swap_early_taps_crossfade`] 时启用）
+    prev_early: Vec<crate::render::Tap>,
+    prev_out_early: Vec<Vec<f64>>,
+    early_fade_pos: usize,
+    early_fade_len: usize,
     /// 预分配模态总线输出
     out_modal: Option<Vec<f64>>,
     /// 预分配晚期总线输出（`[chan][sample]`）
@@ -363,6 +378,10 @@ impl StreamEngine {
             read_buf: vec![0.0f64; block],
             modal_tmp: vec![0.0f64; block],
             out_paths,
+            prev_early: Vec::new(),
+            prev_out_early: Vec::new(),
+            early_fade_pos: 0,
+            early_fade_len: 0,
             out_modal,
             out_late,
         }
@@ -411,6 +430,52 @@ impl StreamEngine {
     pub fn out_paths(&self) -> &[(Vec<f64>, [f64; 3])] { &self.out_paths }
     pub fn out_modal(&self) -> Option<&[f64]> { self.out_modal.as_deref() }
     pub fn out_late(&self) -> Option<&[Vec<f64>]> { self.out_late.as_deref() }
+    /// 是否正处于原位早期反射交叉淡化期间。
+    #[inline]
+    pub fn is_early_fading(&self) -> bool { self.early_fade_pos < self.early_fade_len }
+    /// 读回正在淡出的上一组早期反射总线（仅在淡化期间非空）。
+    #[inline]
+    pub fn prev_out_early(&self) -> &[Vec<f64>] { &self.prev_out_early }
+
+    /// 原位热替换早期反射 tap 列表并启动等功率交叉淡化（复用全部已预热的 `StreamSplit`、
+    /// `BandHistory` 与直达声状态；避免重建整个 `StreamEngine` / `FdnLate` 引发音频线程尖刺）。
+    pub fn swap_early_taps_crossfade(&mut self, new_early: Vec<crate::render::Tap>, fade_len: usize) {
+        let mut dmax = 0.20f64; // 至少预留 200 ms（覆盖 ~68 m 厅堂一阶反射），后续漫游零扩容
+        for t in &new_early {
+            dmax = dmax.max(t.delay_s);
+        }
+        let needed = ((dmax * self.fs).ceil() as usize + self.block + 4).max(self.block + 4);
+        if needed > self.hist_len {
+            for h in &mut self.hist {
+                h.ensure_len(needed);
+            }
+            self.hist_len = needed;
+        }
+
+        let old_early = std::mem::replace(&mut self.cfg.early, new_early);
+        self.prev_early = old_early;
+        self.prev_out_early.clear();
+        self.prev_out_early.resize(self.prev_early.len(), vec![0.0f64; self.block]);
+
+        // 保留直达总线 [0]，按新早反 + 散射数量重整 out_paths
+        let n_paths = 1 + self.cfg.early.len() + self.cfg.diffuse.len();
+        self.out_paths.truncate(1);
+        self.out_paths.reserve(n_paths.saturating_sub(1));
+        for t in &self.cfg.early {
+            self.out_paths.push((vec![0.0f64; self.block], t.direction));
+        }
+        for t in &self.cfg.diffuse {
+            self.out_paths.push((vec![0.0f64; self.block], t.direction));
+        }
+        if self.fx_enabled {
+            let need_hp = n_paths + self.late_chans;
+            if self.fx_hp.len() < need_hp {
+                self.fx_hp.resize_with(need_hp, || Butter3::new(self.fs, self.f_x, true));
+            }
+        }
+        self.early_fade_pos = 0;
+        self.early_fade_len = fade_len.max(self.block);
+    }
 
     /// **零堆分配**处理一块，结果写进内部预分配总线（通过 `out_paths()` / `out_modal()` / `out_late()` 读取）。
     ///
@@ -493,6 +558,45 @@ impl StreamEngine {
                 let hp = &mut self.fx_hp[pi];
                 for k in 0..n { bus[k] = hp.step(bus[k]) }
             }
+        }
+
+        // ── ②-b 原位早期反射交叉淡化（仅在 WASM/快速漫游热换早反时激活，平时零开销）──
+        if self.early_fade_pos < self.early_fade_len {
+            let fade_pos = self.early_fade_pos;
+            let fade_len = self.early_fade_len as f64;
+            let n_new = n_early.min(self.out_paths.len().saturating_sub(1));
+            for pi in 1..=n_new {
+                let bus = &mut self.out_paths[pi].0;
+                for k in 0..n {
+                    let u = ((fade_pos + k) as f64 / fade_len).clamp(0.0, 1.0);
+                    bus[k] *= (u * std::f64::consts::FRAC_PI_2).sin();
+                }
+            }
+            let n_prev = self.prev_early.len().min(self.prev_out_early.len());
+            for i in 0..n_prev {
+                let d = self.prev_early[i].delay_s * self.fs;
+                let gain = self.prev_early[i].gain;
+                let bus = &mut self.prev_out_early[i];
+                bus.fill(0.0);
+                for b in 0..6 {
+                    if gain[b] == 0.0 {
+                        continue;
+                    }
+                    self.hist[b].read_into(&mut self.read_buf, d);
+                    let g = gain[b];
+                    for k in 0..n {
+                        bus[k] += g * self.read_buf[k];
+                    }
+                }
+                for k in 0..n {
+                    let u = ((fade_pos + k) as f64 / fade_len).clamp(0.0, 1.0);
+                    bus[k] *= (u * std::f64::consts::FRAC_PI_2).cos();
+                }
+            }
+            self.early_fade_pos += n;
+        } else if !self.prev_out_early.is_empty() {
+            self.prev_early.clear();
+            self.prev_out_early.clear();
         }
 
         // ── ③ 模态（低通支）──

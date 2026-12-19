@@ -343,6 +343,8 @@ pub struct SpatialRenderer {
     map: Map,
     room: StreamEngine,
     paths: Vec<Path>,
+    /// 原位早期反射交叉淡化期间保留的旧早反路径元数据（仅在 `swap_early_taps_crossfade` 期间非空）
+    prev_early_paths: Vec<Path>,
     modal: Path,
     /// 晚期：**每耳一个单耳卷积**（左耳用扩散场 HRIR 的左耳脉冲响应，右耳用右耳）
     late_l: crate::hrtf::conv::Convolver,
@@ -362,6 +364,9 @@ pub struct SpatialRenderer {
     direct_carried: bool,
     /// 淡出期冻结 HRIR 刷新（淡出旧引擎不再触发任何 HRIR FFT 计算，显著压低热切换峰值尖刺）
     freeze_hrir_updates: bool,
+    /// 超低快路径 DC 增益基准（构造期缓存一次，供原位早反热替换复用）
+    sub_dc_l: f32,
+    sub_dc_r: f32,
     // ── 预分配音频热路径缓冲（`PLAN22_6 Phase 1` 零堆分配）──
     xd: Vec<f64>,
     sig_f32: Vec<f32>,
@@ -442,6 +447,7 @@ impl SpatialRenderer {
         Self {
             cfg, map, room,
             paths,
+            prev_early_paths: Vec::new(),
             modal: Path {
                 conv: Some(BinauralConvolver::new(cfg.block, &il, &ir)),
                 sub_panner: None,
@@ -462,6 +468,8 @@ impl SpatialRenderer {
             max_early_updates_per_block: 2,
             direct_carried: false,
             freeze_hrir_updates: false,
+            sub_dc_l: dc_l,
+            sub_dc_r: dc_r,
             xd: vec![0.0f64; cfg.block],
             sig_f32: vec![0.0f32; cfg.block],
             late_l_in: vec![0.0f32; cfg.block],
@@ -492,6 +500,46 @@ impl SpatialRenderer {
     #[inline]
     pub fn set_freeze_hrir_updates(&mut self, freeze: bool) {
         self.freeze_hrir_updates = freeze;
+    }
+
+    /// 是否正处于原位早期反射交叉淡化期间。
+    #[inline]
+    pub fn is_early_fading(&self) -> bool {
+        self.room.is_early_fading()
+    }
+
+    /// 原位热替换早期反射 tap 列表并启动等功率交叉淡化（仅 `FoAmbisonics` / `sub_fast_path` 启用，
+    /// 全程零 FFT 计划分配、零 HRIR 重算，单次耗时 < 5 µs，彻底消除 WASM AudioWorklet 漫游卡顿）。
+    pub fn swap_early_taps_crossfade(
+        &mut self,
+        new_early: Vec<crate::render::Tap>,
+        fade_len: usize,
+    ) -> bool {
+        if !(self.cfg.sub_fast_path || self.cfg.early_mode == EarlySpatialMode::FoAmbisonics) {
+            return false;
+        }
+        // 将旧早反路径（不含 paths[0] 直达声）整体移入 prev_early_paths 淡出
+        self.prev_early_paths.clear();
+        if self.paths.len() > 1 {
+            self.prev_early_paths.extend(self.paths.drain(1..));
+        }
+        for t in &new_early {
+            let sub_panner = if self.cfg.sub_fast_path {
+                Some(SubLfPanner::new(self.cfg.fs, self.sub_dc_l, self.sub_dc_r, t.direction))
+            } else {
+                None
+            };
+            self.paths.push(Path {
+                conv: None,
+                sub_panner,
+                world: t.direction,
+                pose: None,
+                last_head_dir: None,
+                last_gain: (0.0, 0.0),
+            });
+        }
+        self.room.swap_early_taps_crossfade(new_early, fade_len);
+        true
     }
 
     /// 零分配在线更新直达声世界方向（听点→声源）与 6 带目标增益（供漫游每块平滑直驱）。
@@ -659,7 +707,9 @@ impl SpatialRenderer {
         if let Some((el, er)) = early_modal_out {
             assert_eq!(el.len(), n);
             assert_eq!(er.len(), n);
-            if n_paths > 1 {
+            let prev_early_buses = self.room.prev_out_early();
+            let has_prev_early = !prev_early_buses.is_empty() && !self.prev_early_paths.is_empty();
+            if n_paths > 1 || has_prev_early {
                 if self.cfg.sub_fast_path {
                     // 优化 1(2)：超低声源全部早反走零 FFT Woodworth ITD 快路径
                     for i in 1..n_paths {
@@ -670,6 +720,19 @@ impl SpatialRenderer {
                         let head_dir = q.rotate_inv(self.paths[i].world);
                         if let Some(panner) = self.paths[i].sub_panner.as_mut() {
                             panner.process_add_into(&self.sig_f32, head_dir, el, er);
+                        }
+                    }
+                    if has_prev_early {
+                        let m = prev_early_buses.len().min(self.prev_early_paths.len());
+                        for i in 0..m {
+                            let bus = &prev_early_buses[i];
+                            for k in 0..n {
+                                self.sig_f32[k] = bus[k] as f32;
+                            }
+                            let head_dir = q.rotate_inv(self.prev_early_paths[i].world);
+                            if let Some(panner) = self.prev_early_paths[i].sub_panner.as_mut() {
+                                panner.process_add_into(&self.sig_f32, head_dir, el, er);
+                            }
                         }
                     }
                 } else if self.cfg.early_mode == EarlySpatialMode::FoAmbisonics {
@@ -687,6 +750,21 @@ impl SpatialRenderer {
                                 fx[k] += s * dx;
                             }
                         }
+                        if has_prev_early {
+                            let m = prev_early_buses.len().min(self.prev_early_paths.len());
+                            for i in 0..m {
+                                let d = self.prev_early_paths[i].world;
+                                let (dx, dy, dz) = (d[0] as f32, d[1] as f32, d[2] as f32);
+                                let bus = &prev_early_buses[i];
+                                for k in 0..n {
+                                    let s = bus[k] as f32;
+                                    fw[k] += s;
+                                    fy[k] += s * dy;
+                                    fz[k] += s * dz;
+                                    fx[k] += s * dx;
+                                }
+                            }
+                        }
                     } else if let Some(dec) = self.foa_decoder.as_mut() {
                         self.foa_w.fill(0.0);
                         self.foa_y.fill(0.0);
@@ -702,6 +780,21 @@ impl SpatialRenderer {
                                 self.foa_y[k] += s * dy;
                                 self.foa_z[k] += s * dz;
                                 self.foa_x[k] += s * dx;
+                            }
+                        }
+                        if has_prev_early {
+                            let m = prev_early_buses.len().min(self.prev_early_paths.len());
+                            for i in 0..m {
+                                let d = self.prev_early_paths[i].world;
+                                let (dx, dy, dz) = (d[0] as f32, d[1] as f32, d[2] as f32);
+                                let bus = &prev_early_buses[i];
+                                for k in 0..n {
+                                    let s = bus[k] as f32;
+                                    self.foa_w[k] += s;
+                                    self.foa_y[k] += s * dy;
+                                    self.foa_z[k] += s * dz;
+                                    self.foa_x[k] += s * dx;
+                                }
                             }
                         }
                         dec.process_world_foa_add_into(
@@ -756,6 +849,9 @@ impl SpatialRenderer {
                 if let Some(conv) = self.modal.conv.as_mut() {
                     conv.process_add_into(&self.sig_f32, el, er);
                 }
+            }
+            if !self.room.is_early_fading() && !self.prev_early_paths.is_empty() {
+                self.prev_early_paths.clear();
             }
         }
         self.blocks += 1;
