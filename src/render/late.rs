@@ -1277,7 +1277,9 @@ pub struct FdnLate {
     pub n_chans: usize,
     splitter: PowerBandSplit6,
     bands: [FdnBand; N_BANDS],
-    /// 右声道 2 级短全通扩散器（`|H| ≡ 1`，零染色、仅破坏耳间相位相干，不影响左声道）
+    /// 双耳对称总延迟（24 样本 @ 48 kHz）但不同互质共振点的 2 级短全通扩散器：
+    /// `|H| ≡ 1` 零染色、破坏耳间相位相干，同时消除旧版仅右耳串全通带来的单侧 +0.5 ms Haas 偏左偏置。
+    l_ap: [AllpassSection; 2],
     r_ap: [AllpassSection; 2],
     ramp_remaining: usize,
     ramp_total: usize,
@@ -1300,12 +1302,18 @@ impl FdnLate {
             FdnBand::new(b, tail.t60[b], tail.level_sq[b], fs, pre_window_s, &mut used_primes)
         });
         let scale = (fs / 48000.0).max(0.1);
+        // 双耳总延迟严格对称（54 样本 = 1.125 ms @ 48 kHz，零单侧 Haas 偏置），
+        // 四段全质数互质延迟（17+37 == 23+31）打散宽带耳间相位相干且无单频极性翻转。
+        let l_ap = [
+            AllpassSection::new((17.0 * scale).round() as usize, -0.54),
+            AllpassSection::new((37.0 * scale).round() as usize, -0.52),
+        ];
         let r_ap = [
-            AllpassSection::new((7.0 * scale).round() as usize, -0.55),
-            AllpassSection::new((17.0 * scale).round() as usize, -0.50),
+            AllpassSection::new((23.0 * scale).round() as usize, -0.54),
+            AllpassSection::new((31.0 * scale).round() as usize, -0.52),
         ];
         let ramp_total = ((fs * ramp_ms * 1e-3).round() as usize).max(1);
-        Self { fs, n_chans, splitter: PowerBandSplit6::new(fs), bands, r_ap, ramp_remaining: 0, ramp_total }
+        Self { fs, n_chans, splitter: PowerBandSplit6::new(fs), bands, l_ap, r_ap, ramp_remaining: 0, ramp_total }
     }
 
     /// 在线更新目标电平与 T60（输出增益 C⁰ 连续平滑斜坡，无堆分配、无重叠斜坡跳变）。
@@ -1348,7 +1356,10 @@ impl FdnLate {
                 s0 += y0;
                 s1 += y1;
             }
-            if nc >= 1 { out[0][k] = s0; }
+            if nc >= 1 {
+                let s0_a = self.l_ap[0].step(s0);
+                out[0][k] = self.l_ap[1].step(s0_a);
+            }
             if nc >= 2 {
                 let s1_a = self.r_ap[0].step(s1);
                 out[1][k] = self.r_ap[1].step(s1_a);
@@ -1385,7 +1396,10 @@ impl FdnLate {
                 s0 += y0;
                 s1 += y1;
             }
-            if nc >= 1 { out[0][k] = s0; }
+            if nc >= 1 {
+                let s0_a = self.l_ap[0].step(s0);
+                out[0][k] = self.l_ap[1].step(s0_a);
+            }
             if nc >= 2 {
                 let s1_a = self.r_ap[0].step(s1);
                 out[1][k] = self.r_ap[1].step(s1_a);

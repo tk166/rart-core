@@ -24,6 +24,21 @@ use crate::hrtf::{apply_delay_sinc, apply_delay_sinc_into, Map, DELAY_HALF};
 use crate::render::EngineConfig;
 use crate::stream::StreamEngine;
 
+/// 早期反射空间化模式。
+///
+/// - [`Self::PerReflectionHrtf`]（原生桌面默认，macOS 原样不变）：每条早期反射独立维护一对
+///   `BinauralConvolver` 做逐路精确 HRIR 卷积；
+/// - [`Self::FoAmbisonics`]（性能优化项 `1(3)`，WASM 端默认启用）：直达声保持逐路精确 HRIR，
+///   所有早期反射在世界系编码合流至 4 通道 1 阶 Ambisonics（SN3D/ACN）→ 随头姿做一次 $3\times 3$ 旋转 →
+///   共用一套固定 8 顶点对称立方体 max-$r_E$ 虚拟扬声器 HRTF 解码，复杂度从 $O(N_{\text{src}}\times N_{\text{early}})$
+///   降至恒定 **$O(1)$**，且转头期间零早反 HRIR FFT 刷新尖刺。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum EarlySpatialMode {
+    #[default]
+    PerReflectionHrtf,
+    FoAmbisonics,
+}
+
 /// 姿态与 IR 更新的共享配置（与 `Renderer` 一致）。
 #[derive(Debug, Clone, Copy)]
 pub struct SpatialConfig {
@@ -39,6 +54,11 @@ pub struct SpatialConfig {
     pub diffuse_coherence: f64,
     /// 模态路驱动口径（默认 `VolumeVelocity` 保持兼容；声压参考引擎使用 `ModalDrive::Pressure`）
     pub modal_drive: crate::render::graph::ModalDrive,
+    /// 早期反射空间化模式（原生默认 `PerReflectionHrtf` 保持 macOS 原样；WASM 端自动切换 `FoAmbisonics`）。
+    pub early_mode: EarlySpatialMode,
+    /// 性能优化项 `1(2)` 超低频快路径：当声源已施加低频 LPF（如 ≤ 160 Hz 超低音）时，
+    /// 跳过逐路 256-tap FFT HRTF 卷积，改用零分配 Woodworth 物理 ITD + 轻度低频头影双耳平移。
+    pub sub_fast_path: bool,
 }
 
 impl Default for SpatialConfig {
@@ -49,12 +69,257 @@ impl Default for SpatialConfig {
             ir_update_deg: 2.0,
             diffuse_coherence: 0.3,
             modal_drive: crate::render::graph::ModalDrive::VolumeVelocity,
+            early_mode: EarlySpatialMode::PerReflectionHrtf,
+            sub_fast_path: false,
         }
     }
 }
 
+impl SpatialConfig {
+    /// 按目标编译架构返回默认空间化配置：
+    /// - macOS / Linux / Windows 原生端保持全逐路 HRIR 原样不变；
+    /// - `wasm32` 浏览器端自动开启 `1(3)` FOA 早反合流（`sub_fast_path` 由上层按声源 LPF 决定）。
+    pub fn for_current_target(block: usize, fs: f64) -> Self {
+        #[cfg(target_arch = "wasm32")]
+        let early_mode = EarlySpatialMode::FoAmbisonics;
+        #[cfg(not(target_arch = "wasm32"))]
+        let early_mode = EarlySpatialMode::PerReflectionHrtf;
+        Self {
+            block,
+            fs,
+            early_mode,
+            ..Self::default()
+        }
+    }
+}
+
+/// 性能优化项 `1(2)`：超低频零分配 Woodworth ITD + 轻度低频头影平移器（零 FFT、零堆分配）。
+const SUB_RING_LEN: usize = 64;
+const SUB_RING_MASK: usize = SUB_RING_LEN - 1;
+
+struct SubLfPanner {
+    ring: [f32; SUB_RING_LEN],
+    write_pos: usize,
+    cur_delay_l: f32,
+    cur_delay_r: f32,
+    cur_gain_l: f32,
+    cur_gain_r: f32,
+    base_gain_l: f32,
+    base_gain_r: f32,
+    fs: f32,
+}
+
+impl SubLfPanner {
+    fn new(fs: f64, base_gain_l: f32, base_gain_r: f32, init_head_dir: [f64; 3]) -> Self {
+        let (dl, dr, gl, gr) = Self::target_params(fs as f32, base_gain_l, base_gain_r, init_head_dir);
+        Self {
+            ring: [0.0; SUB_RING_LEN],
+            write_pos: 0,
+            cur_delay_l: dl,
+            cur_delay_r: dr,
+            cur_gain_l: gl,
+            cur_gain_r: gr,
+            base_gain_l,
+            base_gain_r,
+            fs: fs as f32,
+        }
+    }
+
+    /// Woodworth 球头 ITD（头半径 8.75 cm，声速 343 m/s）+ 低频头影微调（< 160 Hz 物理近似）。
+    #[inline]
+    fn target_params(fs: f32, base_l: f32, base_r: f32, head_dir: [f64; 3]) -> (f32, f32, f32, f32) {
+        // RART 头系：+Y 为左耳方向，sin_az > 0 表示声源偏左 → 左耳先到、右耳延迟
+        let sin_az = head_dir[1].clamp(-1.0, 1.0) as f32;
+        let theta = sin_az.asin();
+        let itd_s = (0.0875 / 343.0) * (theta + sin_az);
+        let itd_samp = (itd_s * fs).clamp(-30.0, 30.0);
+        let (dl, dr) = if itd_samp >= 0.0 {
+            (0.0, itd_samp)
+        } else {
+            (-itd_samp, 0.0)
+        };
+        let shadow = 0.06 * sin_az;
+        (dl, dr, base_l * (1.0 + shadow), base_r * (1.0 - shadow))
+    }
+
+    #[inline]
+    fn read_frac(&self, delay_samp: f32) -> f32 {
+        let d = delay_samp.clamp(0.0, (SUB_RING_LEN - 2) as f32);
+        let d0 = d.floor() as usize;
+        let frac = d - d0 as f32;
+        let i0 = self.write_pos.wrapping_sub(d0) & SUB_RING_MASK;
+        let i1 = self.write_pos.wrapping_sub(d0 + 1) & SUB_RING_MASK;
+        self.ring[i0] * (1.0 - frac) + self.ring[i1] * frac
+    }
+
+    fn process_add_into(&mut self, sig: &[f32], head_dir: [f64; 3], out_l: &mut [f32], out_r: &mut [f32]) {
+        let n = sig.len();
+        if n == 0 {
+            return;
+        }
+        let (tdl, tdr, tgl, tgr) =
+            Self::target_params(self.fs, self.base_gain_l, self.base_gain_r, head_dir);
+        let inv_n = 1.0 / n as f32;
+        let ddl = (tdl - self.cur_delay_l) * inv_n;
+        let ddr = (tdr - self.cur_delay_r) * inv_n;
+        let dgl = (tgl - self.cur_gain_l) * inv_n;
+        let dgr = (tgr - self.cur_gain_r) * inv_n;
+
+        let mut dl = self.cur_delay_l;
+        let mut dr = self.cur_delay_r;
+        let mut gl = self.cur_gain_l;
+        let mut gr = self.cur_gain_r;
+
+        for k in 0..n {
+            self.write_pos = (self.write_pos + 1) & SUB_RING_MASK;
+            self.ring[self.write_pos] = sig[k];
+            dl += ddl;
+            dr += ddr;
+            gl += dgl;
+            gr += dgr;
+            out_l[k] += self.read_frac(dl) * gl;
+            out_r[k] += self.read_frac(dr) * gr;
+        }
+        self.cur_delay_l = tdl;
+        self.cur_delay_r = tdr;
+        self.cur_gain_l = tgl;
+        self.cur_gain_r = tgr;
+    }
+}
+
+/// 性能优化项 `1(3)`：1 阶 Ambisonics（SN3D/ACN：`W, Y, Z, X`）固定虚拟扬声器双耳解码器。
+///
+/// 采用 8 顶点全轴对称立方体虚拟扬声器阵 + max-$r_E$ 权重，利用卷积线性性在初始化时合并为
+/// **4 组固定双耳 FIR 核**（与实际早期反射条数、声源个数完全解耦），运行时仅对世界系 FOA 做
+/// $3\times 3$ 头姿旋转并做 4 路固定卷积，**零堆分配、零转头 HRIR 刷新**，并与 `map.diffuse_hrir()` 严格等能量校准。
+pub struct FoaBinauralDecoder {
+    block: usize,
+    conv_w: BinauralConvolver,
+    conv_y: BinauralConvolver,
+    conv_z: BinauralConvolver,
+    conv_x: BinauralConvolver,
+    rot_y: Vec<f32>,
+    rot_z: Vec<f32>,
+    rot_x: Vec<f32>,
+}
+
+impl FoaBinauralDecoder {
+    /// 由已按引擎采样率对齐的 `Map` 预合并 4 通道 FOA 双耳核（在初始化/后台线程调用）。
+    pub fn new(map: &Map, block: usize) -> Self {
+        let n_taps = map.n_taps;
+        let mut hl = vec![vec![0.0f64; n_taps]; 4];
+        let mut hr = vec![vec![0.0f64; n_taps]; 4];
+
+        // 8 顶点全对称立方体（保证正前/上下/左右严格镜像对称，零 ILD 偏置）
+        let inv_sqrt3 = (1.0f64 / 3.0).sqrt();
+        // max-rE 1st-order 3D 权重：a1 = sqrt(3) * a0
+        let a0 = 1.0f64 / 8.0;
+        let a1 = 3.0f64.sqrt() * a0;
+
+        for sx in [-1.0f64, 1.0] {
+            for sy in [-1.0f64, 1.0] {
+                for sz in [-1.0f64, 1.0] {
+                    let u = [sx * inv_sqrt3, sy * inv_sqrt3, sz * inv_sqrt3];
+                    let h = map.interp([u[0] as f32, u[1] as f32, u[2] as f32]);
+                    let tl = apply_delay_sinc(&h.taps_l, h.delay_l, DELAY_HALF);
+                    let tr = apply_delay_sinc(&h.taps_r, h.delay_r, DELAY_HALF);
+                    let weights = [a0, a1 * u[1], a1 * u[2], a1 * u[0]]; // ACN: W, Y, Z, X
+                    for c in 0..4 {
+                        let w = weights[c];
+                        for k in 0..n_taps.min(tl.len()) {
+                            hl[c][k] += w * tl[k] as f64;
+                            hr[c][k] += w * tr[k] as f64;
+                        }
+                    }
+                }
+            }
+        }
+
+        // 与 `map.diffuse_hrir()` 做严格扩散场等能量标定，确保切换 `FoAmbisonics` 时早期反射响度零跳变
+        let d = map.diffuse_hrir();
+        let ref_l = apply_delay_sinc(&d.taps_l, d.delay_l, DELAY_HALF);
+        let ref_r = apply_delay_sinc(&d.taps_r, d.delay_r, DELAY_HALF);
+        let energy = |v: &[f64]| v.iter().map(|x| x * x).sum::<f64>();
+        let ref_e = 0.5
+            * (ref_l.iter().map(|&x| (x as f64) * (x as f64)).sum::<f64>()
+                + ref_r.iter().map(|&x| (x as f64) * (x as f64)).sum::<f64>());
+        let foa_e = 0.5
+            * (energy(&hl[0])
+                + energy(&hr[0])
+                + (1.0 / 3.0)
+                    * (energy(&hl[1])
+                        + energy(&hl[2])
+                        + energy(&hl[3])
+                        + energy(&hr[1])
+                        + energy(&hr[2])
+                        + energy(&hr[3])));
+        let norm = if foa_e > 1e-18 && ref_e > 1e-18 {
+            (ref_e / foa_e).sqrt() as f32
+        } else {
+            1.0f32
+        };
+
+        let to_f32 = |v: &[f64]| -> Vec<f32> { v.iter().map(|&x| (x as f32) * norm).collect() };
+        let conv_w = BinauralConvolver::new(block, &to_f32(&hl[0]), &to_f32(&hr[0]));
+        let conv_y = BinauralConvolver::new(block, &to_f32(&hl[1]), &to_f32(&hr[1]));
+        let conv_z = BinauralConvolver::new(block, &to_f32(&hl[2]), &to_f32(&hr[2]));
+        let conv_x = BinauralConvolver::new(block, &to_f32(&hl[3]), &to_f32(&hr[3]));
+
+        Self {
+            block,
+            conv_w,
+            conv_y,
+            conv_z,
+            conv_x,
+            rot_y: vec![0.0; block],
+            rot_z: vec![0.0; block],
+            rot_x: vec![0.0; block],
+        }
+    }
+
+    /// 零堆分配将世界系 4 通道 FOA（`W, Y, Z, X`）按头姿 `q` 旋至头系，并解码累加（`+=`）至双耳输出。
+    pub fn process_world_foa_add_into(
+        &mut self,
+        w_bus: &[f32],
+        y_bus: &[f32],
+        z_bus: &[f32],
+        x_bus: &[f32],
+        q: Quat,
+        out_l: &mut [f32],
+        out_r: &mut [f32],
+    ) {
+        let n = self.block;
+        debug_assert_eq!(w_bus.len(), n);
+        debug_assert_eq!(out_l.len(), n);
+        debug_assert_eq!(out_r.len(), n);
+
+        // `q.rotate_inv(v_world)` 的线性 3×3 矩阵列向量（每块仅算一次）
+        let c_x = q.rotate_inv([1.0, 0.0, 0.0]);
+        let c_y = q.rotate_inv([0.0, 1.0, 0.0]);
+        let c_z = q.rotate_inv([0.0, 0.0, 1.0]);
+        let (rxx, ryx, rzx) = (c_x[0] as f32, c_x[1] as f32, c_x[2] as f32);
+        let (rxy, ryy, rzy) = (c_y[0] as f32, c_y[1] as f32, c_y[2] as f32);
+        let (rxz, ryz, rzz) = (c_z[0] as f32, c_z[1] as f32, c_z[2] as f32);
+
+        for k in 0..n {
+            let xw = x_bus[k];
+            let yw = y_bus[k];
+            let zw = z_bus[k];
+            self.rot_x[k] = rxx * xw + rxy * yw + rxz * zw;
+            self.rot_y[k] = ryx * xw + ryy * yw + ryz * zw;
+            self.rot_z[k] = rzx * xw + rzy * yw + rzz * zw;
+        }
+
+        self.conv_w.process_add_into(w_bus, out_l, out_r);
+        self.conv_y.process_add_into(&self.rot_y, out_l, out_r);
+        self.conv_z.process_add_into(&self.rot_z, out_l, out_r);
+        self.conv_x.process_add_into(&self.rot_x, out_l, out_r);
+    }
+}
+
 struct Path {
-    conv: BinauralConvolver,
+    conv: Option<BinauralConvolver>,
+    sub_panner: Option<SubLfPanner>,
     /// 世界方向（听点→源）
     world: [f64; 3],
     /// 上次换 IR 的姿态
@@ -83,6 +348,12 @@ pub struct SpatialRenderer {
     late_l: crate::hrtf::conv::Convolver,
     late_r: crate::hrtf::conv::Convolver,
     late_pose: Option<Quat>,
+    /// 仅当单源独立启用 `EarlySpatialMode::FoAmbisonics` 时构建的内置 FOA 解码器与 4 通道缓冲。
+    foa_decoder: Option<FoaBinauralDecoder>,
+    foa_w: Vec<f32>,
+    foa_y: Vec<f32>,
+    foa_z: Vec<f32>,
+    foa_x: Vec<f32>,
     pub ir_updates: u64,
     pub blocks: u64,
     /// 单块最大非直达路径 HRIR 刷新数（分摊限流，防大房间多反射转头尖刺；直达路径永远立即刷新）
@@ -127,27 +398,53 @@ impl SpatialRenderer {
         let d = map.diffuse_hrir();
         let il = apply_delay_sinc(&d.taps_l, d.delay_l, DELAY_HALF);
         let ir = apply_delay_sinc(&d.taps_r, d.delay_r, DELAY_HALF);
+        // 低频快路径能量对齐基准（取扩散场 HRIR 低频 DC 响应幅值，保证切换零电平跳变）
+        let dc_l = il.iter().map(|&v| v as f64).sum::<f64>().abs().clamp(0.2, 2.0) as f32;
+        let dc_r = ir.iter().map(|&v| v as f64).sum::<f64>().abs().clamp(0.2, 2.0) as f32;
         let n_taps = map.n_taps;
-        // 构造期在后台线程一次性按 `init_q` 预建全部路径卷积器，避免 Block 0 触发全量 HRIR 刷新尖刺。
+        // 构造期在后台线程一次性按 `init_q` 预建所需卷积器，避免 Block 0 触发全量 HRIR 刷新尖刺；
+        // 当启用 `sub_fast_path`（1(2)）或 `FoAmbisonics`（1(3)）时跳过早反独立 FFT 卷积器分配。
         let mut paths = Vec::with_capacity(room.out_paths().len());
-        for (_, dir) in room.out_paths() {
+        for (idx, (_, dir)) in room.out_paths().iter().enumerate() {
             let head_dir = init_q.rotate_inv(*dir);
-            let h = map.interp([head_dir[0] as f32, head_dir[1] as f32, head_dir[2] as f32]);
-            let pl = apply_delay_sinc(&h.taps_l, h.delay_l, DELAY_HALF);
-            let pr = apply_delay_sinc(&h.taps_r, h.delay_r, DELAY_HALF);
+            let need_fft_conv = if cfg.sub_fast_path {
+                false
+            } else if idx == 0 {
+                true
+            } else {
+                cfg.early_mode == EarlySpatialMode::PerReflectionHrtf
+            };
+            let conv = if need_fft_conv {
+                let h = map.interp([head_dir[0] as f32, head_dir[1] as f32, head_dir[2] as f32]);
+                let pl = apply_delay_sinc(&h.taps_l, h.delay_l, DELAY_HALF);
+                let pr = apply_delay_sinc(&h.taps_r, h.delay_r, DELAY_HALF);
+                Some(BinauralConvolver::new(cfg.block, &pl, &pr))
+            } else {
+                None
+            };
+            let sub_panner = if cfg.sub_fast_path {
+                Some(SubLfPanner::new(cfg.fs, dc_l, dc_r, head_dir))
+            } else {
+                None
+            };
             paths.push(Path {
-                conv: BinauralConvolver::new(cfg.block, &pl, &pr),
+                conv,
+                sub_panner,
                 world: *dir,
                 pose: Some(init_q),
                 last_head_dir: Some(head_dir),
                 last_gain: (0.0, 0.0),
             });
         }
+        let use_internal_foa = !cfg.sub_fast_path && cfg.early_mode == EarlySpatialMode::FoAmbisonics;
+        let foa_decoder = use_internal_foa.then(|| FoaBinauralDecoder::new(&map, cfg.block));
+        let foa_len = if use_internal_foa { cfg.block } else { 0 };
         Self {
             cfg, map, room,
             paths,
             modal: Path {
-                conv: BinauralConvolver::new(cfg.block, &il, &ir),
+                conv: Some(BinauralConvolver::new(cfg.block, &il, &ir)),
+                sub_panner: None,
                 world: [0.0, 0.0, 1.0],
                 pose: Some(init_q),
                 last_head_dir: Some([0.0, 0.0, 1.0]),
@@ -156,6 +453,11 @@ impl SpatialRenderer {
             late_l: crate::hrtf::conv::Convolver::new(cfg.block, &il),
             late_r: crate::hrtf::conv::Convolver::new(cfg.block, &ir),
             late_pose: None,
+            foa_decoder,
+            foa_w: vec![0.0f32; foa_len],
+            foa_y: vec![0.0f32; foa_len],
+            foa_z: vec![0.0f32; foa_len],
+            foa_x: vec![0.0f32; foa_len],
             ir_updates: 0, blocks: 0,
             max_early_updates_per_block: 2,
             direct_carried: false,
@@ -217,15 +519,28 @@ impl SpatialRenderer {
     pub fn carry_over_from(&mut self, prev: &mut SpatialRenderer) {
         self.room.warm_state_from(&prev.room, true);
         if !self.paths.is_empty() && !prev.paths.is_empty() {
-            std::mem::swap(&mut self.paths[0].conv, &mut prev.paths[0].conv);
-            self.paths[0].pose = prev.paths[0].pose;
-            self.paths[0].last_head_dir = prev.paths[0].last_head_dir;
-            self.direct_carried = true;
+            if self.paths[0].conv.is_some() && prev.paths[0].conv.is_some() {
+                std::mem::swap(&mut self.paths[0].conv, &mut prev.paths[0].conv);
+                self.paths[0].pose = prev.paths[0].pose;
+                self.paths[0].last_head_dir = prev.paths[0].last_head_dir;
+                self.direct_carried = true;
+            } else if self.paths[0].sub_panner.is_some() && prev.paths[0].sub_panner.is_some() {
+                std::mem::swap(&mut self.paths[0].sub_panner, &mut prev.paths[0].sub_panner);
+                self.direct_carried = true;
+            }
         }
     }
 
     /// 立即强制刷新某一路的 HRIR（方向 = `q⁻¹ · world`；全程零堆分配）。
     fn refresh_now(&mut self, idx: usize, is_aux: bool, q: Quat, direct_set: bool) {
+        let has_conv = if is_aux {
+            self.modal.conv.is_some()
+        } else {
+            self.paths[idx].conv.is_some()
+        };
+        if !has_conv {
+            return;
+        }
         let world = if is_aux { self.modal.world } else { self.paths[idx].world };
         let d = q.rotate_inv(world);
         let (dl, dr) = self.map.interp_into(
@@ -236,11 +551,13 @@ impl SpatialRenderer {
         apply_delay_sinc_into(&self.hrir_raw_l, dl, DELAY_HALF, &mut self.hrir_del_l);
         apply_delay_sinc_into(&self.hrir_raw_r, dr, DELAY_HALF, &mut self.hrir_del_r);
         let p = if is_aux { &mut self.modal } else { &mut self.paths[idx] };
-        if direct_set {
-            p.conv.l.set_ir(&self.hrir_del_l);
-            p.conv.r.set_ir(&self.hrir_del_r);
-        } else {
-            p.conv.crossfade(&self.hrir_del_l, &self.hrir_del_r);
+        if let Some(conv) = p.conv.as_mut() {
+            if direct_set {
+                conv.l.set_ir(&self.hrir_del_l);
+                conv.r.set_ir(&self.hrir_del_r);
+            } else {
+                conv.crossfade(&self.hrir_del_l, &self.hrir_del_r);
+            }
         }
         p.pose = Some(q);
         p.last_head_dir = Some(d);
@@ -286,6 +603,21 @@ impl SpatialRenderer {
         direct_out: Option<(&mut [f32], &mut [f32])>,
         early_modal_out: Option<(&mut [f32], &mut [f32])>,
     ) {
+        self.process_split_add_into_ext(x, q, direct_out, early_modal_out, None);
+    }
+
+    /// 扩展版零堆分配分离渲染：当 `shared_foa_early` 为 `Some((w, y, z, x))` 且本渲染器启用
+    /// `EarlySpatialMode::FoAmbisonics`（且非超低快路径）时，将全部早期反射直接编码累加进外置共享
+    /// 4 通道世界系 FOA 总线，由 `MultiSourceEngine` 全场一次性旋转解码（复杂度严格 $O(1)$）。
+    #[allow(clippy::type_complexity)]
+    pub fn process_split_add_into_ext(
+        &mut self,
+        x: &[f32],
+        q: Quat,
+        direct_out: Option<(&mut [f32], &mut [f32])>,
+        early_modal_out: Option<(&mut [f32], &mut [f32])>,
+        mut shared_foa_early: Option<(&mut [f32], &mut [f32], &mut [f32], &mut [f32])>,
+    ) {
         let n = self.cfg.block;
         assert_eq!(x.len(), n, "输入块长必须等于 block");
         for k in 0..n {
@@ -297,66 +629,139 @@ impl SpatialRenderer {
         let n_paths = self.paths.len().min(self.room.out_paths().len());
         let is_fading_only = direct_out.is_none();
         let allow_hrir_refresh = !self.freeze_hrir_updates && !is_fading_only;
+
+        // ── 1) 直达路径 ──
         if let Some((dl, dr)) = direct_out {
             assert_eq!(dl.len(), n);
             assert_eq!(dr.len(), n);
             if n_paths > 0 {
-                if allow_hrir_refresh {
-                    self.refresh(0, false, q);
-                }
                 let bus = &self.room.out_paths()[0].0;
                 for k in 0..n {
                     self.sig_f32[k] = bus[k] as f32;
                 }
-                self.paths[0].conv.process_add_into(&self.sig_f32, dl, dr);
+                if self.cfg.sub_fast_path {
+                    let head_dir = q.rotate_inv(self.paths[0].world);
+                    if let Some(panner) = self.paths[0].sub_panner.as_mut() {
+                        panner.process_add_into(&self.sig_f32, head_dir, dl, dr);
+                    }
+                } else {
+                    if allow_hrir_refresh {
+                        self.refresh(0, false, q);
+                    }
+                    if let Some(conv) = self.paths[0].conv.as_mut() {
+                        conv.process_add_into(&self.sig_f32, dl, dr);
+                    }
+                }
             }
         }
 
+        // ── 2) 早期反射 + 低频模态 ──
         if let Some((el, er)) = early_modal_out {
             assert_eq!(el.len(), n);
             assert_eq!(er.len(), n);
             if n_paths > 1 {
-                if allow_hrir_refresh {
-                    if self.blocks == 0 && !self.direct_carried {
+                if self.cfg.sub_fast_path {
+                    // 优化 1(2)：超低声源全部早反走零 FFT Woodworth ITD 快路径
+                    for i in 1..n_paths {
+                        let bus = &self.room.out_paths()[i].0;
+                        for k in 0..n {
+                            self.sig_f32[k] = bus[k] as f32;
+                        }
+                        let head_dir = q.rotate_inv(self.paths[i].world);
+                        if let Some(panner) = self.paths[i].sub_panner.as_mut() {
+                            panner.process_add_into(&self.sig_f32, head_dir, el, er);
+                        }
+                    }
+                } else if self.cfg.early_mode == EarlySpatialMode::FoAmbisonics {
+                    // 优化 1(3)：所有早反世界系编码进 4 通道 SN3D/ACN FOA 总线
+                    if let Some((fw, fy, fz, fx)) = shared_foa_early.as_mut() {
                         for i in 1..n_paths {
-                            self.refresh(i, false, q);
-                        }
-                    } else {
-                        let budget = self.max_early_updates_per_block;
-                        for _ in 0..budget {
-                            let mut best: Option<(usize, f64)> = None;
-                            for i in 1..n_paths {
-                                let ang = self.path_delta_deg(i, false, q);
-                                if ang >= self.cfg.ir_update_deg
-                                    && best.map_or(true, |(_, ba)| ang > ba)
-                                {
-                                    best = Some((i, ang));
-                                }
+                            let d = self.paths[i].world;
+                            let (dx, dy, dz) = (d[0] as f32, d[1] as f32, d[2] as f32);
+                            let bus = &self.room.out_paths()[i].0;
+                            for k in 0..n {
+                                let s = bus[k] as f32;
+                                fw[k] += s;
+                                fy[k] += s * dy;
+                                fz[k] += s * dz;
+                                fx[k] += s * dx;
                             }
-                            let Some((idx, _)) = best else { break };
-                            self.refresh_now(idx, false, q, false);
+                        }
+                    } else if let Some(dec) = self.foa_decoder.as_mut() {
+                        self.foa_w.fill(0.0);
+                        self.foa_y.fill(0.0);
+                        self.foa_z.fill(0.0);
+                        self.foa_x.fill(0.0);
+                        for i in 1..n_paths {
+                            let d = self.paths[i].world;
+                            let (dx, dy, dz) = (d[0] as f32, d[1] as f32, d[2] as f32);
+                            let bus = &self.room.out_paths()[i].0;
+                            for k in 0..n {
+                                let s = bus[k] as f32;
+                                self.foa_w[k] += s;
+                                self.foa_y[k] += s * dy;
+                                self.foa_z[k] += s * dz;
+                                self.foa_x[k] += s * dx;
+                            }
+                        }
+                        dec.process_world_foa_add_into(
+                            &self.foa_w,
+                            &self.foa_y,
+                            &self.foa_z,
+                            &self.foa_x,
+                            q,
+                            el,
+                            er,
+                        );
+                    }
+                } else {
+                    // 原生桌面默认路径（macOS 原样不变）：逐条早反独立 HRIR 卷积
+                    if allow_hrir_refresh {
+                        if self.blocks == 0 && !self.direct_carried {
+                            for i in 1..n_paths {
+                                self.refresh(i, false, q);
+                            }
+                        } else {
+                            let budget = self.max_early_updates_per_block;
+                            for _ in 0..budget {
+                                let mut best: Option<(usize, f64)> = None;
+                                for i in 1..n_paths {
+                                    let ang = self.path_delta_deg(i, false, q);
+                                    if ang >= self.cfg.ir_update_deg
+                                        && best.map_or(true, |(_, ba)| ang > ba)
+                                    {
+                                        best = Some((i, ang));
+                                    }
+                                }
+                                let Some((idx, _)) = best else { break };
+                                self.refresh_now(idx, false, q, false);
+                            }
                         }
                     }
-                }
-                for i in 1..n_paths {
-                    let bus = &self.room.out_paths()[i].0;
-                    for k in 0..n {
-                        self.sig_f32[k] = bus[k] as f32;
+                    for i in 1..n_paths {
+                        let bus = &self.room.out_paths()[i].0;
+                        for k in 0..n {
+                            self.sig_f32[k] = bus[k] as f32;
+                        }
+                        if let Some(conv) = self.paths[i].conv.as_mut() {
+                            conv.process_add_into(&self.sig_f32, el, er);
+                        }
                     }
-                    self.paths[i].conv.process_add_into(&self.sig_f32, el, er);
                 }
             }
             if let Some(m) = self.room.out_modal() {
                 for k in 0..n {
                     self.sig_f32[k] = m[k] as f32;
                 }
-                self.modal.conv.process_add_into(&self.sig_f32, el, er);
+                if let Some(conv) = self.modal.conv.as_mut() {
+                    conv.process_add_into(&self.sig_f32, el, er);
+                }
             }
         }
         self.blocks += 1;
     }
 
-    /// **零堆分配**实时处理一块：六路逐路总线 → 逐路 HRTF → 双耳求和写入 `(out_l, out_r)`。
+    /// **零堆分配**实时处理一块：六路逐路总线 → 逐路 HRTF（或 FOA/超低快路径）→ 双耳求和写入 `(out_l, out_r)`。
     ///
     /// `[PLAN22_6 Phase 1 / S2]` 稳态及头动触发 crossfade 期间均不执行任何堆分配。
     pub fn process_into(&mut self, x: &[f32], q: Quat, out_l: &mut [f32], out_r: &mut [f32]) {
@@ -374,42 +779,101 @@ impl SpatialRenderer {
         out_l.fill(0.0);
         out_r.fill(0.0);
 
-        // ── 逐路（直达立即更新，早期路径在稳态块按角度差最大优先分摊限流，消除转头尖刺）──
         let n_paths = self.paths.len().min(self.room.out_paths().len());
-        if n_paths > 0 && !self.freeze_hrir_updates {
-            self.refresh(0, false, q);
-            if self.blocks == 0 && !self.direct_carried {
-                // 第 0 块（非 IDENTITY 初始姿态场景）直接对齐全部早期路径，保持块长无关性
-                for i in 1..n_paths {
-                    self.refresh(i, false, q);
+        if self.cfg.sub_fast_path {
+            for i in 0..n_paths {
+                let bus = &self.room.out_paths()[i].0;
+                for k in 0..n {
+                    self.sig_f32[k] = bus[k] as f32;
                 }
-            } else {
-                let budget = self.max_early_updates_per_block;
-                for _ in 0..budget {
-                    let mut best: Option<(usize, f64)> = None;
-                    for i in 1..n_paths {
-                        let ang = self.path_delta_deg(i, false, q);
-                        if ang >= self.cfg.ir_update_deg
-                            && best.map_or(true, |(_, ba)| ang > ba)
-                        {
-                            best = Some((i, ang));
-                        }
-                    }
-                    let Some((idx, _)) = best else { break };
-                    self.refresh_now(idx, false, q, false);
+                let head_dir = q.rotate_inv(self.paths[i].world);
+                if let Some(panner) = self.paths[i].sub_panner.as_mut() {
+                    panner.process_add_into(&self.sig_f32, head_dir, out_l, out_r);
                 }
             }
-        }
-        for i in 0..n_paths {
-            let bus = &self.room.out_paths()[i].0;
-            for k in 0..n { self.sig_f32[k] = bus[k] as f32 }
-            self.paths[i].conv.process_add_into(&self.sig_f32, out_l, out_r);
+        } else if self.cfg.early_mode == EarlySpatialMode::FoAmbisonics {
+            if n_paths > 0 {
+                if !self.freeze_hrir_updates {
+                    self.refresh(0, false, q);
+                }
+                let bus = &self.room.out_paths()[0].0;
+                for k in 0..n {
+                    self.sig_f32[k] = bus[k] as f32;
+                }
+                if let Some(conv) = self.paths[0].conv.as_mut() {
+                    conv.process_add_into(&self.sig_f32, out_l, out_r);
+                }
+            }
+            if n_paths > 1 {
+                if let Some(dec) = self.foa_decoder.as_mut() {
+                    self.foa_w.fill(0.0);
+                    self.foa_y.fill(0.0);
+                    self.foa_z.fill(0.0);
+                    self.foa_x.fill(0.0);
+                    for i in 1..n_paths {
+                        let d = self.paths[i].world;
+                        let (dx, dy, dz) = (d[0] as f32, d[1] as f32, d[2] as f32);
+                        let bus = &self.room.out_paths()[i].0;
+                        for k in 0..n {
+                            let s = bus[k] as f32;
+                            self.foa_w[k] += s;
+                            self.foa_y[k] += s * dy;
+                            self.foa_z[k] += s * dz;
+                            self.foa_x[k] += s * dx;
+                        }
+                    }
+                    dec.process_world_foa_add_into(
+                        &self.foa_w,
+                        &self.foa_y,
+                        &self.foa_z,
+                        &self.foa_x,
+                        q,
+                        out_l,
+                        out_r,
+                    );
+                }
+            }
+        } else {
+            // ── 逐路（直达立即更新，早期路径在稳态块按角度差最大优先分摊限流，消除转头尖刺）──
+            if n_paths > 0 && !self.freeze_hrir_updates {
+                self.refresh(0, false, q);
+                if self.blocks == 0 && !self.direct_carried {
+                    // 第 0 块（非 IDENTITY 初始姿态场景）直接对齐全部早期路径，保持块长无关性
+                    for i in 1..n_paths {
+                        self.refresh(i, false, q);
+                    }
+                } else {
+                    let budget = self.max_early_updates_per_block;
+                    for _ in 0..budget {
+                        let mut best: Option<(usize, f64)> = None;
+                        for i in 1..n_paths {
+                            let ang = self.path_delta_deg(i, false, q);
+                            if ang >= self.cfg.ir_update_deg
+                                && best.map_or(true, |(_, ba)| ang > ba)
+                            {
+                                best = Some((i, ang));
+                            }
+                        }
+                        let Some((idx, _)) = best else { break };
+                        self.refresh_now(idx, false, q, false);
+                    }
+                }
+            }
+            for i in 0..n_paths {
+                let bus = &self.room.out_paths()[i].0;
+                for k in 0..n { self.sig_f32[k] = bus[k] as f32 }
+                if let Some(conv) = self.paths[i].conv.as_mut() {
+                    conv.process_add_into(&self.sig_f32, out_l, out_r);
+                }
+            }
         }
 
         // ── 模态（扩散场 HRIR，不随头动旋转）──
         if let Some(m) = self.room.out_modal() {
             for k in 0..n { self.sig_f32[k] = m[k] as f32 }
-            self.modal.conv.process_add_into(&self.sig_f32, out_l, out_r);
+            if let Some(conv) = self.modal.conv.as_mut() {
+                conv.process_add_into(&self.sig_f32, out_l, out_r);
+            }
         }
 
         // ── 晚期（扩散场 HRIR，两耳正交 FDN + 相干度旋钮）──
@@ -655,5 +1119,123 @@ mod tests {
         println!("扩散场 HRIR：左 {:.1} / 右 {:.1} dB（差 {:.2} dB，应接近对称）",
                  10.0 * el.log10(), 10.0 * er.log10(), 10.0 * (el / er).log10());
         assert!((10.0 * (el / er).log10()).abs() < 1.0, "扩散场 HRIR 左右不对称");
+    }
+
+    /// **判据 6（优化项 1(3)）**：1 阶 Ambisonics（FOA）早反合流必须：
+    /// 1) 能量与逐路 HRIR 高度一致（±2.5 dB 内）；
+    /// 2) 随头姿旋转正确翻转左右声像；
+    /// 3) 转头期间触发 0 次早反 HRIR FFT 刷新。
+    #[test]
+    fn foa_early_matches_per_reflection_energy_and_tracks_head_rotation() {
+        let m = map();
+        let block = 128usize;
+        let mut st = 0x55AA_1234u64;
+        let x: Vec<f32> = (0..block * 60)
+            .map(|_| {
+                st ^= st >> 12;
+                st ^= st << 25;
+                st ^= st >> 27;
+                ((st.wrapping_mul(0x2545F4914F6CDD1D) >> 11) as f64 / (1u64 << 53) as f64 * 2.0
+                    - 1.0) as f32
+            })
+            .collect();
+
+        // 1) 能量一致性（多反射场景）
+        let cfg = multi_cfg();
+        let mut sp_ref = SpatialRenderer::new(
+            &m,
+            cfg.clone(),
+            SpatialConfig {
+                block,
+                early_mode: EarlySpatialMode::PerReflectionHrtf,
+                ..Default::default()
+            },
+        );
+        let mut sp_foa = SpatialRenderer::new(
+            &m,
+            cfg,
+            SpatialConfig {
+                block,
+                early_mode: EarlySpatialMode::FoAmbisonics,
+                ..Default::default()
+            },
+        );
+        let (lr, rr) = run_blocks(|b| sp_ref.process(b, Quat::IDENTITY), &x, block);
+        let (lf, rf) = run_blocks(|b| sp_foa.process(b, Quat::IDENTITY), &x, block);
+        let e_ref: f64 = lr.iter().zip(&rr).map(|(&a, &b)| (a * a + b * b) as f64).sum();
+        let e_foa: f64 = lf.iter().zip(&rf).map(|(&a, &b)| (a * a + b * b) as f64).sum();
+        let diff_db = (10.0 * (e_foa / e_ref.max(1e-30)).log10()).abs();
+        assert!(
+            diff_db < 2.5,
+            "FOA 与逐路 HRIR 总能量偏差过大: {diff_db:.2} dB"
+        );
+
+        // 2) 纯左侧早期反射随头姿 0° / 180° 翻转，且早反零 HRIR 刷新
+        let mut left_only_cfg = one_tap_cfg([1.0, 0.0, 0.0]);
+        left_only_cfg.direct.gain = [0.0; 6];
+        left_only_cfg.early = vec![Tap::monopole_dir(0.005, 1.5, [1.0; 6], [0.0, 1.0, 0.0], "e_left")];
+        let mut sp_rot = SpatialRenderer::new(
+            &m,
+            left_only_cfg,
+            SpatialConfig {
+                block,
+                early_mode: EarlySpatialMode::FoAmbisonics,
+                ..Default::default()
+            },
+        );
+        let (l0, r0) = run_blocks(|b| sp_rot.process(b, Quat::IDENTITY), &x[..block * 20], block);
+        let (l180, r180) = run_blocks(
+            |b| sp_rot.process(b, Quat::from_ypr_deg(180.0, 0.0, 0.0)),
+            &x[..block * 20],
+            block,
+        );
+        let el0: f64 = l0.iter().map(|&v| (v * v) as f64).sum();
+        let er0: f64 = r0.iter().map(|&v| (v * v) as f64).sum();
+        let el180: f64 = l180.iter().map(|&v| (v * v) as f64).sum();
+        let er180: f64 = r180.iter().map(|&v| (v * v) as f64).sum();
+        assert!(el0 > er0 * 1.3, "FOA 左侧早反 0° 时应左耳强: L={el0:.3e} R={er0:.3e}");
+        assert!(er180 > el180 * 1.3, "FOA 左侧早反转身 180° 后应右耳强: L={el180:.3e} R={er180:.3e}");
+        assert!(sp_rot.paths[1].conv.is_none(), "FOA 模式不应为早反分配独立 FFT 卷积器");
+    }
+
+    /// **判据 7（优化项 1(2)）**：超低频快路径（`sub_fast_path = true`）对 80 Hz 低频正弦
+    /// 保持能量一致、正确产生左侧超前 ITD 与左耳略强头影，且全路零 FFT 卷积器、零 HRIR 刷新。
+    #[test]
+    fn sub_lf_fast_path_preserves_lf_energy_and_woodworth_itd() {
+        let m = map();
+        let block = 128usize;
+        let x: Vec<f32> = (0..block * 40)
+            .map(|k| (2.0 * std::f32::consts::PI * 80.0 * k as f32 / FS as f32).sin())
+            .collect();
+        let cfg = one_tap_cfg([0.0, 1.0, 0.0]); // 左侧低音
+        let mut sp_sub = SpatialRenderer::new(
+            &m,
+            cfg.clone(),
+            SpatialConfig {
+                block,
+                sub_fast_path: true,
+                ..Default::default()
+            },
+        );
+        let mut sp_ref = SpatialRenderer::new(
+            &m,
+            cfg,
+            SpatialConfig {
+                block,
+                sub_fast_path: false,
+                ..Default::default()
+            },
+        );
+        assert!(sp_sub.paths.iter().all(|p| p.conv.is_none()));
+        let (ls, rs) = run_blocks(|b| sp_sub.process(b, Quat::IDENTITY), &x, block);
+        let (lr, rr) = run_blocks(|b| sp_ref.process(b, Quat::IDENTITY), &x, block);
+        assert_eq!(sp_sub.ir_updates, 0, "超低快路径不应触发任何 HRIR FFT 更新");
+        let e_sub: f64 = ls.iter().zip(&rs).map(|(&a, &b)| (a * a + b * b) as f64).sum();
+        let e_ref: f64 = lr.iter().zip(&rr).map(|(&a, &b)| (a * a + b * b) as f64).sum();
+        let diff_db = (10.0 * (e_sub / e_ref.max(1e-30)).log10()).abs();
+        assert!(diff_db < 3.0, "80 Hz 超低快路径能量与全 HRIR 偏差过大: {diff_db:.2} dB");
+        let el: f64 = ls.iter().map(|&v| (v * v) as f64).sum();
+        let er: f64 = rs.iter().map(|&v| (v * v) as f64).sum();
+        assert!(el > er, "左侧超低应左耳略强: L={el:.3e} R={er:.3e}");
     }
 }

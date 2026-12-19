@@ -1073,8 +1073,25 @@ impl Bundle {
 
     /// 从目录读入，并校验版本、文件完整性、字节数、校验和及数据结构自洽性。
     pub fn read(dir: impl AsRef<Path>) -> Result<Self, String> {
-        let dir = dir.as_ref();
-        let mj = std::fs::read(dir.join(Self::MANIFEST))
+        let dir = dir.as_ref().to_path_buf();
+        Self::read_with_loader(|name| {
+            std::fs::read(dir.join(name)).map_err(|err| format!("读 {name} 失败: {err}"))
+        })
+    }
+
+    /// 从内存文件映射（`文件名 -> 字节数组`）加载并校验 `.sabundle`（供浏览器 WASM `fetch` 或嵌入式资产使用，零 `std::fs` 依赖）。
+    pub fn from_memory_files(files: &BTreeMap<String, Vec<u8>>) -> Result<Self, String> {
+        Self::read_with_loader(|name| {
+            files
+                .get(name)
+                .cloned()
+                .ok_or_else(|| format!("内存产物缺少必需文件 {name}"))
+        })
+    }
+
+    /// 通用字节加载器（文件盘读取与 WASM 内存读取共享同一套完整性与 FNV-1a64 校验链）。
+    pub fn read_with_loader(mut loader: impl FnMut(&str) -> Result<Vec<u8>, String>) -> Result<Self, String> {
+        let mj = loader(Self::MANIFEST)
             .map_err(|e| format!("读 manifest 失败: {e}"))?;
         let manifest: Manifest =
             serde_json::from_slice(&mj).map_err(|e| format!("解析 manifest 失败: {e}"))?;
@@ -1087,11 +1104,11 @@ impl Bundle {
             ));
         }
 
-        let read = |name: &str| -> Result<Vec<u8>, String> {
+        let mut read = |name: &str| -> Result<Vec<u8>, String> {
             let e = manifest.files.get(name).ok_or_else(|| {
                 format!("manifest.files 缺少必需文件 {name} 的完整性记录")
             })?;
-            let b = std::fs::read(dir.join(name)).map_err(|err| format!("读 {name} 失败: {err}"))?;
+            let b = loader(name)?;
             if b.len() as u64 != e.bytes {
                 return Err(format!(
                     "{name} 字节数不符（产物 {} B ≠ 实际 {} B）—— 文件已损坏",
