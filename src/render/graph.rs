@@ -457,6 +457,75 @@ pub struct DiffuseTap {
 /// 由一条一阶反射生成 `n_lobes` 条 Lambert 漫射子 tap。
 ///
 /// - **能量守恒**：所有子 tap 的能量之和 = 该反射的散射能量 `(1−α)s`（反射点口径）；
+/// **物理面元朗伯单次漫反射抽头**（Path 3 修正版）：
+///
+/// - 几何衰减按真实朗伯面元二次辐射 `√(S_eff · cos θ_i · cos θ_o / π) / (d₁ · d₂)` 计算（而非像源 `1/(d₁+d₂)`）；
+/// - HRTF 到达方向取由听者指向实际可见反射面元的单位向量 `(x_p − x_r) / ‖x_p − x_r‖`（并在面元张角内做可控微抖动），
+///   不再在反射面整个半球随机采样 `-d_out`。
+#[allow(clippy::too_many_arguments)]
+pub fn diffuse_taps_from_facet(
+    tap: &crate::geom::early::EarlyTap,
+    refl: &crate::absorption::BandReflection,
+    normal: [f64; 3],
+    receiver: [f64; 3],
+    facet_area_m2: f64,
+    n_lobes: usize,
+    seed: u64,
+) -> Vec<DiffuseTap> {
+    let n = n_lobes.max(1);
+    let mut rng = seed | 1;
+    let to_patch = [
+        tap.point[0] - receiver[0],
+        tap.point[1] - receiver[1],
+        tap.point[2] - receiver[2],
+    ];
+    let dist_r = norm(to_patch).max(1e-6);
+    let base_dir = [to_patch[0] / dist_r, to_patch[1] / dist_r, to_patch[2] / dist_r];
+    let cos_o = (-(base_dir[0] * normal[0] + base_dir[1] * normal[1] + base_dir[2] * normal[2])).clamp(0.0, 1.0);
+    let cos_i = tap.incidence.cos().clamp(0.0, 1.0);
+    // 朗伯面元能量传递：E_scat / E_1m = (S_eff * cos_i * cos_o / π) / (d1² · d2²) * s_b * (1 - α_b)
+    // 为避免极近面元奇异点，对 (d1, d2) 施以 0.25 m 近场软下限；有效面积以半球能量上限截断防止单面元超能。
+    let d1 = tap.d1.max(0.25);
+    let d2 = tap.d2.max(0.25);
+    let s_eff = facet_area_m2.max(0.0);
+    let geo_pow = (s_eff * cos_i * cos_o / PI) / (d1 * d1 * d2 * d2);
+    let geo_amp = geo_pow.sqrt();
+
+    // 在面元对应立体角半径 θ_patch ≈ atan(√(S/π) / d2) 内轻微抖动方向，保持空间展宽又不偏离面元位置
+    let half_ang = ((s_eff / PI).sqrt() / d2).atan().min(0.35);
+    let mut t1 = cross(base_dir, [0.0, 0.0, 1.0]);
+    if norm(t1) < 1e-6 { t1 = cross(base_dir, [1.0, 0.0, 0.0]); }
+    let l = norm(t1).max(1e-12);
+    t1 = [t1[0] / l, t1[1] / l, t1[2] / l];
+    let t2 = cross(base_dir, t1);
+
+    let mut out = Vec::with_capacity(n);
+    for _ in 0..n {
+        rng ^= rng >> 12; rng ^= rng << 25; rng ^= rng >> 27;
+        let u = (rng.wrapping_mul(0x2545F4914F6CDD1D) >> 11) as f64 / (1u64 << 53) as f64;
+        rng ^= rng >> 12; rng ^= rng << 25; rng ^= rng >> 27;
+        let v = (rng.wrapping_mul(0x2545F4914F6CDD1D) >> 11) as f64 / (1u64 << 53) as f64;
+        let ang = half_ang * u.sqrt();
+        let phi = 2.0 * PI * v;
+        let (sa, ca) = (ang.sin(), ang.cos());
+        let dir = [
+            base_dir[0] * ca + (t1[0] * phi.cos() + t2[0] * phi.sin()) * sa,
+            base_dir[1] * ca + (t1[1] * phi.cos() + t2[1] * phi.sin()) * sa,
+            base_dir[2] * ca + (t1[2] * phi.cos() + t2[2] * phi.sin()) * sa,
+        ];
+        let dl = norm(dir).max(1e-12);
+        let unit_dir = [dir[0] / dl, dir[1] / dl, dir[2] / dl];
+        let mut gain = [0.0f64; 6];
+        for b in 0..6 {
+            gain[b] = geo_amp * (refl.scattered[b] / n as f64).sqrt();
+        }
+        out.push(DiffuseTap { delay_s: tap.delay, direction: unit_dir, gain });
+    }
+    out
+}
+
+/// 简化点源口径单次漫反射抽头（历史原型，保留向后兼容；物理面元散射请用 [`diffuse_taps_from_facet`]）。
+///
 /// - 方向按 `cosθ` 律抽样（`z = √u`），绕**面法向**的半球；
 /// - `seed` 固定 ⇒ 结果可复现（烘焙要可重放）。
 pub fn diffuse_taps(

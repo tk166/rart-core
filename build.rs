@@ -23,10 +23,20 @@ fn main() {
 
     let target_os = std::env::var("CARGO_CFG_TARGET_OS").unwrap_or_default();
     if target_os != "macos" {
-        panic!(
-            "rart-core 的 `native-solvers` 特性当前锁定 macOS（依赖 Accelerate 框架与 macOS dylib），\
-             目标平台 `{target_os}` 不支持；运行时/渲染请使用 `--no-default-features --features \"render,hrtf,pose,runtime\"`。"
+        println!(
+            "cargo:warning=rart-core 的 `native-solvers` 特性在非 macOS 目标 `{target_os}` 上跳过 Apple Accelerate/macOS dylib 链接；\
+             如需使用外部 ARPACK/SuperLU，请通过 ARPACK_LIB_DIR / SUPERLU_LIB_DIR 提供本平台库，\
+             或使用纯 Rust 特征集 `--no-default-features --features \"render,hrtf,pose,runtime\"`。"
         );
+        if let Ok(dir) = std::env::var("ARPACK_LIB_DIR") {
+            println!("cargo:rustc-link-search=native={dir}");
+            println!("cargo:rustc-link-lib=arpack");
+        }
+        if let Ok(dir) = std::env::var("SUPERLU_LIB_DIR") {
+            println!("cargo:rustc-link-search=native={dir}");
+            println!("cargo:rustc-link-lib=superlu");
+        }
+        return;
     }
 
     // LAPACK + Sparse 都在 Accelerate 里

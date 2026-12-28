@@ -29,6 +29,7 @@ use crate::geom::early::EarlyTap;
 
 use crate::absorption::{Absorber, N_BANDS};
 
+#[allow(deprecated)]
 pub use crate::room::late_summary::{
     band_t60_summary, critical_distance, diffuse_pressure_sq, direct_pressure_sq, eyring_t60,
     image_pressure_sq, lambda_mag_from_t60, mode_residue_sq, pole_band_level,
@@ -137,7 +138,9 @@ impl LateTail {
         let mut from_poles = [false; N_BANDS];
         for b in 0..N_BANDS {
             let w = 2.0 * std::f64::consts::PI * bands[b];
-            level_sq[b] = diffuse_pressure_sq(w, late.absorption_area[b]);
+            // 物理房间常数 R_b = A_b / (1 - ᾱ_b)：仅计入 ≥1 阶反射弥散场能量，消声室 ᾱ=1 时严格归零
+            let refl_factor = (1.0 - late.mean_alpha[b]).clamp(0.0, 1.0);
+            level_sq[b] = diffuse_pressure_sq(w, late.absorption_area[b]) * refl_factor;
             let use_pole = pole_t60[b].is_finite() && pole_t60[b] > 0.0;
             from_poles[b] = use_pole;
             t60[b] = if use_pole { pole_t60[b] } else { late.t60[b] };
@@ -147,11 +150,11 @@ impl LateTail {
     }
 
     /// **声压参考口径（1 m 自由场参考 `p_1m = 1`）**的晚期场组装：
-    /// `|H_late(b)|² = 16π / A_b`（与 `Tap::pressure` / `Tap::pressure_dir` 配对）。
+    /// `|H_late(b)|² = 16π(1 − ᾱ_b) / A_b = 16π / R_b`（房间常数 `R_b = A_b / (1 − ᾱ_b)`，与 `Tap::pressure_dir` 配对）。
     ///
-    /// 等价于将 `Q=1` 口径的 `ω²/(πA_b)` 除以 1 m 自由场直达功率 `(ω/(4π·1m))²`：
     /// - 消除 `ω = 2πf` 对音乐/语音干声造成的 +6 dB/oct 倾斜与 +40 dB 过载；
-    /// - 在临界距离 `r_c = √(A_b / 16π)` 处严格满足 `|H_direct|² = 1/r_c² = 16π/A_b = |H_late|²`。
+    /// - 纳入 `(1 − ᾱ_b)` 因子：在全吸声消声室（`ᾱ_b = 1`）晚期混响严格归零，在中高吸声房间消除 +2…+3 dB 高估；
+    /// - 在临界距离 `r_c = √(R_b / 16π)` 处严格满足 `|H_direct|² = 1/r_c² = 16π/R_b = |H_late|²`。
     pub fn build_pressure(late: &LateField, pole_t60: [f64; N_BANDS]) -> Self {
         let mut level_sq = [0.0f64; N_BANDS];
         let mut t60 = [0.0f64; N_BANDS];
@@ -159,7 +162,12 @@ impl LateTail {
         let mut from_poles = [false; N_BANDS];
         for b in 0..N_BANDS {
             let a = late.absorption_area[b];
-            level_sq[b] = if a > 1e-12 { 16.0 * std::f64::consts::PI / a } else { 0.0 };
+            let refl_factor = (1.0 - late.mean_alpha[b]).clamp(0.0, 1.0);
+            level_sq[b] = if a > 1e-12 {
+                16.0 * std::f64::consts::PI * refl_factor / a
+            } else {
+                0.0
+            };
             let use_pole = pole_t60[b].is_finite() && pole_t60[b] > 0.0;
             from_poles[b] = use_pole;
             t60[b] = if use_pole { pole_t60[b] } else { late.t60[b] };
@@ -257,6 +265,7 @@ pub fn energy_gap_db(modal_sq: f64, geometric_sq: f64) -> f64 {
 }
 
 #[cfg(test)]
+#[allow(deprecated)]
 mod tests {
     use super::*;
 
@@ -303,15 +312,15 @@ mod tests {
                  20.0 * ((spread) / (1.0 / (d1 + d2))).log10());
     }
 
-    /// 声压参考口径（1 m 自由场 `p_1m = 1`）：直达 6 带平直，且临界距离 `r_c = √(A/16π)` 处
-    /// 直达能量 `1/r_c²` 与晚期扩散能量 `16π/A` 严格 1:1 相等，无 `ω = 2πf` +6 dB/oct 倾斜。
+    /// 声压参考口径（1 m 自由场 `p_1m = 1`）：直达 6 带平直，且在房间常数临界距离
+    /// `r_c = √(R/16π) = √(A/(16π(1−ᾱ)))` 处直达能量 `1/r_c²` 与晚期扩散能量 `16π(1−ᾱ)/A` 严格 1:1 相等。
     #[test]
     fn pressure_reference_is_flat_and_matches_critical_distance() {
         let ab = Absorber::new(vec!["wall".into()], vec![[0.2; N_BANDS]]);
         let lf = LateField::new(1000.0, 600.0, &[600.0], &ab, 343.0);
         let tail = LateTail::build_pressure(&lf, [f64::NAN; N_BANDS]);
-        let a = lf.absorption_area[0];
-        let rc = critical_distance(a);
+        let r_const = lf.absorption_area[0] / (1.0 - lf.mean_alpha[0]);
+        let rc = critical_distance(r_const);
         let direct = crate::render::Tap::pressure_dir(0.0, rc, [1.0; N_BANDS], [1.0, 0.0, 0.0], "d");
         for b in 0..N_BANDS {
             let direct_sq = direct.gain[b] * direct.gain[b];
@@ -524,9 +533,10 @@ mod late_tail {
         assert!(!tail.from_poles[2], "无极点的带应退回 Sabine");
         assert!((tail.t60[0] - 1.524).abs() < 1e-12);
         assert!((tail.t60[2] - late.t60[2]).abs() < 1e-12);
-        // 电平与扩散公式一致（逐带用自己的 ω ⇒ 每带比上一带高 ~6 dB）
+        // 电平与房间常数扩散公式一致：diffuse_pressure_sq(ω, A) * (1 - ᾱ)
         let w = 2.0 * std::f64::consts::PI * 125.0;
-        assert!((tail.level_sq[0] / diffuse_pressure_sq(w, late.absorption_area[0]) - 1.0).abs() < 1e-12);
+        let expected_sq = diffuse_pressure_sq(w, late.absorption_area[0]) * (1.0 - late.mean_alpha[0]);
+        assert!((tail.level_sq[0] / expected_sq - 1.0).abs() < 1e-12);
         // 60 dB 后应衰减到 1e-6
         let t60 = tail.t60[0];
         let ratio = tail.level_at(0, t60) / tail.level_sq[0];
@@ -825,18 +835,30 @@ mod decorrelation {
 /// 5. **稳态热路径零堆分配**：分频器状态、延迟线与前延迟环全部在构造期一次分配。
 pub const FDN_LINES: usize = 16;
 
-/// 6 带 × 16 路互质延迟长度基准（48 kHz 下的样本数，96 个互不相同的素数）。
-///
-/// - 低频带（125/250 Hz）：约 12.5…50 ms（总延迟 ~0.48 s/带），保证窄倍频程内高模态密度；
-/// - 中高频带（500…4000 Hz）：约 6.5…32 ms，确保全部 16 条线首回声早于短 T60 的 -5 dB 窗起点；
-/// - 偶路（左声道投影）与奇路（右声道投影）各包含均衡的短、中、长延迟。
+/// 共享 FDN 原生支持的独立正交注入声源数上限（每路分配互不正交的 Walsh-Hadamard 16 维注入向量，
+/// 保证空间分离多声源在共享 FDN 状态空间内按功率非相干叠加，同相 `+3 dB`、反相不抵消）。
+pub const MAX_FDN_SOURCES: usize = 8;
+
+/// 8 组两两严格正交的 16 维 Walsh-Hadamard 调制符号（第 0 行为全 +1，与单声源完全一致）。
+const WALSH16_ROWS: [[f64; FDN_LINES]; MAX_FDN_SOURCES] = [
+    [ 1.0,  1.0,  1.0,  1.0,  1.0,  1.0,  1.0,  1.0,  1.0,  1.0,  1.0,  1.0,  1.0,  1.0,  1.0,  1.0],
+    [ 1.0, -1.0,  1.0, -1.0,  1.0, -1.0,  1.0, -1.0,  1.0, -1.0,  1.0, -1.0,  1.0, -1.0,  1.0, -1.0],
+    [ 1.0,  1.0, -1.0, -1.0,  1.0,  1.0, -1.0, -1.0,  1.0,  1.0, -1.0, -1.0,  1.0,  1.0, -1.0, -1.0],
+    [ 1.0, -1.0, -1.0,  1.0,  1.0, -1.0, -1.0,  1.0,  1.0, -1.0, -1.0,  1.0,  1.0, -1.0, -1.0,  1.0],
+    [ 1.0,  1.0,  1.0,  1.0, -1.0, -1.0, -1.0, -1.0,  1.0,  1.0,  1.0,  1.0, -1.0, -1.0, -1.0, -1.0],
+    [ 1.0, -1.0,  1.0, -1.0, -1.0,  1.0, -1.0,  1.0,  1.0, -1.0,  1.0, -1.0, -1.0,  1.0, -1.0,  1.0],
+    [ 1.0,  1.0, -1.0, -1.0, -1.0, -1.0,  1.0,  1.0,  1.0,  1.0, -1.0, -1.0, -1.0, -1.0,  1.0,  1.0],
+    [ 1.0, -1.0, -1.0,  1.0, -1.0,  1.0,  1.0, -1.0,  1.0, -1.0, -1.0,  1.0, -1.0,  1.0,  1.0, -1.0],
+];
+
+/// 6 带 × 16 路互质延迟长度基准（48 kHz 下的样本数；经全局去重保证全部 96 条延迟线两两严格互异）。
 const FDN_BASE_PRIMES_48K: [[usize; FDN_LINES]; N_BANDS] = [
     [601, 677, 1399, 1523, 947, 1049, 1931, 2081, 761, 853, 1657, 1789, 1153, 1277, 2237, 2393],
     [607, 683, 1409, 1531, 953, 1051, 1933, 2083, 769, 857, 1663, 1801, 1163, 1279, 2239, 2399],
-    [313, 359,  827,  919, 541,  599, 1193, 1283, 419, 467, 1009, 1093,  673,  743, 1409, 1499],
-    [317, 367,  829,  929, 547,  601, 1201, 1289, 421, 479, 1013, 1097,  677,  751, 1423, 1511],
-    [331, 373,  839,  937, 557,  607, 1213, 1291, 431, 487, 1019, 1103,  683,  757, 1427, 1523],
-    [337, 379,  853,  941, 563,  613, 1217, 1297, 433, 491, 1021, 1109,  691,  761, 1429, 1531],
+    [313, 359,  827,  919, 541,  599, 1193, 1283, 419, 467, 1009, 1093,  673,  743, 1427, 1499],
+    [317, 367,  829,  929, 547,  613, 1201, 1289, 421, 479, 1013, 1097,  691,  751, 1429, 1511],
+    [331, 373,  839,  937, 557,  617, 1213, 1291, 431, 487, 1019, 1103,  701,  757, 1433, 1543],
+    [337, 379,  859,  941, 563,  619, 1217, 1297, 433, 491, 1021, 1109,  709,  773, 1439, 1549],
 ];
 
 /// 刷新非正规数与非有限值，防止低电平衰减尾拖慢实时回调或在反馈回路扩散 `NaN`。
@@ -957,7 +979,8 @@ struct FdnBand {
     /// 每条延迟线反馈增益 `g_i = 10^{-3 M_i / (fs · T60)}`
     fb_gain: [f64; FDN_LINES],
     /// 输入前延迟环（供 `LateTransition` 实现 LTI 平滑起振）
-    pre_buf: Vec<f64>,
+    /// 公共前延迟环（每路声源独立槽位，支持最多 `MAX_FDN_SOURCES` 路正交非相干注入，零堆分配）
+    pre_bufs: [Vec<f64>; MAX_FDN_SOURCES],
     pre_pos: usize,
     /// 是否启用多点平滑起振（`false` 时只读单点，零额外算术开销）
     has_pre_spread: bool,
@@ -1006,14 +1029,13 @@ impl FdnBand {
         let scale = (fs / 48000.0).max(0.1);
         let is_48k = (fs - 48000.0).abs() <= 0.5;
         let bufs: [Vec<f64>; FDN_LINES] = std::array::from_fn(|i| {
-            let len = if is_48k {
-                let p = FDN_BASE_PRIMES_48K[band][i];
-                used_primes.push(p);
-                p
+            let raw = if is_48k {
+                FDN_BASE_PRIMES_48K[band][i]
             } else {
-                let raw = ((FDN_BASE_PRIMES_48K[band][i] as f64 * scale).round() as usize).max(31);
-                next_unused_prime(raw, used_primes)
+                ((FDN_BASE_PRIMES_48K[band][i] as f64 * scale).round() as usize).max(31)
             };
+            // 全采样率（含 48 kHz）统一走全局素数去重，严格保证 96 条延迟线两两互异
+            let len = next_unused_prime(raw, used_primes);
             vec![0.0f64; len]
         });
         let fb_gain = Self::compute_fb_gains(&bufs, t60, fs);
@@ -1126,7 +1148,7 @@ impl FdnBand {
             bufs,
             pos: [0; FDN_LINES],
             fb_gain,
-            pre_buf: vec![0.0f64; pre_len],
+            pre_bufs: std::array::from_fn(|_| vec![0.0f64; pre_len]),
             pre_pos: 0,
             has_pre_spread,
             pre_off,
@@ -1165,8 +1187,16 @@ impl FdnBand {
 
     #[inline]
     fn step(&mut self, x_in: f64, gain: f64) -> (f64, f64) {
-        let pre_len = self.pre_buf.len();
-        self.pre_buf[self.pre_pos] = x_in;
+        self.step_multi(&[x_in], gain)
+    }
+
+    #[inline]
+    fn step_multi(&mut self, x_ins: &[f64], gain: f64) -> (f64, f64) {
+        let n_src = x_ins.len().min(MAX_FDN_SOURCES);
+        let pre_len = self.pre_bufs[0].len();
+        for s in 0..n_src {
+            self.pre_bufs[s][self.pre_pos] = x_ins[s];
+        }
 
         let mut y = [0.0f64; FDN_LINES];
         for i in 0..FDN_LINES {
@@ -1188,19 +1218,25 @@ impl FdnBand {
         let mut fb = y;
         hadamard16(&mut fb);
 
-        // 写回延迟线：g_i · ((H·y)_i + inj_i) —— 首回声即满足精确指数衰减包络
+        // 写回延迟线：不同声源经两两正交的 Walsh-Hadamard 16 维注入向量独立激发状态空间，
+        // 保证空间分离多声源在同相/反相激励下均严格按功率非相干叠加（+3 dB 而非 +6 dB / -∞ dB）。
         for i in 0..FDN_LINES {
-            let inj = if !self.has_pre_spread {
+            let mut inj = 0.0f64;
+            if !self.has_pre_spread {
                 let pre_idx = (self.pre_pos + pre_len - self.pre_off[i][0]) % pre_len;
-                self.in_gain[i][0] * self.pre_buf[pre_idx]
+                let g0 = self.in_gain[i][0];
+                for s in 0..n_src {
+                    inj += (g0 * WALSH16_ROWS[s][i]) * self.pre_bufs[s][pre_idx];
+                }
             } else {
-                let mut acc = 0.0f64;
                 for t in 0..PRE_TAPS {
                     let pre_idx = (self.pre_pos + pre_len - self.pre_off[i][t]) % pre_len;
-                    acc += self.in_gain[i][t] * self.pre_buf[pre_idx];
+                    let gt = self.in_gain[i][t];
+                    for s in 0..n_src {
+                        inj += (gt * WALSH16_ROWS[s][i]) * self.pre_bufs[s][pre_idx];
+                    }
                 }
-                acc
-            };
+            }
             let next_val = flush_denormal(self.fb_gain[i] * (fb[i] + inj));
             let p = self.pos[i];
             self.bufs[i][p] = next_val;
@@ -1275,7 +1311,7 @@ impl AllpassSection {
 pub struct FdnLate {
     pub fs: f64,
     pub n_chans: usize,
-    splitter: PowerBandSplit6,
+    splitters: [PowerBandSplit6; MAX_FDN_SOURCES],
     bands: [FdnBand; N_BANDS],
     /// 双耳对称总延迟（24 样本 @ 48 kHz）但不同互质共振点的 2 级短全通扩散器：
     /// `|H| ≡ 1` 零染色、破坏耳间相位相干，同时消除旧版仅右耳串全通带来的单侧 +0.5 ms Haas 偏左偏置。
@@ -1313,7 +1349,13 @@ impl FdnLate {
             AllpassSection::new((31.0 * scale).round() as usize, -0.52),
         ];
         let ramp_total = ((fs * ramp_ms * 1e-3).round() as usize).max(1);
-        Self { fs, n_chans, splitter: PowerBandSplit6::new(fs), bands, l_ap, r_ap, ramp_remaining: 0, ramp_total }
+        let splitters = std::array::from_fn(|_| PowerBandSplit6::new(fs));
+        Self { fs, n_chans, splitters, bands, l_ap, r_ap, ramp_remaining: 0, ramp_total }
+    }
+
+    /// 诊断只读：返回全部 6 带 × 16 路共 96 条延迟线的样本长度。
+    pub fn delay_lengths(&self) -> [[usize; FDN_LINES]; N_BANDS] {
+        std::array::from_fn(|b| std::array::from_fn(|i| self.bands[b].bufs[i].len()))
     }
 
     /// 在线更新目标电平与 T60（输出增益 C⁰ 连续平滑斜坡，无堆分配、无重叠斜坡跳变）。
@@ -1347,12 +1389,79 @@ impl FdnLate {
                 0.0
             };
             let x_safe = if x[k].is_finite() { x[k] } else { 0.0 };
-            let xb = self.splitter.step(x_safe);
+            let xb = self.splitters[0].step(x_safe);
             let mut s0 = 0.0f64;
             let mut s1 = 0.0f64;
             for b in 0..N_BANDS {
                 let g = self.bands[b].out_gain_to * (1.0 - a) + self.bands[b].out_gain_now * a;
                 let (y0, y1) = self.bands[b].step(xb[b], g);
+                s0 += y0;
+                s1 += y1;
+            }
+            if nc >= 1 {
+                let s0_a = self.l_ap[0].step(s0);
+                out[0][k] = self.l_ap[1].step(s0_a);
+            }
+            if nc >= 2 {
+                let s1_a = self.r_ap[0].step(s1);
+                out[1][k] = self.r_ap[1].step(s1_a);
+            }
+            if self.ramp_remaining > 0 {
+                self.ramp_remaining -= 1;
+                if self.ramp_remaining == 0 {
+                    for b in 0..N_BANDS {
+                        self.bands[b].out_gain_now = self.bands[b].out_gain_to;
+                    }
+                }
+            }
+        }
+    }
+
+    /// **零堆分配**多声源正交非相干注入：各声源经独立 `PowerBandSplit6` 分带后，
+    /// 以两两正交的 Walsh-Hadamard 16 维向量注入共享 FDN，保证同相多声源 `+3 dB`、反相声源不抵消。
+    /// 若声源数超过 `MAX_FDN_SOURCES`，超出部分回落折叠到最后一组正交通道。
+    pub fn process_multisource_into(
+        &mut self,
+        inputs: &[&[f64]],
+        n: usize,
+        out: &mut [Vec<f64>],
+    ) {
+        let nc = self.n_chans.min(out.len());
+        for c in 0..nc {
+            for k in 0..n { out[c][k] = 0.0; }
+        }
+        let n_in = inputs.len();
+        if n_in == 0 {
+            return;
+        }
+        let n_slots = n_in.min(MAX_FDN_SOURCES);
+        for k in 0..n {
+            let a = if self.ramp_remaining > 0 {
+                self.ramp_remaining as f64 / self.ramp_total as f64
+            } else {
+                0.0
+            };
+            let mut band_src = [[0.0f64; MAX_FDN_SOURCES]; N_BANDS];
+            for s in 0..n_slots {
+                let mut v = inputs[s][k];
+                if !v.is_finite() { v = 0.0; }
+                // 超出 8 路时的极少数尾部声源折叠至最后一槽
+                if s + 1 == MAX_FDN_SOURCES && n_in > MAX_FDN_SOURCES {
+                    for extra in MAX_FDN_SOURCES..n_in {
+                        let ev = inputs[extra][k];
+                        if ev.is_finite() { v += ev; }
+                    }
+                }
+                let xb = self.splitters[s].step(v);
+                for b in 0..N_BANDS {
+                    band_src[b][s] = xb[b];
+                }
+            }
+            let mut s0 = 0.0f64;
+            let mut s1 = 0.0f64;
+            for b in 0..N_BANDS {
+                let g = self.bands[b].out_gain_to * (1.0 - a) + self.bands[b].out_gain_now * a;
+                let (y0, y1) = self.bands[b].step_multi(&band_src[b][..n_slots], g);
                 s0 += y0;
                 s1 += y1;
             }
@@ -1508,6 +1617,7 @@ fn s_level(now: &[[f64; N_BANDS]], to: &[[f64; N_BANDS]], c: usize, b: usize, a:
 }
 
 #[cfg(test)]
+#[allow(deprecated)]
 mod pole_level {
     use super::*;
 
@@ -1841,5 +1951,83 @@ mod fx_cross {
         }
         println!("最大差 {worst:.2} dB（判据：只应剩角度修正的差异，<1.5 dB）");
         assert!(worst < 1.5, "两条路差的 {worst:.2} dB 超出角度修正的量级");
+    }
+
+    /// 审查修复 #10：48 kHz 下 6 带 × 16 路共 96 条 FDN 延迟线必须严格两两互异且均为素数。
+    #[test]
+    fn fdn_48k_has_96_strictly_distinct_primes() {
+        let tail = LateTail {
+            level_sq: [1.0; N_BANDS],
+            t60: [1.5; N_BANDS],
+            tau: [1.5 / 1e6f64.ln(); N_BANDS],
+            from_poles: [false; N_BANDS],
+        };
+        let fdn = FdnLate::new(&tail, 48000.0, 2, 20.0, None);
+        let lens = fdn.delay_lengths();
+        let mut set = std::collections::HashSet::new();
+        for b in 0..N_BANDS {
+            for i in 0..FDN_LINES {
+                let p = lens[b][i];
+                assert!(is_prime(p), "延迟线非素数: band={b} line={i} len={p}");
+                assert!(set.insert(p), "发现重复素数延迟线: {p}");
+            }
+        }
+        assert_eq!(set.len(), N_BANDS * FDN_LINES);
+    }
+
+    /// 审查修复 #7：Sabine 房间常数 R = A / (1 − ᾱ) 在消声室 ᾱ = 1 时晚期混响能量必须严格归零。
+    #[test]
+    fn sabine_room_constant_vanishes_in_anechoic_room() {
+        let ab = Absorber::new(vec!["anechoic".into()], vec![[1.0; N_BANDS]]);
+        let lf = LateField::new(1000.0, 600.0, &[600.0], &ab, 343.0);
+        let tail = LateTail::build_pressure(&lf, [f64::NAN; N_BANDS]);
+        for b in 0..N_BANDS {
+            assert_eq!(tail.level_sq[b], 0.0, "消声室 ᾱ=1 时晚期能量应严格为 0");
+        }
+        // 中等吸声 ᾱ = 0.5 时应为 16π(1-0.5)/A = 8π/A（比旧 16π/A 低 3.01 dB）
+        let ab50 = Absorber::new(vec!["mid".into()], vec![[0.5; N_BANDS]]);
+        let lf50 = LateField::new(1000.0, 600.0, &[600.0], &ab50, 343.0);
+        let tail50 = LateTail::build_pressure(&lf50, [f64::NAN; N_BANDS]);
+        let expected = 16.0 * std::f64::consts::PI * 0.5 / 300.0;
+        assert!((tail50.level_sq[2] - expected).abs() < 1e-12);
+    }
+
+    /// 审查修复 #3：共享 FDN 多声源正交注入必须按功率非相干叠加——
+    /// 2 路同相声源较单源增 +3.0 dB（而非 +6 dB），2 路反相（L = −R）声源同样为 +3.0 dB（而非 −∞ dB）。
+    #[test]
+    fn multisource_fdn_is_power_incoherent_for_inphase_and_antiphase() {
+        let fs = 48000.0;
+        let tail = LateTail {
+            level_sq: [0.05; N_BANDS],
+            t60: [0.8; N_BANDS],
+            tau: [0.8 / 1e6f64.ln(); N_BANDS],
+            from_poles: [false; N_BANDS],
+        };
+        let n = 24000;
+        let mut st = 0x9E37_79B9_7F4A_7C15u64;
+        let x: Vec<f64> = (0..n).map(|k| {
+            if k < 4800 {
+                st ^= st >> 12; st ^= st << 25; st ^= st >> 27;
+                (st.wrapping_mul(0x2545F4914F6CDD1D) >> 11) as f64 / (1u64 << 53) as f64 * 2.0 - 1.0
+            } else {
+                0.0
+            }
+        }).collect();
+        let neg_x: Vec<f64> = x.iter().map(|&v| -v).collect();
+
+        let run = |srcs: &[&[f64]]| -> f64 {
+            let mut fdn = FdnLate::new(&tail, fs, 2, 20.0, None);
+            let mut out = vec![vec![0.0; n]; 2];
+            fdn.process_multisource_into(srcs, n, &mut out);
+            out[0].iter().map(|v| v * v).sum::<f64>() + out[1].iter().map(|v| v * v).sum::<f64>()
+        };
+        let e1 = run(&[&x]);
+        let e_inphase = run(&[&x, &x]);
+        let e_antiphase = run(&[&x, &neg_x]);
+        let db_in = 10.0 * (e_inphase / e1).log10();
+        let db_anti = 10.0 * (e_antiphase / e1).log10();
+        println!("FDN multi-source: inphase={db_in:+.2} dB, antiphase={db_anti:+.2} dB (expect ~+3.01 dB)");
+        assert!((db_in - 3.01).abs() < 0.6, "同相 2 源应为功率叠加 +3.0 dB，实测 {db_in:+.2} dB");
+        assert!((db_anti - 3.01).abs() < 0.6, "反相 2 源不应抵消，应为 +3.0 dB，实测 {db_anti:+.2} dB");
     }
 }

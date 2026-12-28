@@ -298,10 +298,15 @@ pub struct StreamEngine {
     trans: Option<LateTransition>,
     /// 已处理样本数（诊断计数；不再用于静音早场！）
     pub n_samples: u64,
-    // ── 直达声逐样本平滑增益状态（供漫游连续更新，稳态时与 `cfg.direct.gain` 逐位一致）──
+    // ── 直达声逐样本平滑增益与相对延迟状态（供多声源漫游连续更新，稳态与 `cfg.direct` 逐位一致）──
     direct_gain_cur: [f64; 6],
     direct_gain_target: [f64; 6],
     direct_gain_alpha: f64,
+    direct_delay_cur: f64,
+    direct_delay_target: f64,
+    /// 当前有效 `out_paths` 条数与 `prev_out_early` 有效条数（复用预分配缓冲，稳态换早反零堆分配）
+    active_out_paths: usize,
+    active_prev_early: usize,
     // ── 预分配热路径缓冲（`PLAN22_6 Phase 1` 零堆分配）──
     /// 非有限值（NaN/Inf）清洗后的输入块缓冲
     in_clean: Vec<f64>,
@@ -363,6 +368,7 @@ impl StreamEngine {
 
         let direct_gain = cfg.direct.gain;
         let direct_gain_alpha = 1.0 - (-1.0 / (0.012 * fs).max(1.0)).exp();
+        let direct_delay_smp = (cfg.direct.delay_s * fs).max(0.0);
 
         Self {
             cfg, fs, block, split, hist, hist_len,
@@ -374,6 +380,10 @@ impl StreamEngine {
             direct_gain_cur: direct_gain,
             direct_gain_target: direct_gain,
             direct_gain_alpha,
+            direct_delay_cur: direct_delay_smp,
+            direct_delay_target: direct_delay_smp,
+            active_out_paths: n_paths,
+            active_prev_early: 0,
             in_clean: vec![0.0f64; block],
             read_buf: vec![0.0f64; block],
             modal_tmp: vec![0.0f64; block],
@@ -407,6 +417,16 @@ impl StreamEngine {
         self.cfg.direct.gain = gain;
     }
 
+    /// 在线更新直达声相对延迟（秒，供多声源漫游保持真实 Haas 到达时间差；逐块斜坡平滑防拉普勒咔哒）。
+    #[inline]
+    pub fn set_direct_delay_s(&mut self, delay_s: f64) {
+        let d_s = delay_s.max(0.0);
+        self.cfg.direct.delay_s = d_s;
+        let d_smp = d_s * self.fs;
+        let max_safe = self.hist_len.saturating_sub(self.block + 4) as f64;
+        self.direct_delay_target = d_smp.min(max_safe.max(0.0));
+    }
+
     /// 零分配从旧引擎预热 6 带分频器状态、早期反射历史环及可选直达声状态。
     pub fn warm_state_from(&mut self, prev: &StreamEngine, carry_direct_state: bool) {
         self.split.copy_state_from(&prev.split);
@@ -416,6 +436,7 @@ impl StreamEngine {
         }
         if carry_direct_state {
             self.direct_gain_cur = prev.direct_gain_cur;
+            self.direct_delay_cur = prev.direct_delay_cur;
             if self.fx_enabled
                 && prev.fx_enabled
                 && !self.fx_hp.is_empty()
@@ -427,7 +448,7 @@ impl StreamEngine {
     }
 
     /// 零分配读回上次 [`Self::process_block_into`] 写好的逐路总线。
-    pub fn out_paths(&self) -> &[(Vec<f64>, [f64; 3])] { &self.out_paths }
+    pub fn out_paths(&self) -> &[(Vec<f64>, [f64; 3])] { &self.out_paths[..self.active_out_paths] }
     pub fn out_modal(&self) -> Option<&[f64]> { self.out_modal.as_deref() }
     pub fn out_late(&self) -> Option<&[Vec<f64>]> { self.out_late.as_deref() }
     /// 是否正处于原位早期反射交叉淡化期间。
@@ -435,12 +456,31 @@ impl StreamEngine {
     pub fn is_early_fading(&self) -> bool { self.early_fade_pos < self.early_fade_len }
     /// 读回正在淡出的上一组早期反射总线（仅在淡化期间非空）。
     #[inline]
-    pub fn prev_out_early(&self) -> &[Vec<f64>] { &self.prev_out_early }
+    pub fn prev_out_early(&self) -> &[Vec<f64>] { &self.prev_out_early[..self.active_prev_early] }
 
-    /// 原位热替换早期反射 tap 列表并启动等功率交叉淡化（复用全部已预热的 `StreamSplit`、
-    /// `BandHistory` 与直达声状态；避免重建整个 `StreamEngine` / `FdnLate` 引发音频线程尖刺）。
+    /// 预热早反缓冲池容量（在构造期调用一次，后续 `swap_early_taps_crossfade` 稳态严格零堆分配）。
+    pub fn reserve_early_pool(&mut self, max_early: usize, min_hist_s: f64) {
+        let needed = ((min_hist_s * self.fs).ceil() as usize + self.block + 4).max(self.block + 4);
+        if needed > self.hist_len {
+            for h in &mut self.hist {
+                h.ensure_len(needed);
+            }
+            self.hist_len = needed;
+        }
+        let target_paths = 1 + max_early;
+        while self.out_paths.len() < target_paths {
+            self.out_paths.push((vec![0.0f64; self.block], [1.0, 0.0, 0.0]));
+        }
+        while self.prev_out_early.len() < max_early {
+            self.prev_out_early.push(vec![0.0f64; self.block]);
+        }
+        self.prev_early.reserve(max_early);
+        self.cfg.early.reserve(max_early);
+    }
+
+    /// 原位热替换早期反射 tap 列表并启动等功率交叉淡化（复用预分配缓冲池，稳态严格零堆分配）。
     pub fn swap_early_taps_crossfade(&mut self, new_early: Vec<crate::render::Tap>, fade_len: usize) {
-        let mut dmax = 0.20f64; // 至少预留 200 ms（覆盖 ~68 m 厅堂一阶反射），后续漫游零扩容
+        let mut dmax = 0.20f64;
         for t in &new_early {
             dmax = dmax.max(t.delay_s);
         }
@@ -452,21 +492,29 @@ impl StreamEngine {
             self.hist_len = needed;
         }
 
-        let old_early = std::mem::replace(&mut self.cfg.early, new_early);
-        self.prev_early = old_early;
-        self.prev_out_early.clear();
-        self.prev_out_early.resize(self.prev_early.len(), vec![0.0f64; self.block]);
+        // 复用 prev_early 与 cfg.early 槽位，避免丢弃底层 Vec<f64> 总线缓冲
+        self.prev_early.clear();
+        self.prev_early.extend(self.cfg.early.drain(..));
+        self.cfg.early.extend(new_early);
+        self.active_prev_early = self.prev_early.len();
+        while self.prev_out_early.len() < self.active_prev_early {
+            self.prev_out_early.push(vec![0.0f64; self.block]);
+        }
 
-        // 保留直达总线 [0]，按新早反 + 散射数量重整 out_paths
         let n_paths = 1 + self.cfg.early.len() + self.cfg.diffuse.len();
-        self.out_paths.truncate(1);
-        self.out_paths.reserve(n_paths.saturating_sub(1));
+        while self.out_paths.len() < n_paths {
+            self.out_paths.push((vec![0.0f64; self.block], [1.0, 0.0, 0.0]));
+        }
+        let mut idx = 1usize;
         for t in &self.cfg.early {
-            self.out_paths.push((vec![0.0f64; self.block], t.direction));
+            self.out_paths[idx].1 = t.direction;
+            idx += 1;
         }
         for t in &self.cfg.diffuse {
-            self.out_paths.push((vec![0.0f64; self.block], t.direction));
+            self.out_paths[idx].1 = t.direction;
+            idx += 1;
         }
+        self.active_out_paths = n_paths;
         if self.fx_enabled {
             let need_hp = n_paths + self.late_chans;
             if self.fx_hp.len() < need_hp {
@@ -503,9 +551,19 @@ impl StreamEngine {
 
         // ── ② 逐路总线（直达 + 早期镜面 + 早期散射；常开不被全局时间静音）──
         let n_early = self.cfg.early.len();
-        for pi in 0..self.out_paths.len() {
+        let active_paths = self.active_out_paths.min(self.out_paths.len());
+        for pi in 0..active_paths {
             if pi == 0 {
-                let d = self.cfg.direct.delay_s * self.fs;
+                // 直达相对延迟平滑追踪（稳态无误差；漫游/瞬移限速 ≤ 0.02 样本/样本防咔哒）
+                let diff = self.direct_delay_target - self.direct_delay_cur;
+                let max_step = 0.02 * n as f64;
+                let d = if diff.abs() <= max_step {
+                    self.direct_delay_cur = self.direct_delay_target;
+                    self.direct_delay_target
+                } else {
+                    self.direct_delay_cur += diff.signum() * max_step;
+                    self.direct_delay_cur
+                };
                 let bus = &mut self.out_paths[0].0;
                 bus.fill(0.0);
                 let alpha = self.direct_gain_alpha;
@@ -564,7 +622,7 @@ impl StreamEngine {
         if self.early_fade_pos < self.early_fade_len {
             let fade_pos = self.early_fade_pos;
             let fade_len = self.early_fade_len as f64;
-            let n_new = n_early.min(self.out_paths.len().saturating_sub(1));
+            let n_new = n_early.min(active_paths.saturating_sub(1));
             for pi in 1..=n_new {
                 let bus = &mut self.out_paths[pi].0;
                 for k in 0..n {
@@ -572,7 +630,7 @@ impl StreamEngine {
                     bus[k] *= (u * std::f64::consts::FRAC_PI_2).sin();
                 }
             }
-            let n_prev = self.prev_early.len().min(self.prev_out_early.len());
+            let n_prev = self.active_prev_early.min(self.prev_early.len()).min(self.prev_out_early.len());
             for i in 0..n_prev {
                 let d = self.prev_early[i].delay_s * self.fs;
                 let gain = self.prev_early[i].gain;
@@ -594,9 +652,9 @@ impl StreamEngine {
                 }
             }
             self.early_fade_pos += n;
-        } else if !self.prev_out_early.is_empty() {
+        } else if self.active_prev_early > 0 {
             self.prev_early.clear();
-            self.prev_out_early.clear();
+            self.active_prev_early = 0;
         }
 
         // ── ③ 模态（低通支）──

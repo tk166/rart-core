@@ -152,7 +152,9 @@ pub fn band_t60_summary(
     out
 }
 
-/// 单个极点的**能量**（离散口径），由残差 `r = (b₂ᵀw)·(c₂ᵀv)` 与极点模长给出。
+/// ⛔ **已废弃**（2026-12-11 RAC 对拍证伪）：ART 衰减核脉冲响应本身已是能量序列，不可对残差做二次平方。
+/// 保留仅作历史对照。
+#[deprecated(note = "已于 2026-12-11 RAC 对拍证伪作废：ART 响应本身已是能量序列，勿对残差二次平方")]
 pub fn pole_mode_energy(residue_sq: f64, lambda_mag: f64, dt: f64) -> f64 {
     if !(lambda_mag < 1.0) || lambda_mag <= 0.0 {
         return 0.0;
@@ -160,7 +162,9 @@ pub fn pole_mode_energy(residue_sq: f64, lambda_mag: f64, dt: f64) -> f64 {
     residue_sq / (1.0 - lambda_mag * lambda_mag) * dt
 }
 
-/// 由「逐极点残差平方 + 极点模长」直接给出某带的 `|P|²`。
+/// ⛔ **已废弃**（见 [`pole_mode_energy`]）。
+#[deprecated(note = "已于 2026-12-11 RAC 对拍证伪作废")]
+#[allow(deprecated)]
 pub fn pole_band_level(poles: &[(usize, f64, f64)], n_bands: usize, dt: f64) -> [f64; N_BANDS] {
     let mut out = [0.0f64; N_BANDS];
     for &(b, residue_sq, lambda_mag) in poles {
@@ -190,9 +194,11 @@ pub fn mode_residue_sq(mode: &crate::bundle::Mode) -> f64 {
     acc
 }
 
-/// 直接从 **bundle** 给逐带尾能量 `|P|²`（离散口径，`dt` 已含）。
-///
-/// 返回 `(逐带能量, 用到的模态数)`。`poles.band` 是 **1 起**（raves 口径）。
+/// ⛔ **已废弃**（2026-12-11 RAC 对拍证伪作废）：ART 极点残差本身为能量空间特征向量，
+/// 对残差平方后求几何级数会得出与实测相反的频带斜率（−7 dB vs RAC +15 dB）。
+/// 晚期绝对电平请改用物理房间常数能量平衡（[`crate::render::late::LateTail::build_pressure`]）。
+#[deprecated(note = "已于 2026-12-11 RAC 对拍证伪作废；晚期电平请改用 LateTail::build_pressure")]
+#[allow(deprecated)]
 pub fn pole_bands_from_bundle(
     poles: &crate::bundle::Poles,
     n_bands: usize,

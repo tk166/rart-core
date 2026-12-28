@@ -559,6 +559,19 @@ impl SpatialRenderer {
         self.room.set_direct_gain(gain);
     }
 
+    /// 零分配在线更新直达声相对延迟（秒，供多声源漫游保持 Haas 到达时间差）。
+    #[inline]
+    pub fn update_direct_delay_s(&mut self, delay_s: f64) {
+        self.room.set_direct_delay_s(delay_s);
+    }
+
+    /// 预热早反缓冲池容量（在构造期调用一次，使漫游期间 `swap_early_taps_crossfade` 稳态严格零分配）。
+    pub fn reserve_early_pool(&mut self, max_early: usize, min_hist_s: f64) {
+        self.room.reserve_early_pool(max_early, min_hist_s);
+        self.paths.reserve(max_early);
+        self.prev_early_paths.reserve(max_early);
+    }
+
     /// 零分配从旧渲染器移交常驻直达卷积器，并预热 6 带分频状态与早期反射历史环。
     ///
     /// 调用后：`self` 拥有热态的 `StreamSplit`、`BandHistory` 与连续直达路径；

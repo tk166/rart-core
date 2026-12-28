@@ -202,24 +202,27 @@ impl WedgeGeom {
                 sgn * n * (2.0f64).sqrt()
             };
             let m = ratio * (PI * k * l).sqrt();
-            let rs = if plus { self.reflection_sign } else { 1.0 };
-            re += rs * m * g.0;
-            im += rs * m * g.1;
+            re += m * g.0;
+            im += m * g.1;
         }
         (re, im)
     }
 
     /// **衍射场 ÷ 自由场**（复数）。
     ///
+    /// 按 Kouyoumjian & Pathak (1974) Eq. (25)：
     /// ```text
-    /// D = −e^{−jπ/4} / (2n√(2πk)) · [ term(φr−φs) + term(φr+φs) ]
+    /// D = −e^{−jπ/4} / (2n√(2πk)) · [ term(φr−φs) + R · term(φr+φs) ]
     /// u_d / u_free = D / √L
     /// ```
-    /// `[判据]` 影界处 `u_d/u_free → −0.5`（于是 受照侧 `|1−0.5|=0.5`、阴影侧 `|0−0.5|=0.5`，连续）。
+    /// 入射影边界两项 `term(φr−φs)` 系数恒为 `1.0`；反射边界两项 `term(φr+φs)` 乘以边界反射系数 `R`
+    /// （对称刚性楔 `+1`、软边界 `−1`、吸声/黑屏 `0`），对任意边界均严格满足影边界连续性与互易性。
+    /// `[判据]` 影界处 `u_d/u_free → ±0.5`（受照侧 `|1−0.5|=0.5`、阴影侧 `|0+0.5|=0.5`，连续）。
     pub fn diffracted_over_free(&self, k: f64) -> (f64, f64) {
         let (t1r, t1i) = self.term(self.phi_r - self.phi_s, k);
         let (t2r, t2i) = self.term(self.phi_r + self.phi_s, k);
-        let sum = (t1r + t2r, t1i + t2i);
+        let r_bnd = self.reflection_sign;
+        let sum = (t1r + r_bnd * t2r, t1i + r_bnd * t2i);
         // 经典 UTD 归一化（球面波）：
         //   `u_d/u_free = e^{−jπ/4}/(2n√(2πk)) · Σ / √L`,  `L = s·r/(s+r)`
         //
@@ -895,28 +898,33 @@ mod n10c_tests {
             let ps = crate::geom::edges::diffraction_paths_checked(
                 &occ, &e, [-3.0, 0.0, 0.0], [3.0, 0.0, 0.0], 0.001, &[], true, &|_| true);
             let b = ps.iter().min_by(|a, b| a.excess.total_cmp(&b.excess)).unwrap();
-            let (mut worst_soft, mut worst_hard) = (0.0f64, 0.0f64);
+            let (mut worst_black, mut worst_hard, mut worst_soft) = (0.0f64, 0.0f64, 0.0f64);
             println!("h={h:.2} m（路程 {:.3} m）", b.s + b.r);
             for (bi, fc) in BANDS.iter().enumerate() {
                 let k = 2.0 * std::f64::consts::PI * fc / C;
-                let mut u = [0.0f64; 2];
-                for (idx, rs) in [-1.0f64, 1.0].iter().enumerate() {
+                let mut u = [0.0f64; 3];
+                for (idx, rs) in [0.0f64, -1.0, 1.0].iter().enumerate() {
                     let g = WedgeGeom { n: b.wedge_n, s: b.s, r: b.r, phi_s: b.phi_s,
                                         phi_r: b.phi_r, sin2_beta0: b.sin2_beta0,
                                         reflection_sign: *rs };
                     let (re, im) = g.diffracted_over_free(k);
                     u[idx] = (re * re + im * im).sqrt();
                 }
-                let d_soft = 20.0 * (u[0] / want[bi]).log10();
-                let d_hard = 20.0 * (u[1] / want[bi]).log10();
-                worst_soft = worst_soft.max(d_soft.abs());
-                worst_hard = worst_hard.max(d_hard.abs());
-                println!("  {fc:>6.0} Hz: oracle {:.4} | 软 {:.4} ({:+.3} dB) | 刚性 {:.4} ({:+.3} dB)",
-                         want[bi], u[0], d_soft, u[1], d_hard);
+                let d_black = 20.0 * (u[0] / want[bi]).log10();
+                let d_soft  = 20.0 * (u[1] / want[bi]).log10();
+                let d_hard  = 20.0 * (u[2] / want[bi]).log10();
+                worst_black = worst_black.max(d_black.abs());
+                worst_soft  = worst_soft.max(d_soft.abs());
+                worst_hard  = worst_hard.max(d_hard.abs());
+                println!("  {fc:>6.0} Hz: oracle {:.4} | 黑屏(R=0) {:.4} ({:+.3} dB) | 软 {:.4} ({:+.3} dB) | 刚性 {:.4} ({:+.3} dB)",
+                         want[bi], u[0], d_black, u[1], d_soft, u[2], d_hard);
+                assert!(u[1] < u[0] && u[0] < u[2], "h={h} f={fc}: 应满足 软 < 黑屏(Kirchhoff) < 刚性");
             }
-            assert!(worst_soft <= 0.3, "h={h}: 软边界与 oracle 最大偏差 {worst_soft:.2} dB");
-            assert!(worst_hard > 0.2 && worst_hard < 3.0,
-                    "h={h}: 刚性应比软边界强 0.2~3 dB（物理差异），实测 {worst_hard:.2} dB");
+            // 审查修复 #4：Kirchhoff 标量 Fresnel oracle 严格对应吸声黑屏 (R = 0)；
+            // 软边界 (R = -1) 低于黑屏、刚性边界 (R = +1) 高于黑屏且与软边界对称。
+            assert!(worst_black <= 0.3, "h={h}: 吸声黑屏 (R=0) 与 Fresnel oracle 最大偏差 {worst_black:.2} dB");
+            assert!(worst_hard > 0.2 && worst_hard < 3.0 && worst_soft > 0.2 && worst_soft < 3.0,
+                    "h={h}: 刚性/软边界相对黑屏物理偏移异常: hard={worst_hard:.2} dB soft={worst_soft:.2} dB");
         }
     }
 
@@ -967,5 +975,40 @@ mod n10c_tests {
                         && (p.point[0] - x0).abs() < 1e-2 || p.point[2].abs() < 1e-6
                         && (p.point[0] - x1).abs() < 1e-2).count();
         assert_eq!(bottom, 0, "箱底棱压在地板上，不该产生衍射路径");
+    }
+
+    /// 审查修复 #4：UTD 楔形衍射在刚性(+1)、软边界(-1)、吸声/黑屏(0) 下均必须严格满足
+    /// 影边界总场连续（≈0.5）与源-收互易性（φ_r ↔ φ_s 比值 == 1.0）。
+    #[test]
+    fn non_rigid_wedge_shadow_continuity_and_reciprocity() {
+        let k = 2.0 * PI * 1000.0 / 343.0;
+        let (s, r, n) = (2.0, 3.0, 2.0);
+        let phi_s = 270.0_f64.to_radians();
+        for &rs in &[1.0_f64, -1.0, 0.0] {
+            let g_shad = WedgeGeom { s, r, phi_s, phi_r: 89.5_f64.to_radians(), n, reflection_sign: rs, sin2_beta0: 1.0 };
+            let g_lit  = WedgeGeom { s, r, phi_s, phi_r: 90.5_f64.to_radians(), n, reflection_sign: rs, sin2_beta0: 1.0 };
+            let (dsr, dsi) = g_shad.diffracted_over_free(k);
+            let (dlr, dli) = g_lit.diffracted_over_free(k);
+            let u_shad = dsr.hypot(dsi);
+            let u_lit  = (1.0 + dlr).hypot(dli);
+            assert!(
+                (u_shad - 0.5).abs() < 0.08 && (u_lit - 0.5).abs() < 0.08 && (u_shad - u_lit).abs() < 0.03,
+                "rs={rs}: 影边界不连续 u_shad={u_shad:.4}, u_lit={u_lit:.4}"
+            );
+            if rs == 0.0 {
+                assert!((u_shad - 0.5).abs() < 0.02 && (u_lit - 0.5).abs() < 0.02);
+            }
+            let g_fwd = WedgeGeom { s, r, phi_s, phi_r: 40.0_f64.to_radians(), n, reflection_sign: rs, sin2_beta0: 1.0 };
+            let g_rev = WedgeGeom { s: r, r: s, phi_s: 40.0_f64.to_radians(), phi_r: phi_s, n, reflection_sign: rs, sin2_beta0: 1.0 };
+            let (fr, fi) = g_fwd.diffracted_over_free(k);
+            let (rr, ri) = g_rev.diffracted_over_free(k);
+            let ratio = fr.hypot(fi) / rr.hypot(ri).max(1e-18);
+            assert!(
+                (ratio - 1.0).abs() < 1e-9,
+                "rs={rs}: 违反互易性 fwd={:.6} rev={:.6} ratio={ratio:.6}",
+                fr.hypot(fi),
+                rr.hypot(ri)
+            );
+        }
     }
 }
