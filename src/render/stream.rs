@@ -237,6 +237,52 @@ impl BandHistory {
         }
     }
 
+    /// **逐样本平滑变延迟读取**（供漫游期间直达声 Haas 延迟连续滑移，消除块边界步进导致的滋滋破音）。
+    ///
+    /// 当 `|d_end - d_start| <= 1e-9`（静止态）时直接退化为常量延迟 [`Self::read_into`]，零额外开销；
+    /// 移动态时在块内逐样本线性插值 `d_k = d_start → d_end`，保证块内与跨块边界严格 $C^0$ 连续。
+    pub fn read_ramp_into(&self, out: &mut [f64], d_start: f64, d_end: f64) {
+        if (d_end - d_start).abs() <= 1e-9 {
+            self.read_into(out, d_end);
+            return;
+        }
+        let cap = self.buf.len();
+        let len = out.len();
+        if len == 0 {
+            return;
+        }
+        let inv_len = 1.0 / len as f64;
+        let delta = d_end - d_start;
+        let get = |back: isize| -> f64 {
+            if back < 0 || back as usize >= cap {
+                0.0
+            } else {
+                let idx = (self.pos + cap - 1 - (back as usize) % cap) % cap;
+                self.buf[idx]
+            }
+        };
+        for k in 0..len {
+            let d = (d_start + delta * ((k + 1) as f64 * inv_len)).max(0.0);
+            let i = d.floor() as isize;
+            let f = d - i as f64;
+            let back_a = (len - 1 - k) as isize + i;
+            if f < 1e-12 {
+                out[k] = get(back_a);
+            } else if i <= 0 {
+                out[k] = get(back_a) * (1.0 - f) + get(back_a + 1) * f;
+            } else {
+                let wm1 = -f * (f - 1.0) * (f - 2.0) / 6.0;
+                let w0 = (f + 1.0) * (f - 1.0) * (f - 2.0) / 2.0;
+                let w1 = -(f + 1.0) * f * (f - 2.0) / 2.0;
+                let w2 = (f + 1.0) * f * (f - 1.0) / 6.0;
+                out[k] = wm1 * get(back_a - 1)
+                    + w0 * get(back_a)
+                    + w1 * get(back_a + 1)
+                    + w2 * get(back_a + 2);
+            }
+        }
+    }
+
     #[cfg(test)]
     fn read(&self, len: usize, d: f64) -> Vec<f64> {
         let mut out = vec![0.0f64; len];
@@ -554,14 +600,15 @@ impl StreamEngine {
         let active_paths = self.active_out_paths.min(self.out_paths.len());
         for pi in 0..active_paths {
             if pi == 0 {
-                // 直达相对延迟平滑追踪（稳态无误差；漫游/瞬移限速 ≤ 0.02 样本/样本防咔哒）
-                let diff = self.direct_delay_target - self.direct_delay_cur;
-                let max_step = 0.02 * n as f64;
-                let d = if diff.abs() <= max_step {
+                // 直达相对延迟逐样本平滑追踪（限速 ≤ 0.015 样本/样本，块内逐样本斜坡防块边界滋滋破音）
+                let d_start = self.direct_delay_cur;
+                let diff = self.direct_delay_target - d_start;
+                let max_step = 0.015 * n as f64;
+                let d_end = if diff.abs() <= max_step {
                     self.direct_delay_cur = self.direct_delay_target;
                     self.direct_delay_target
                 } else {
-                    self.direct_delay_cur += diff.signum() * max_step;
+                    self.direct_delay_cur = d_start + diff.signum() * max_step;
                     self.direct_delay_cur
                 };
                 let bus = &mut self.out_paths[0].0;
@@ -573,7 +620,7 @@ impl StreamEngine {
                     if cur == 0.0 && tgt == 0.0 {
                         continue;
                     }
-                    self.hist[b].read_into(&mut self.read_buf, d);
+                    self.hist[b].read_ramp_into(&mut self.read_buf, d_start, d_end);
                     if (cur - tgt).abs() <= 1e-12 {
                         self.direct_gain_cur[b] = tgt;
                         for k in 0..n {
@@ -975,5 +1022,58 @@ mod diffuse_tail_tests {
         let same: f64 = l0.iter().zip(l1.iter()).map(|(a, b)| (a - b).abs()).fold(0.0, f64::max);
         println!("通道 0 与单通道版的最大差 = {same:.2e}（应为 0）");
         assert_eq!(same, 0.0, "通道 0 受到了通道数的影响");
+    }
+
+    /// 回归门禁：WASD 漫游期间连续更新 `set_direct_delay_s`（含跨过 0/1 样本边界）不得在块边界产生滋滋破音跳变。
+    #[test]
+    fn direct_delay_slew_has_no_block_boundary_crackle() {
+        let block = 128usize;
+        let d = crate::render::Tap::pressure_dir(0.0, 1.0, [1.0; 6], [1.0, 0.0, 0.0], "d");
+        let cfg = EngineConfig {
+            direct: d, early: vec![], diffuse: vec![], modal: None,
+            crossfade_width_oct: 1.0 / 3.0, crossfade_power: true,
+            tail: None, late_transition: None,
+        };
+        let mut eng = StreamEngine::with_late_channels(FS, block, cfg, 1);
+        eng.reserve_early_pool(8, 0.05);
+
+        let freq = 1000.0;
+        let w = 2.0 * std::f64::consts::PI * freq / FS;
+        let n_blocks = 80;
+        let mut out = Vec::with_capacity(n_blocks * block);
+        for bi in 0..n_blocks {
+            // 模拟 WASD 来回走动：延迟从 0 滑到 ~40 样本再折返回 0
+            let t_walk = if bi < 40 { bi as f64 } else { (80 - bi) as f64 };
+            let target_delay_s = (t_walk * 1.2) / FS;
+            eng.set_direct_delay_s(target_delay_s);
+            let x: Vec<f64> = (0..block)
+                .map(|k| ((bi * block + k) as f64 * w).sin())
+                .collect();
+            eng.process_block_into(&x);
+            out.extend_from_slice(&eng.out_paths()[0].0);
+        }
+
+        // 跳过前 4 块分频器建立期，检查全部样本（尤其块边界）的一阶差分跳变
+        let start = 4 * block;
+        let mut max_jump = 0.0f64;
+        let mut max_boundary_jump = 0.0f64;
+        for k in (start + 1)..out.len() {
+            let j = (out[k] - out[k - 1]).abs();
+            max_jump = max_jump.max(j);
+            if k % block == 0 {
+                max_boundary_jump = max_boundary_jump.max(j);
+            }
+        }
+        // 1 kHz 单位正弦波理论最大相邻样差 = 2π·1000/48000 ≈ 0.131（含 1.5% 多普勒约 ≤ 0.145）
+        // 旧版块边界阶跃会产生 > 0.35 的明显滋滋尖刺！
+        println!("direct_delay_slew: max_jump={max_jump:.4}, max_boundary_jump={max_boundary_jump:.4}");
+        assert!(
+            max_boundary_jump < 0.16,
+            "块边界出现破音阶跃: max_boundary_jump={max_boundary_jump:.4} (理论平滑正弦斜率 ~0.131)"
+        );
+        assert!(
+            max_jump < 0.16,
+            "样本间出现破音跳变: max_jump={max_jump:.4}"
+        );
     }
 }
