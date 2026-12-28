@@ -835,21 +835,9 @@ mod decorrelation {
 /// 5. **稳态热路径零堆分配**：分频器状态、延迟线与前延迟环全部在构造期一次分配。
 pub const FDN_LINES: usize = 16;
 
-/// 共享 FDN 原生支持的独立正交注入声源数上限（每路分配互不正交的 Walsh-Hadamard 16 维注入向量，
+/// 共享 FDN 原生支持的独立正交注入声源数上限（经快速 1/2/4/8 点 Walsh-Hadamard 蝶形正交预混，
 /// 保证空间分离多声源在共享 FDN 状态空间内按功率非相干叠加，同相 `+3 dB`、反相不抵消）。
 pub const MAX_FDN_SOURCES: usize = 8;
-
-/// 8 组两两严格正交的 16 维 Walsh-Hadamard 调制符号（第 0 行为全 +1，与单声源完全一致）。
-const WALSH16_ROWS: [[f64; FDN_LINES]; MAX_FDN_SOURCES] = [
-    [ 1.0,  1.0,  1.0,  1.0,  1.0,  1.0,  1.0,  1.0,  1.0,  1.0,  1.0,  1.0,  1.0,  1.0,  1.0,  1.0],
-    [ 1.0, -1.0,  1.0, -1.0,  1.0, -1.0,  1.0, -1.0,  1.0, -1.0,  1.0, -1.0,  1.0, -1.0,  1.0, -1.0],
-    [ 1.0,  1.0, -1.0, -1.0,  1.0,  1.0, -1.0, -1.0,  1.0,  1.0, -1.0, -1.0,  1.0,  1.0, -1.0, -1.0],
-    [ 1.0, -1.0, -1.0,  1.0,  1.0, -1.0, -1.0,  1.0,  1.0, -1.0, -1.0,  1.0,  1.0, -1.0, -1.0,  1.0],
-    [ 1.0,  1.0,  1.0,  1.0, -1.0, -1.0, -1.0, -1.0,  1.0,  1.0,  1.0,  1.0, -1.0, -1.0, -1.0, -1.0],
-    [ 1.0, -1.0,  1.0, -1.0, -1.0,  1.0, -1.0,  1.0,  1.0, -1.0,  1.0, -1.0, -1.0,  1.0, -1.0,  1.0],
-    [ 1.0,  1.0, -1.0, -1.0, -1.0, -1.0,  1.0,  1.0,  1.0,  1.0, -1.0, -1.0, -1.0, -1.0,  1.0,  1.0],
-    [ 1.0, -1.0, -1.0,  1.0, -1.0,  1.0,  1.0, -1.0,  1.0, -1.0, -1.0,  1.0, -1.0,  1.0,  1.0, -1.0],
-];
 
 /// 6 带 × 16 路互质延迟长度基准（48 kHz 下的样本数；经全局去重保证全部 96 条延迟线两两严格互异）。
 const FDN_BASE_PRIMES_48K: [[usize; FDN_LINES]; N_BANDS] = [
@@ -1187,15 +1175,17 @@ impl FdnBand {
 
     #[inline]
     fn step(&mut self, x_in: f64, gain: f64) -> (f64, f64) {
-        self.step_multi(&[x_in], gain)
+        self.step_walsh(&[x_in], 0, gain)
     }
 
+    /// 零分配处理预混好的 Walsh-Hadamard 槽位（`w_slots.len() == mask + 1`，取 1/2/4/8）：
+    /// 内循环仅执行单次查表与无除法环形寻址，与单声源路径具有相同 O(16) 计算量。
     #[inline]
-    fn step_multi(&mut self, x_ins: &[f64], gain: f64) -> (f64, f64) {
-        let n_src = x_ins.len().min(MAX_FDN_SOURCES);
+    fn step_walsh(&mut self, w_slots: &[f64], mask: usize, gain: f64) -> (f64, f64) {
         let pre_len = self.pre_bufs[0].len();
-        for s in 0..n_src {
-            self.pre_bufs[s][self.pre_pos] = x_ins[s];
+        let pre_pos = self.pre_pos;
+        for (s, &v) in w_slots.iter().enumerate() {
+            self.pre_bufs[s][pre_pos] = v;
         }
 
         let mut y = [0.0f64; FDN_LINES];
@@ -1218,31 +1208,34 @@ impl FdnBand {
         let mut fb = y;
         hadamard16(&mut fb);
 
-        // 写回延迟线：不同声源经两两正交的 Walsh-Hadamard 16 维注入向量独立激发状态空间，
-        // 保证空间分离多声源在同相/反相激励下均严格按功率非相干叠加（+3 dB 而非 +6 dB / -∞ dB）。
-        for i in 0..FDN_LINES {
-            let mut inj = 0.0f64;
-            if !self.has_pre_spread {
-                let pre_idx = (self.pre_pos + pre_len - self.pre_off[i][0]) % pre_len;
-                let g0 = self.in_gain[i][0];
-                for s in 0..n_src {
-                    inj += (g0 * WALSH16_ROWS[s][i]) * self.pre_bufs[s][pre_idx];
-                }
-            } else {
-                for t in 0..PRE_TAPS {
-                    let pre_idx = (self.pre_pos + pre_len - self.pre_off[i][t]) % pre_len;
-                    let gt = self.in_gain[i][t];
-                    for s in 0..n_src {
-                        inj += (gt * WALSH16_ROWS[s][i]) * self.pre_bufs[s][pre_idx];
-                    }
-                }
+        // 写回延迟线：w_slots 已在分带前按 Walsh-Hadamard 8×16 正交基线性预混，
+        // 第 i 条线只需读取槽位 `i & mask`，无内层循环、无取模除法。
+        if !self.has_pre_spread {
+            for i in 0..FDN_LINES {
+                let off = self.pre_off[i][0];
+                let pre_idx = if pre_pos >= off { pre_pos - off } else { pre_pos + pre_len - off };
+                let inj = self.in_gain[i][0] * self.pre_bufs[i & mask][pre_idx];
+                let next_val = flush_denormal(self.fb_gain[i] * (fb[i] + inj));
+                let p = self.pos[i];
+                self.bufs[i][p] = next_val;
+                self.pos[i] = if p + 1 == self.bufs[i].len() { 0 } else { p + 1 };
             }
-            let next_val = flush_denormal(self.fb_gain[i] * (fb[i] + inj));
-            let p = self.pos[i];
-            self.bufs[i][p] = next_val;
-            self.pos[i] = if p + 1 == self.bufs[i].len() { 0 } else { p + 1 };
+        } else {
+            for i in 0..FDN_LINES {
+                let slot = i & mask;
+                let mut inj = 0.0f64;
+                for t in 0..PRE_TAPS {
+                    let off = self.pre_off[i][t];
+                    let pre_idx = if pre_pos >= off { pre_pos - off } else { pre_pos + pre_len - off };
+                    inj += self.in_gain[i][t] * self.pre_bufs[slot][pre_idx];
+                }
+                let next_val = flush_denormal(self.fb_gain[i] * (fb[i] + inj));
+                let p = self.pos[i];
+                self.bufs[i][p] = next_val;
+                self.pos[i] = if p + 1 == self.bufs[i].len() { 0 } else { p + 1 };
+            }
         }
-        self.pre_pos = if self.pre_pos + 1 == pre_len { 0 } else { self.pre_pos + 1 };
+        self.pre_pos = if pre_pos + 1 == pre_len { 0 } else { pre_pos + 1 };
 
         (out0, out1)
     }
@@ -1434,34 +1427,63 @@ impl FdnLate {
         if n_in == 0 {
             return;
         }
-        let n_slots = n_in.min(MAX_FDN_SOURCES);
+        let n_src = n_in.min(MAX_FDN_SOURCES);
+        let n_slots = n_src.next_power_of_two();
+        let mask = n_slots - 1;
         for k in 0..n {
             let a = if self.ramp_remaining > 0 {
                 self.ramp_remaining as f64 / self.ramp_total as f64
             } else {
                 0.0
             };
-            let mut band_src = [[0.0f64; MAX_FDN_SOURCES]; N_BANDS];
-            for s in 0..n_slots {
-                let mut v = inputs[s][k];
-                if !v.is_finite() { v = 0.0; }
-                // 超出 8 路时的极少数尾部声源折叠至最后一槽
-                if s + 1 == MAX_FDN_SOURCES && n_in > MAX_FDN_SOURCES {
-                    for extra in MAX_FDN_SOURCES..n_in {
-                        let ev = inputs[extra][k];
-                        if ev.is_finite() { v += ev; }
+            let mut w = [0.0f64; MAX_FDN_SOURCES];
+            for s in 0..n_src {
+                let v = inputs[s][k];
+                w[s] = if v.is_finite() { v } else { 0.0 };
+            }
+            if n_in > MAX_FDN_SOURCES {
+                for extra in MAX_FDN_SOURCES..n_in {
+                    let ev = inputs[extra][k];
+                    if ev.is_finite() { w[MAX_FDN_SOURCES - 1] += ev; }
+                }
+            }
+            // 利用 PowerBandSplit6 的线性性，在分带前完成 Walsh-Hadamard 正交预混（与 WALSH16_ROWS 严格等价）
+            if n_slots >= 2 {
+                for i in (0..n_slots).step_by(2) {
+                    let (p, q) = (w[i], w[i + 1]);
+                    w[i] = p + q;
+                    w[i + 1] = p - q;
+                }
+            }
+            if n_slots >= 4 {
+                for i in (0..n_slots).step_by(4) {
+                    for j in 0..2 {
+                        let (p, q) = (w[i + j], w[i + j + 2]);
+                        w[i + j] = p + q;
+                        w[i + j + 2] = p - q;
                     }
                 }
-                let xb = self.splitters[s].step(v);
+            }
+            if n_slots == 8 {
+                for j in 0..4 {
+                    let (p, q) = (w[j], w[j + 4]);
+                    w[j] = p + q;
+                    w[j + 4] = p - q;
+                }
+            }
+
+            let mut band_w = [[0.0f64; MAX_FDN_SOURCES]; N_BANDS];
+            for s in 0..n_slots {
+                let xb = self.splitters[s].step(w[s]);
                 for b in 0..N_BANDS {
-                    band_src[b][s] = xb[b];
+                    band_w[b][s] = xb[b];
                 }
             }
             let mut s0 = 0.0f64;
             let mut s1 = 0.0f64;
             for b in 0..N_BANDS {
                 let g = self.bands[b].out_gain_to * (1.0 - a) + self.bands[b].out_gain_now * a;
-                let (y0, y1) = self.bands[b].step_multi(&band_src[b][..n_slots], g);
+                let (y0, y1) = self.bands[b].step_walsh(&band_w[b][..n_slots], mask, g);
                 s0 += y0;
                 s1 += y1;
             }
