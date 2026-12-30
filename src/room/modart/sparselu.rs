@@ -38,6 +38,28 @@
 
 use crate::Result;
 use crate::bundle::Csr;
+use std::os::raw::{c_int, c_long};
+
+fn usize_to_c_long(val: usize, what: &str) -> Result<c_long> {
+    c_long::try_from(val).map_err(|_| {
+        format!("{what}={val} 超出当前平台 C long 范围（最大 {}）", c_long::MAX)
+    })
+}
+
+fn usize_to_c_int(val: usize, what: &str) -> Result<c_int> {
+    c_int::try_from(val).map_err(|_| {
+        format!("{what}={val} 超出当前平台 C int 范围（最大 {}）", c_int::MAX)
+    })
+}
+
+fn i64_to_c_long(val: i64, what: &str) -> Result<c_long> {
+    if val < 0 {
+        return Err(format!("{what}={val} 不能为负"));
+    }
+    c_long::try_from(val).map_err(|_| {
+        format!("{what}={val} 超出当前平台 C long 范围（最大 {}）", c_long::MAX)
+    })
+}
 
 // 布局常量由 build.rs 从 SDK 生成
 // C shim 通过官方头文件直接构造 Apple Sparse 结构体，无需在 Rust 侧复制结构体偏移量。
@@ -106,7 +128,7 @@ impl Factorization {
     pub fn available(self) -> bool {
         match self {
             Self::Lu => lu_supported(),
-            Self::Qr => true, // 10.13+，本项目最低要求已高于此
+            Self::Qr => cfg!(target_os = "macos"), // Only Accelerate supplies sparse QR.
         }
     }
 }
@@ -146,6 +168,7 @@ pub fn os_version() -> String {
 }
 
 /// 解析 `sw_vers` 输出为 `(major, minor)`。
+#[cfg(target_os = "macos")]
 fn os_major_minor() -> Option<(u32, u32)> {
     let v = os_version();
     let mut it = v.split('.');
@@ -154,11 +177,18 @@ fn os_major_minor() -> Option<(u32, u32)> {
     Some((major, minor))
 }
 
-/// 当前系统是否支持 `SparseFactorizationLU`（macOS ≥ 15.5）。
+/// 当前系统是否支持稀疏 LU（macOS ≥ 15.5 走 Apple Sparse；非 macOS 走 SuperLU 桥接）。
 pub fn lu_supported() -> bool {
-    match os_major_minor() {
-        Some((major, minor)) => major >= 26 || (major == 15 && minor >= 5) || major > 15,
-        None => false,
+    #[cfg(target_os = "macos")]
+    {
+        match os_major_minor() {
+            Some((major, minor)) => major >= 26 || (major == 15 && minor >= 5) || major > 15,
+            None => false,
+        }
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        true
     }
 }
 
@@ -263,12 +293,19 @@ unsafe impl Send for SparseLuSuper {}
 impl SparseLuSuper {
     /// 对 `A − σI` 做稀疏 LU 分解（CSC 布局，与 Apple 后端共用同一段转换）。
     pub fn new(a: &Csr, sigma: f64) -> Result<Self> {
-        let (colptr, rowind, data) = to_csc_shifted(a, sigma);
+        a.validate()?;
         let n = a.rows;
-        let mut info: i32 = 0;
+        if n == 0 || a.cols != n {
+            return Err(format!("需要方阵，实际 {}×{}", a.rows, a.cols));
+        }
+        let n_long = usize_to_c_long(n, "矩阵阶数 n")?;
+        let n_int = usize_to_c_int(n, "矩阵阶数 n")?;
+        let (colptr, rowind, data) = to_csc_shifted(a, sigma)?;
+        let nnz_long = usize_to_c_long(rowind.len(), "非零元数 nnz")?;
+        let mut info: c_int = 0;
         let handle = unsafe {
             superlu_ffi::sa_superlu_create(
-                n as i64, (rowind.len()) as i64,
+                n_long, nnz_long,
                 colptr.as_ptr(), rowind.as_ptr(), data.as_ptr(), &mut info,
             )
         };
@@ -279,7 +316,13 @@ impl SparseLuSuper {
             unsafe { superlu_ffi::sa_superlu_destroy(handle) };
             return Err(format!(
                 "SuperLU 分解失败：info={info}{}",
-                if info > n as i32 { "（内存不足）" } else { "（U 对角出现 0）" }
+                if info > n_int {
+                    "（内存不足）"
+                } else if info > 0 {
+                    "（矩阵奇异：U 对角出现 0）"
+                } else {
+                    "（参数错误）"
+                }
             ));
         }
         Ok(Self { handle, n })
@@ -289,12 +332,16 @@ impl SparseLuSuper {
         if b.len() != self.n {
             return Err(format!("右端长度 {} ≠ {}", b.len(), self.n));
         }
+        let n_long = usize_to_c_long(self.n, "矩阵阶数 n")?;
         let mut x = vec![0.0f64; self.n];
         let rc = unsafe {
-            superlu_ffi::sa_superlu_solve(self.handle, self.n as i64, b.as_ptr(), x.as_mut_ptr())
+            superlu_ffi::sa_superlu_solve(self.handle, n_long, b.as_ptr(), x.as_mut_ptr())
         };
         if rc != 0 {
             return Err(format!("sa_superlu_solve 返回 {rc}"));
+        }
+        if x.iter().any(|v| !v.is_finite()) {
+            return Err("SuperLU 求解出现非有限值（矩阵可能奇异）".into());
         }
         Ok(x)
     }
@@ -313,9 +360,10 @@ impl Drop for SparseLuSuper {
 ///
 /// ⚠️ 缺失对角的列要补一个 `−σ`：SSM 的每一列都没有对角项（见 `ssm.rs` 的结构说明），
 /// 而 `A − σI` 必须在对角线上有 `−σ`。
-fn to_csc_shifted(a: &Csr, sigma: f64) -> (Vec<i64>, Vec<i64>, Vec<f64>) {
+fn to_csc_shifted(a: &Csr, sigma: f64) -> Result<(Vec<c_long>, Vec<c_long>, Vec<f64>)> {
     let n = a.rows;
-    let mut col_count = vec![0i64; n];
+    let _ = usize_to_c_long(n, "矩阵阶数 n")?;
+    let mut col_count = vec![0usize; n];
     for &c in &a.indices { col_count[c as usize] += 1 }
     let mut has_diag = vec![false; n];
     for r in 0..n {
@@ -324,16 +372,21 @@ fn to_csc_shifted(a: &Csr, sigma: f64) -> (Vec<i64>, Vec<i64>, Vec<f64>) {
         }
     }
     for c in 0..n { if !has_diag[c] { col_count[c] += 1 } }
-    let mut column_starts = vec![0i64; n + 1];
-    for c in 0..n { column_starts[c + 1] = column_starts[c] + col_count[c] }
-    let nnz = *column_starts.last().unwrap() as usize;
-    let mut row_indices = vec![0i64; nnz];
+    let mut column_starts = vec![0 as c_long; n + 1];
+    let mut acc = 0usize;
+    for c in 0..n {
+        acc = acc.checked_add(col_count[c])
+            .ok_or_else(|| "CSR→CSC 非零元累计溢出 usize".to_string())?;
+        column_starts[c + 1] = usize_to_c_long(acc, "CSC column_starts")?;
+    }
+    let nnz = acc;
+    let mut row_indices = vec![0 as c_long; nnz];
     let mut data = vec![0.0f64; nnz];
-    let mut cursor: Vec<i64> = column_starts[..n].to_vec();
+    let mut cursor: Vec<usize> = column_starts[..n].iter().map(|&v| v as usize).collect();
     for c in 0..n {
         if !has_diag[c] {
-            let pos = cursor[c] as usize;
-            row_indices[pos] = c as i64;
+            let pos = cursor[c];
+            row_indices[pos] = c as c_long;
             data[pos] = -sigma;
             cursor[c] += 1;
         }
@@ -341,13 +394,13 @@ fn to_csc_shifted(a: &Csr, sigma: f64) -> (Vec<i64>, Vec<i64>, Vec<f64>) {
     for r in 0..n {
         for p in a.indptr[r] as usize..a.indptr[r + 1] as usize {
             let c = a.indices[p] as usize;
-            let pos = cursor[c] as usize;
-            row_indices[pos] = r as i64;
+            let pos = cursor[c];
+            row_indices[pos] = r as c_long;
             data[pos] = a.data[p] as f64 - if c == r { sigma } else { 0.0 };
             cursor[c] += 1;
         }
     }
-    (column_starts, row_indices, data)
+    Ok((column_starts, row_indices, data))
 }
 
 impl SparseLu {
@@ -364,8 +417,11 @@ impl SparseLu {
             return Err(format!("需要方阵，实际 {}×{}", a.rows, a.cols));
         }
 
+        let n_long = usize_to_c_long(n, "矩阵阶数 n")?;
+        let _ = usize_to_c_int(n, "矩阵阶数 n")?;
+
         // CSR → CSC，同时扣 σI
-        let mut col_count = vec![0i32; n];
+        let mut col_count = vec![0usize; n];
         for &c in &a.indices { col_count[c as usize] += 1 }
         // 缺失对角的列要补一个 −σ
         let mut has_diag = vec![false; n];
@@ -376,16 +432,21 @@ impl SparseLu {
         }
         for c in 0..n { if !has_diag[c] { col_count[c] += 1 } }
 
-        let mut column_starts = vec![0i64; n + 1];
-        for c in 0..n { column_starts[c + 1] = column_starts[c] + col_count[c] as i64 }
-        let nnz = *column_starts.last().unwrap() as usize;
-        let mut row_indices = vec![0i32; nnz];
+        let mut column_starts = vec![0 as c_long; n + 1];
+        let mut acc = 0usize;
+        for c in 0..n {
+            acc = acc.checked_add(col_count[c])
+                .ok_or_else(|| "CSR→CSC 非零元累计溢出 usize".to_string())?;
+            column_starts[c + 1] = usize_to_c_long(acc, "CSC column_starts")?;
+        }
+        let nnz = acc;
+        let mut row_indices = vec![0 as c_int; nnz];
         let mut data = vec![0.0f64; nnz];
-        let mut cursor: Vec<i64> = column_starts[..n].to_vec();
+        let mut cursor: Vec<usize> = column_starts[..n].iter().map(|&v| v as usize).collect();
         for c in 0..n {
             if !has_diag[c] {
-                let pos = cursor[c] as usize;
-                row_indices[pos] = c as i32;
+                let pos = cursor[c];
+                row_indices[pos] = c as c_int;
                 data[pos] = -sigma;
                 cursor[c] += 1;
             }
@@ -394,8 +455,8 @@ impl SparseLu {
             for p in a.indptr[r] as usize..a.indptr[r + 1] as usize {
                 let c = a.indices[p] as usize;
                 let is_diag = c == r;
-                let pos = cursor[c] as usize;
-                row_indices[pos] = r as i32;
+                let pos = cursor[c];
+                row_indices[pos] = r as c_int;
                 data[pos] = a.data[p] as f64 - if is_diag { sigma } else { 0.0 };
                 cursor[c] += 1;
             }
@@ -410,9 +471,9 @@ impl SparseLu {
             Some(f) => {
                 if !f.available() {
                     return Err(format!(
-                        "指定的分解 {} 在本机（macOS {}）不可用。\
+                        "指定的分解 {} 在本机（{}）不可用。\
                          可用：{}",
-                        f.name(), os_version(),
+                        f.name(), std::env::consts::OS,
                         [Factorization::Lu, Factorization::Qr].iter()
                             .filter(|f| f.available())
                             .map(|f| f.name())
@@ -433,13 +494,13 @@ impl SparseLu {
         if std::env::var("SA_DEBUG_FACTOR").is_ok() {
             eprintln!("[sparselu] 使用 {} (type={ftype})，macOS {}", chosen.name(), os_version());
         }
-        let mut status: i64 = 0;
+        let mut status: c_long = 0;
         let mut handle: *mut std::ffi::c_void = std::ptr::null_mut();
         // ⚠️ 建分解必须串行（实测并发会 SIGSEGV）
         let _guard = FACTOR_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let rc = unsafe {
             ffi::sa_sparse_lu_create(
-                n as i64, column_starts.as_ptr(), row_indices.as_ptr(), data.as_ptr(),
+                n_long, column_starts.as_ptr(), row_indices.as_ptr(), data.as_ptr(),
                 ftype, &mut status, &mut handle,
             )
         };
@@ -471,9 +532,10 @@ impl SparseLu {
         if b.len() != self.n {
             return Err(format!("右端长度 {} ≠ {}", b.len(), self.n));
         }
+        let n_long = usize_to_c_long(self.n, "矩阵阶数 n")?;
         let mut x = vec![0.0f64; self.n];
         let rc = unsafe {
-            ffi::sa_sparse_lu_solve(self.handle, self.n as i64, b.as_ptr(), x.as_mut_ptr())
+            ffi::sa_sparse_lu_solve(self.handle, n_long, b.as_ptr(), x.as_mut_ptr())
         };
         if rc != 0 {
             return Err(format!("sa_sparse_lu_solve 返回 {rc}"));
@@ -543,23 +605,41 @@ impl ComplexLu {
     pub fn new(n: usize, column_starts: &[i64], row_indices: &[i32],
                interleaved_re_im: &[f64]) -> Result<Self> {
         if n == 0 { return Err("n 不能为 0".into()) }
+        let n_long = usize_to_c_long(n, "矩阵阶数 n")?;
+        let n_int = usize_to_c_int(n, "矩阵阶数 n")?;
         if column_starts.len() != n + 1 {
             return Err(format!("column_starts 长度 {} ≠ n+1 = {}", column_starts.len(), n + 1));
         }
-        let nnz = *column_starts.last().unwrap() as usize;
+        let mut cs_long = Vec::with_capacity(column_starts.len());
+        let mut prev: c_long = 0;
+        for (idx, &v) in column_starts.iter().enumerate() {
+            let vl = i64_to_c_long(v, "column_starts")?;
+            if idx == 0 && vl != 0 {
+                return Err(format!("column_starts[0] = {vl} ≠ 0"));
+            }
+            if vl < prev {
+                return Err(format!("column_starts 非单调：[{idx}]={vl} < {prev}"));
+            }
+            prev = vl;
+            cs_long.push(vl);
+        }
+        let nnz = *cs_long.last().unwrap() as usize;
         if row_indices.len() != nnz || interleaved_re_im.len() != nnz * 2 {
             return Err(format!("nnz 不一致：cs 末项 {nnz}, rowIndices {}, data {}",
                                row_indices.len(), interleaved_re_im.len() / 2));
         }
+        if let Some(&bad) = row_indices.iter().find(|&&r| r < 0 || r >= n_int) {
+            return Err(format!("row_indices 越界：{bad} 不在 0..{n_int}"));
+        }
         if !lu_supported() {
             return Err(format!("复数稀疏 LU 也需要 macOS ≥ 15.5，本机是 {}", os_version()));
         }
-        let mut status: i64 = 0;
+        let mut status: c_long = 0;
         let mut handle: *mut std::ffi::c_void = std::ptr::null_mut();
         let _guard = FACTOR_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let rc = unsafe {
             ffi_complex::sa_sparse_lu_complex_create(
-                n as i64, column_starts.as_ptr(), row_indices.as_ptr(),
+                n_long, cs_long.as_ptr(), row_indices.as_ptr(),
                 interleaved_re_im.as_ptr(), &mut status, &mut handle)
         };
         if rc != 0 { return Err(format!("复数 LU 创建失败 rc={rc}")) }
@@ -576,9 +656,10 @@ impl ComplexLu {
         if b_re_im.len() != self.n * 2 {
             return Err(format!("右端长度 {} ≠ 2n = {}", b_re_im.len(), self.n * 2));
         }
+        let n_long = usize_to_c_long(self.n, "矩阵阶数 n")?;
         let mut x = vec![0.0f64; self.n * 2];
         let rc = unsafe {
-            ffi_complex::sa_sparse_lu_complex_solve(self.handle, self.n as i64,
+            ffi_complex::sa_sparse_lu_complex_solve(self.handle, n_long,
                                                     b_re_im.as_ptr(), x.as_mut_ptr())
         };
         if rc != 0 { return Err(format!("复数 LU 求解失败 rc={rc}")) }
@@ -595,6 +676,73 @@ impl Drop for ComplexLu {
             let _guard = FACTOR_LOCK.lock().unwrap_or_else(|e| e.into_inner());
             unsafe { ffi_complex::sa_sparse_lu_complex_destroy(self.handle) }
             self.handle = std::ptr::null_mut();
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn nonsymmetric_tridiag(n: usize) -> Csr {
+        let mut indptr = vec![0u32];
+        let mut indices = Vec::new();
+        let mut data = Vec::new();
+        for i in 0..n {
+            if i > 0 { indices.push((i - 1) as u32); data.push(-0.4f32); }
+            indices.push(i as u32); data.push(3.5f32);
+            if i + 1 < n { indices.push((i + 1) as u32); data.push(-1.2f32); }
+            indptr.push(indices.len() as u32);
+        }
+        Csr { rows: n, cols: n, indptr, indices, data }
+    }
+
+    #[test]
+    fn superlu_solves_small_nonsymmetric_system() {
+        let n = 8;
+        let a = nonsymmetric_tridiag(n);
+        let sigma = 1.0;
+        let lu = SparseLuSuper::new(&a, sigma).unwrap();
+        let b: Vec<f64> = (0..n).map(|i| (i as f64) * 0.7 - 2.0).collect();
+        let x = lu.solve(&b).unwrap();
+        let mut worst = 0.0f64;
+        for r in 0..n {
+            let mut acc = 0.0;
+            for p in a.indptr[r] as usize..a.indptr[r + 1] as usize {
+                acc += a.data[p] as f64 * x[a.indices[p] as usize];
+            }
+            acc -= sigma * x[r];
+            worst = worst.max((acc - b[r]).abs());
+        }
+        assert!(worst < 1e-10, "SparseLuSuper 残差过大: {worst:.3e}");
+    }
+
+    #[test]
+    fn superlu_reports_singular_matrix() {
+        let a = Csr {
+            rows: 3,
+            cols: 3,
+            indptr: vec![0, 1, 2, 3],
+            indices: vec![0, 1, 2],
+            data: vec![0.5, 0.5, 0.5],
+        };
+        let err = match SparseLuSuper::new(&a, 0.5) {
+            Ok(_) => panic!("奇异矩阵应返回 Err"),
+            Err(e) => e,
+        };
+        assert!(err.contains("奇异"), "错误信息应包含奇异: {err}");
+    }
+
+    #[test]
+    fn c_long_narrowing_rejects_negative_and_overflow() {
+        assert!(i64_to_c_long(-1, "test").is_err());
+        if (c_long::MAX as i64) < i64::MAX {
+            let too_big = (c_long::MAX as i64) + 1;
+            assert!(i64_to_c_long(too_big, "test").is_err());
+            assert!(usize_to_c_long((c_long::MAX as usize) + 1, "test").is_err());
+            // ComplexLu::new 必须拒绝超出 c_long::MAX 的 column_starts
+            let err = ComplexLu::new(1, &[0, too_big], &[], &[]).unwrap_err();
+            assert!(err.contains("C long"), "期望报告 C long 溢出，实际: {err}");
         }
     }
 }

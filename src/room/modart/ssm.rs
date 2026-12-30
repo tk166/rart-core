@@ -213,7 +213,7 @@ pub fn integer_delays(path_delays: &[f64], echogram_fs: f64) -> Result<Vec<u32>>
 /// |---|---|
 /// | `Error`（默认）| 报错并给出所需 `fs`。保持既有门禁不变 |
 /// | `Clamp` | 把过短的延迟**提到 3**（≈0.6 ms）。能量不丢，代价是 0.5 ms 级的时间误差（对 T60 可忽略）|
-/// | `Drop` | 丢掉这些路径（会打印条数）。物理上 5 cm 级的屋顶/砖缝传能对混响场贡献可忽略 |
+/// | `Drop` | 通过 DelayPlan 同步删除核的行列，流向被删路径的能量不再返回，不重归一化 |
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum ShortDelay {
     Error,
@@ -221,14 +221,89 @@ pub enum ShortDelay {
     Drop,
 }
 
+/// 用同一套原始路径编号压缩延迟、反射核、权重与输出槽位。
+#[derive(Debug)]
+pub struct DelayPlan {
+    pub delays: Vec<u32>,
+    pub touched: usize,
+    slots: Vec<Option<u32>>,
+}
+
+impl DelayPlan {
+    pub fn new(path_delays: &[f64], fs: f64, mode: ShortDelay) -> Result<Self> {
+        let (delays, touched) = integer_delays_with(path_delays, fs, mode)?;
+        if delays.is_empty() {
+            return Err("没有保留的传播路径，请检查几何、采样率或短路径策略".into());
+        }
+        let mut next = 0;
+        let slots = path_delays.iter().map(|&d| {
+            if mode == ShortDelay::Drop && samples(d, fs) < 3 {
+                None
+            } else {
+                next += 1;
+                Some(next - 1)
+            }
+        }).collect();
+        Ok(Self { delays, touched, slots })
+    }
+
+    /// 输入和输出均为零起编号。删除或无效的路径由调用方映射到零槽位。
+    pub fn slot(&self, original: usize) -> Option<u32> {
+        self.slots.get(original).copied().flatten()
+    }
+
+    pub fn weights(&self, values: &[f64]) -> Result<Vec<f64>> {
+        if values.len() != self.slots.len() {
+            return Err(format!("权重数 {} ≠ 原路径数 {}", values.len(), self.slots.len()));
+        }
+        Ok(values.iter().zip(&self.slots)
+            .filter_map(|(&value, slot)| slot.map(|_| value)).collect())
+    }
+
+    /// 提取保留路径对应的主子矩阵，未删除时借用原核。
+    pub fn kernel<'a>(&self, k: &'a Csr) -> Result<std::borrow::Cow<'a, Csr>> {
+        use std::borrow::Cow;
+        if k.rows != self.slots.len() || k.cols != k.rows {
+            return Err(format!("反射核 {}×{} 与原路径数 {} 不匹配", k.rows, k.cols, self.slots.len()));
+        }
+        let n = self.delays.len();
+        if n == k.rows {
+            return Ok(Cow::Borrowed(k));
+        }
+        k.validate()?;
+        if k.indptr[0] != 0 || k.indptr.windows(2).any(|w| w[0] > w[1]) {
+            return Err("反射核行指针非法".into());
+        }
+        let mut out = Csr {
+            rows: n, cols: n, indptr: vec![0], indices: Vec::new(), data: Vec::new(),
+        };
+        for (row, slot) in self.slots.iter().enumerate() {
+            if slot.is_none() { continue; }
+            for j in k.indptr[row] as usize..k.indptr[row + 1] as usize {
+                if let Some(col) = self.slot(k.indices[j] as usize) {
+                    out.indices.push(col);
+                    out.data.push(k.data[j]);
+                }
+            }
+            out.indptr.push(out.data.len() as u32);
+        }
+        Ok(Cow::Owned(out))
+    }
+}
+
+fn samples(delay: f64, fs: f64) -> u32 {
+    (fs * delay) as u32
+}
+
 /// 同 `integer_delays`，但可指定过短延迟的处理方式；返回值第二项是被修改/丢掉的条数。
+/// 仅返回延迟。使用 Drop 建 SSM 时请改用 [DelayPlan] 同步筛选核和权重。
 pub fn integer_delays_with(
     path_delays: &[f64], echogram_fs: f64, mode: ShortDelay,
 ) -> Result<(Vec<u32>, usize)> {
     let mut out = Vec::with_capacity(path_delays.len());
     let mut touched = 0usize;
     for (i, &d) in path_delays.iter().enumerate() {
-        let m = (echogram_fs * d) as u32;
+        let m = samples(d, echogram_fs);
         if m < 3 {
             match mode {
                 ShortDelay::Error => {
@@ -410,5 +485,35 @@ mod tests {
     fn too_small_delay_reports_advice() {
         let e = integer_delays(&[0.0001], 5000.0).unwrap_err();
         assert!(e.contains("echogram_sample_rate"), "{e}");
+    }
+
+    #[test]
+    fn drop_projects_both_axes_and_weights_in_original_order() {
+        let p = DelayPlan::new(&[0.002, 0.001, 0.0015], 2000., ShortDelay::Drop).unwrap();
+        assert_eq!(p.delays, [4, 3]);
+        assert_eq!(p.touched, 1);
+        assert_eq!([p.slot(0), p.slot(1), p.slot(2)], [Some(0), None, Some(1)]);
+        assert_eq!(p.weights(&[1., 2., 3.]).unwrap(), [1., 3.]);
+        assert!(p.weights(&[1., 2.]).is_err());
+        assert!(p.kernel(&identity_kernel(2)).is_err());
+        let k = Csr {
+            rows: 3, cols: 3, indptr: vec![0, 2, 3, 5],
+            indices: vec![1, 2, 1, 0, 1], data: vec![0.1, 0.2, 0.3, 0.4, 0.5],
+        };
+        let filtered = p.kernel(&k).unwrap();
+        assert_eq!(filtered.indptr, [0, 1, 2]);
+        assert_eq!(filtered.indices, [1, 0]);
+        assert_eq!(filtered.data, [0.2, 0.4]);
+        assert_eq!(build_ssm(&filtered, &p.delays).unwrap().size, 7);
+    }
+
+    #[test]
+    fn short_delay_review_case() {
+        let k = identity_kernel(2);
+        for (mode, size) in [(ShortDelay::Drop, 4), (ShortDelay::Clamp, 7)] {
+            let p = DelayPlan::new(&[0.002, 0.001], 2000., mode).unwrap();
+            assert_eq!(build_ssm(&p.kernel(&k).unwrap(), &p.delays).unwrap().size, size);
+        }
+        assert!(DelayPlan::new(&[0.001], 2000., ShortDelay::Drop).is_err());
     }
 }

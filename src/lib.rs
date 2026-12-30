@@ -124,7 +124,7 @@ pub fn load_rac_layout(dir: impl AsRef<std::path::Path>) -> Result<bundle::RacMo
 pub fn data_dir() -> std::path::PathBuf {
     let root = std::env::var("RART_DATA_DIR")
         .map(std::path::PathBuf::from)
-        .unwrap_or_else(|_| std::path::PathBuf::from("/Users/tkalpha/prj/261208-sa-temp"));
+        .unwrap_or_else(|_| std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../261208-sa-temp"));
     assert!(
         root.is_dir(),
         "缺少外部数据目录 {}（可用 RART_DATA_DIR 指定；此类测试应以 #[ignore] 显式运行）",

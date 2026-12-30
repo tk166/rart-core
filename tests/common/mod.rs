@@ -45,7 +45,9 @@ pub fn root() -> PathBuf {
     std::env::var("RART_FIXTURE_DIR")
         .map(PathBuf::from)
         .unwrap_or_else(|_| {
-            PathBuf::from("/Users/tkalpha/prj/261208-sa-temp/raves_fixture")
+            std::env::var_os("RART_DATA_DIR").map(PathBuf::from)
+                .unwrap_or_else(|| PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../261208-sa-temp"))
+                .join("raves_fixture")
         })
 }
 

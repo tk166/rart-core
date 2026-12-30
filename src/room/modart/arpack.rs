@@ -209,7 +209,10 @@ impl Default for ArpackSolver {
         Self { lib_path: None, ncv_min: 20, max_iter: 0, tol: 0.0,
                retain: PoleRetain::RealPositive, sample_rate: 5000.0,
                t60_thresh: None, num_thresh: None, stop_on_stagnation: false,
-               lu_backend: crate::modart::sparselu::LuBackend::Apple }
+               #[cfg(target_os = "macos")]
+               lu_backend: crate::modart::sparselu::LuBackend::Apple,
+               #[cfg(not(target_os = "macos"))]
+               lu_backend: crate::modart::sparselu::LuBackend::SuperLu }
     }
 }
 

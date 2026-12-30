@@ -34,19 +34,22 @@ pub enum SamplerStyle {
     Raves,
     /// 余弦加权黄金螺旋 + 黄金比例三角插值（方差更小，但与 raves 不同源）。
     GoldenSpiral,
+    /// Interior area samples with the reference hemisphere directions.
+    Interior,
 }
 
 impl SamplerStyle {
     /// 从字符串解析；未知值返回 `None`（**不猜**）。
     pub fn parse(s: &str) -> Option<Self> {
         match s.trim().to_ascii_lowercase().as_str() {
+            "interior" => Some(Self::Interior),
             "raves" => Some(Self::Raves),
             "golden" | "goldenspiral" => Some(Self::GoldenSpiral),
             _ => None,
         }
     }
     pub fn name(self) -> &'static str {
-        match self { Self::Raves => "raves", Self::GoldenSpiral => "golden" }
+        match self { Self::Raves => "raves", Self::GoldenSpiral => "golden", Self::Interior => "interior" }
     }
 }
 
@@ -64,7 +67,7 @@ const GOLDEN: f64 = 1.618_033_988_749_895;
 /// 生成半球方向，返回 `(方向, 与法向的余弦)`。
 pub fn hemisphere(style: SamplerStyle, normal: [f32; 3], count: usize) -> Vec<([f32; 3], f32)> {
     match style {
-        SamplerStyle::Raves => hemisphere_raves(normal, count),
+        SamplerStyle::Raves | SamplerStyle::Interior => hemisphere_raves(normal, count),
         SamplerStyle::GoldenSpiral => hemisphere_golden(normal, count),
     }
 }
@@ -202,7 +205,8 @@ pub fn sample_triangle(
 ) -> Vec<[f32; 3]> {
     match style {
         SamplerStyle::Raves => sample_triangle_raves(tri, normal, points_per_sqm),
-        SamplerStyle::GoldenSpiral => sample_triangle_golden(tri, points_per_sqm),
+        SamplerStyle::GoldenSpiral => sample_triangle_golden(tri, points_per_sqm, false),
+        SamplerStyle::Interior => sample_triangle_golden(tri, points_per_sqm, true),
     }
 }
 
@@ -269,7 +273,7 @@ fn sample_triangle_raves(tri: [[f32; 3]; 3], normal: [f32; 3], density: f64) -> 
 }
 
 /// 黄金比例三角插值（我原来的实现）。
-fn sample_triangle_golden(tri: [[f32; 3]; 3], density: f64) -> Vec<[f32; 3]> {
+fn sample_triangle_golden(tri: [[f32; 3]; 3], density: f64, interior: bool) -> Vec<[f32; 3]> {
     let [a, b, c] = tri;
     let u_ = [b[0]-a[0], b[1]-a[1], b[2]-a[2]];
     let v_ = [c[0]-a[0], c[1]-a[1], c[2]-a[2]];
@@ -282,7 +286,17 @@ fn sample_triangle_golden(tri: [[f32; 3]; 3], density: f64) -> Vec<[f32; 3]> {
     for s in 0..cnt {
         let u = (s as f64 + 0.5) / cnt as f64;
         let v = (s as f64 * (1.0 / GOLDEN)) % 1.0;
-        let (u, v) = if u + v > 1.0 { (1.0 - u, 1.0 - v) } else { (u, v) };
+        // The reference lattice includes a vertex on every triangle. At room
+        // corners this can launch rays through a neighbouring boundary at t=0.
+        let (u, v) = if interior {
+            if cnt == 1 {
+                (1.0/3.0, 1.0/3.0)
+            } else {
+                let r = u.sqrt();
+                let t = (v + 0.5).fract();
+                (r * (1.0 - t), r * t)
+            }
+        } else if u + v > 1.0 { (1.0 - u, 1.0 - v) } else { (u, v) };
         let (u, v) = (u as f32, v as f32);
         out.push([a[0] + u*(b[0]-a[0]) + v*(c[0]-a[0]),
                   a[1] + u*(b[1]-a[1]) + v*(c[1]-a[1]),
@@ -376,5 +390,17 @@ mod tests {
         let tri = [[0.0f32,0.,0.], [0.001,0.,0.], [0.0,0.001,0.]]; // 极小三角
         let pts = sample_triangle(SamplerStyle::Raves, tri, [0.0,0.0,1.0], 0.001);
         assert!(!pts.is_empty(), "极小三角形也该返回质心");
+    }
+
+    #[test]
+    fn interior_avoids_edges_and_preserves_directions() {
+        let style = SamplerStyle::parse("interior").unwrap();
+        let normal = [0., 0., 1.];
+        assert_eq!(hemisphere(style, normal, 48), hemisphere(SamplerStyle::Raves, normal, 48));
+        for density in [0.1, 200.] {
+            let pts = sample_triangle(style, [[0.;3], [1.,0.,0.], [0.,1.,0.]], normal, density);
+            assert_eq!(pts.len(), if density < 1. { 1 } else { 100 });
+            assert!(pts.iter().all(|&[x,y,z]| x > 0. && y > 0. && x+y < 1. && z == 0.));
+        }
     }
 }

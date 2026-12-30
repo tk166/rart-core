@@ -492,6 +492,17 @@ unsafe impl Send for SuperLuF64 {}
 impl SuperLuF64 {
     pub fn new(a: &CsrF64, sigma: f64) -> Result<Self, String> {
         let n = a.rows;
+        // The shifted CSC may need one extra diagonal entry per column.
+        // Validate before allocating or narrowing indices to Windows C long.
+        if n == 0 || n != a.cols || n >= c_int::MAX as usize
+            || a.nnz() > (c_long::MAX as usize).saturating_sub(n)
+            || a.indptr.len() != n + 1 || a.indptr[0] != 0
+            || a.indptr[n] as usize != a.nnz() || a.indices.len() != a.nnz()
+            || a.indptr.windows(2).any(|p| p[0] > p[1])
+            || a.indices.iter().any(|&col| col as usize >= n)
+        {
+            return Err("FEM CSR dimensions or indices invalid for native solver".into());
+        }
         let (colptr, rowind, data) = to_csc_shifted(a, sigma);
         let mut info: c_int = 0;
         let h = unsafe {

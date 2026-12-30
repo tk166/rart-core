@@ -206,7 +206,7 @@ use rart_core::modart::sparselu::Factorization;
 
 /// 无条件运行的纯内存门禁：非对称三对角稀疏矩阵上 LU 与 QR 必须给出一致的高精度解。
 #[test]
-fn qr_matches_lu_on_synthetic_nonsymmetric_matrix() {
+fn synthetic_nonsymmetric_factorizations_match_backend_capabilities() {
     let n = 64usize;
     let mut indptr = vec![0u32];
     let mut indices = Vec::new();
@@ -221,6 +221,14 @@ fn qr_matches_lu_on_synthetic_nonsymmetric_matrix() {
     let sigma = 1.0;
     let b: Vec<f64> = (0..n).map(|i| ((i * 5) % 13) as f64 - 6.0).collect();
 
+    if !cfg!(target_os = "macos") {
+        assert!(!Factorization::Qr.available());
+        assert!(SparseLu::new_with(&a, sigma, Some(Factorization::Qr)).is_err());
+        let lu = SparseLu::new(&a, sigma).unwrap();
+        assert_eq!(lu.factorization(), Factorization::Lu);
+        assert!(residual(&a, sigma, &b, &lu.solve(&b).unwrap()) < 1e-10);
+        return;
+    }
     let qr = SparseLu::new_with(&a, sigma, Some(Factorization::Qr)).unwrap();
     let x_qr = qr.solve(&b).unwrap();
     assert!(residual(&a, sigma, &b, &x_qr) < 1e-10);
@@ -243,6 +251,7 @@ fn qr_matches_lu_on_synthetic_nonsymmetric_matrix() {
 /// 而 SSM 是非对称的（ART 可见性单向）。
 #[test]
 #[ignore = "需要外部夹具 /tmp/sa_fixture/sb12"]
+#[cfg(target_os = "macos")]
 fn qr_fallback_matches_lu() {
     let k = format!("{DIR}/sb12/ART_kernel_band_1.mtx");
     assert!(std::path::Path::new(&k).exists(), "缺少外部夹具 {k}");
