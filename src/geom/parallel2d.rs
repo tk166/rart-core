@@ -3,7 +3,7 @@
 //! # 适用条件（全部是几何事实，不是近似）
 //!
 //! 1. 两条棱**平行**（`|dir1 × dir2| < 1e-6`）；
-//! 2. 两条棱的**起点在同一个横向位置**（`(e2.a − e1.a)·d ≈ 0`）—— 这样 2D 归约成立；
+//! 2. 两条棱的**同向对齐后起点在同一横向位置**—— 这样 2D 归约成立；
 //! 3. 源、收可以任意横向偏移 `z_s, z_r`（那是二重积分的积分变量方向，不必为 0）。
 //!
 //! # 坐标（`EVAL15 §10.5` 踩过的坑）
@@ -100,14 +100,10 @@ fn face_frames(mesh: &MeshData, e: &Edge, d: V3) -> Option<(FaceFrame, FaceFrame
         [v[0] - t * d[0], v[1] - t * d[1], v[2] - t * d[2]]
     };
     let frame_of = |t: usize| -> Option<FaceFrame> {
-        let [p, q, r] = mesh.tri(t);
-        let mut n = cross(sub(q, p), sub(r, p));
-        let nl = norm(n);
-        if nl <= 1e-12 { return None }
-        n = [n[0] / nl, n[1] / nl, n[2] / nl];
+        // Reuse the same oriented normal as the single-edge calculation.
+        // Dotting a face normal with its own in-plane centroid is roundoff.
+        let n = if t == e.t1 { e.n1 } else { e.n2 };
         let toward = perp(sub(tri_c(t), mid));
-        // 绕序可能朝内 ⇒ 校正成**朝外**（朝质心一侧为材料，法向应背离材料）
-        if dot(n, toward) < 0.0 { n = [-n[0], -n[1], -n[2]]; }
         let mut sv = cross(n, d);
         let sl = norm(sv);
         if sl <= 1e-12 { return None }
@@ -179,7 +175,7 @@ impl PhiRef {
         let mut a = self.sense * signed_angle(self.t0, u, self.axis);
         while a < 0.0 { a += tau }
         while a >= tau { a -= tau }
-        a
+        if tau - a < 1e-12 { 0.0 } else { a }
     }
 }
 
@@ -189,22 +185,30 @@ impl PhiRef {
 pub fn parallel_pairs(
     mesh: &MeshData, edges: &[Edge], src: V3, rcv: V3, max_span: f64,
 ) -> Vec<ParallelPair2D> {
+    pairs_impl(mesh, edges, src, rcv, max_span, false)
+}
+
+/// The two propagation orders generally have different visibility and angles.
+pub fn directed_parallel_pairs(
+    mesh: &MeshData, edges: &[Edge], src: V3, rcv: V3, max_span: f64,
+) -> Vec<ParallelPair2D> {
+    pairs_impl(mesh, edges, src, rcv, max_span, true)
+}
+
+fn pairs_impl(
+    mesh: &MeshData, edges: &[Edge], src: V3, rcv: V3, max_span: f64, directed: bool,
+) -> Vec<ParallelPair2D> {
     let mut out = Vec::new();
     let n = edges.len();
     for i in 0..n {
         let e1 = &edges[i];
-        for j in (i + 1)..n {
+        for j in (if directed { 0 } else { i + 1 })..n {
+            if i == j { continue }
             let e2 = &edges[j];
             let par = cross(e1.dir, e2.dir);
             if norm(par) > 1e-6 { continue }
             let flip = dot(e1.dir, e2.dir) < 0.0;
             let d = e1.dir;
-            // 起点对齐（横向）
-            let span12 = dot(sub(e2.a, e1.a), d);
-            let span_s = dot(sub(src, e1.a), d);
-            let span_r = dot(sub(rcv, e1.a), d);
-            if span12.abs() > max_span { continue }
-            let _ = (span_s, span_r);
             // 面内（垂直棱）距离
             let perp = |v: V3| -> f64 {
                 let t = dot(v, d);
@@ -214,16 +218,16 @@ pub fn parallel_pairs(
             let r_r = perp(sub(rcv, e2.a));
             let d0 = perp(sub(e2.a, e1.a));
             if r_s < 1e-9 || r_r < 1e-9 || d0 < 1e-9 { continue }
-            // 横向区间（沿棱方向），对齐到 e1.a
-            let t1a = 0.0;
+            // 横向区间（沿棱方向），对齐到 e1.a；支持错位但轴向重叠（或间隙 <= max_span）的平行棱对
+            let t1a = 0.0f64;
             let t1b = dot(sub(e1.b, e1.a), d);
             let t2a = dot(sub(e2.a, e1.a), d);
             let t2b = dot(sub(e2.b, e1.a), d);
-            let (z1, z2) = if flip {
-                ((t1b.min(t1a), t1b.max(t1a)), (t2b.min(t2a), t2b.max(t2a)))
-            } else {
-                ((t1a.min(t1b), t1a.max(t1b)), (t2a.min(t2b), t2a.max(t2b)))
-            };
+            let z1 = (t1a.min(t1b), t1a.max(t1b));
+            let z2 = (t2a.min(t2b), t2a.max(t2b));
+            let axial_gap = (z1.0 - z2.1).max(z2.0 - z1.1).max(0.0);
+            if axial_gap > max_span { continue }
+            let _ = flip;
             // ── 楔面角（`EVAL15 §12`）
             let Some((f1a, _f1b)) = face_frames(mesh, e1, d) else { continue };
             let Some((f2a, _f2b)) = face_frames(mesh, e2, d) else { continue };
@@ -261,6 +265,30 @@ pub fn parallel_pairs(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn directed_orders_survive_reversing_endpoints() {
+        let mut mesh = MeshData::default();
+        mesh.verts = vec![[0.,0.,0.], [1.,0.,0.], [1.,1.,0.], [0.,1.,0.]];
+        mesh.faces = vec![[0,1,2], [0,2,3]];
+        mesh.mats = vec!["plate".into(); 2];
+        mesh.patches = vec![0, 0];
+        let mut edges = crate::geom::edges::extract_edges(&mesh, 20.0);
+        let run = |es: &[Edge]| directed_parallel_pairs(&mesh, es, [0.,0.,2.], [1.,1.,2.], 1e-3);
+        let before = run(&edges);
+        assert_eq!(before.len(), 4);
+        for e in edges.iter_mut().take(2) {
+            std::mem::swap(&mut e.a, &mut e.b);
+            e.dir = e.dir.map(|v| -v);
+        }
+        let after = run(&edges);
+        assert_eq!(before.len(), after.len());
+        for (a, b) in before.iter().zip(after) {
+            assert_eq!((a.e1, a.e2, a.valid), (b.e1, b.e2, b.valid));
+            assert!((a.th_s1 - b.th_s1).abs() < 1e-10);
+            assert!((a.th_r2 - b.th_r2).abs() < 1e-10);
+        }
+    }
 
     /// **交错双墙**（`geo/slit2d/stagger.obj`，板厚 10 mm）：
     /// 几何量必须与手算一致；且在**局部楔模型**下 A 缝→B 缝 这条对**确实**不成立

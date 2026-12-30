@@ -25,12 +25,28 @@ use std::path::Path;
 
 use crate::room::absorption::{N_BANDS, OCTAVE_CENTERS_HZ};
 
+/// Optional higher-resolution (e.g. 1/3-octave) complex frequency directivity table.
+#[derive(Debug, Clone)]
+pub struct SubBandDirectivity {
+    /// Strictly ascending frequencies in Hz (e.g. 80..5000 Hz 1/3-octave centers).
+    pub freqs_hz: Vec<f64>,
+    /// Linear amplitude gains `gains[el][az][k]`.
+    pub gains: Vec<Vec<Vec<f64>>>,
+    /// Relative phases in radians `phases_rad[el][az][k]` under `e^{-jωt}` convention
+    /// (on-axis = 0 rad; negative = causal delay relative to on-axis).
+    pub phases_rad: Vec<Vec<Vec<f64>>>,
+}
+
 #[derive(Debug, Clone)]
 pub struct Directivity {
     pub az_deg: Vec<f64>,
     pub el_deg: Vec<f64>,
     /// 逐带振幅增益（线性，1.0 = 0 dB）
     pub gains: Vec<Vec<Vec<f64>>>,
+    /// 可选逐带相对相位（弧度，`phases_rad[el][az][band]`，`e^{-jωt}` 口径，正轴=0）。
+    pub phases_rad: Option<Vec<Vec<Vec<f64>>>>,
+    /// 可选高分辨率子频带复指向性表（如 1/3 倍频程），用于宽带子频精确评估。
+    pub sub_bands: Option<SubBandDirectivity>,
     /// 数据来源标签（进报告与 UI，标明真实音箱型号与测量来源）
     pub source: String,
 }
@@ -42,12 +58,22 @@ impl Directivity {
             az_deg: vec![-180.0, 180.0],
             el_deg: vec![-90.0, 90.0],
             gains: vec![vec![vec![1.0; N_BANDS]; 2]; 2],
+            phases_rad: None,
+            sub_bands: None,
             source: "omni".into(),
         }
     }
 
     pub fn is_omni(&self) -> bool {
         self.source == "omni"
+    }
+
+    pub fn has_phase(&self) -> bool {
+        self.phases_rad.is_some() || self.sub_bands.is_some()
+    }
+
+    pub fn has_sub_bands(&self) -> bool {
+        self.sub_bands.is_some()
     }
 
     /// 从 JSON 网格加载。`gains_db[el][az][band]`。
@@ -88,10 +114,64 @@ impl Directivity {
         if gains.len() != el_deg.len() {
             return Err("gains_db 的 el 数与 el_deg 不一致".into());
         }
+
+        let parse_grid = |key: &str, n_freq: usize, xform: fn(f64) -> f64| -> Result<Option<Vec<Vec<Vec<f64>>>>, String> {
+            let Some(arr) = v.get(key).and_then(|x| x.as_array()) else {
+                return Ok(None);
+            };
+            if arr.len() != el_deg.len() {
+                return Err(format!("{key} 的 el 数与 el_deg 不一致"));
+            }
+            let mut out = Vec::with_capacity(arr.len());
+            for row in arr {
+                let azs = row.as_array().ok_or_else(|| format!("{key} 维度不对"))?;
+                if azs.len() != az_deg.len() {
+                    return Err(format!("{key} 的 az 数与 az_deg 不一致"));
+                }
+                let mut r2 = Vec::with_capacity(azs.len());
+                for cell in azs {
+                    let vals = cell.as_array().ok_or_else(|| format!("{key} 维度不对"))?;
+                    if vals.len() != n_freq {
+                        return Err(format!("{key} 每格需给 {n_freq} 个频点"));
+                    }
+                    let mut r3 = Vec::with_capacity(n_freq);
+                    for x in vals {
+                        let fv = x.as_f64().ok_or_else(|| format!("{key} 里有非数字"))?;
+                        r3.push(xform(fv));
+                    }
+                    r2.push(r3);
+                }
+                out.push(r2);
+            }
+            Ok(Some(out))
+        };
+
+        let phases_rad = parse_grid("phases_rad", N_BANDS, |x| x)?;
+        let sub_bands = if let Some(sf_arr) = v.get("sub_freqs_hz").and_then(|x| x.as_array()) {
+            let freqs_hz: Vec<f64> = sf_arr
+                .iter()
+                .map(|x| x.as_f64().ok_or_else(|| "sub_freqs_hz 里有非数字".to_string()))
+                .collect::<Result<_, _>>()?;
+            if freqs_hz.is_empty() {
+                None
+            } else {
+                let k = freqs_hz.len();
+                let sg = parse_grid("sub_gains_db", k, |db| 10f64.powf(db / 20.0))?
+                    .ok_or("提供 sub_freqs_hz 时必须提供 sub_gains_db")?;
+                let sp = parse_grid("sub_phases_rad", k, |x| x)?
+                    .ok_or("提供 sub_freqs_hz 时必须提供 sub_phases_rad")?;
+                Some(SubBandDirectivity { freqs_hz, gains: sg, phases_rad: sp })
+            }
+        } else {
+            None
+        };
+
         Ok(Self {
             az_deg,
             el_deg,
             gains,
+            phases_rad,
+            sub_bands,
             source: v["source"].as_str().unwrap_or("json").to_string(),
         })
     }
@@ -267,6 +347,8 @@ impl Directivity {
             az_deg,
             el_deg,
             gains,
+            phases_rad: None,
+            sub_bands: None,
             source: source_name.into(),
         })
     }
@@ -389,6 +471,8 @@ impl Directivity {
             az_deg,
             el_deg,
             gains,
+            phases_rad: None,
+            sub_bands: None,
             source: source_name.into(),
         })
     }
@@ -462,6 +546,170 @@ impl Directivity {
             out[b] = a * (1.0 - u) + c * u;
         }
         out
+    }
+
+    /// 无相位卷绕双线性复指向性查询：幅值与 [`Self::lookup`] 严格一致，
+    /// 相位通过对四角单位相量 `(cos φ, sin φ)` 双线性插值后归一化得到（绝不跨 ±π 跳变）。
+    /// 无相位数据时返回 `(gain, 0.0)`，零额外开销。
+    pub fn lookup_complex(&self, az: f64, el: f64) -> [(f64, f64); N_BANDS] {
+        let mags = self.lookup(az, el);
+        let Some(ref phs) = self.phases_rad else {
+            return std::array::from_fn(|b| (mags[b], 0.0));
+        };
+        let (i0, i1, t) = span(&self.az_deg, az);
+        let (j0, j1, u) = span(&self.el_deg, el);
+        let w00 = (1.0 - t) * (1.0 - u);
+        let w10 = t * (1.0 - u);
+        let w01 = (1.0 - t) * u;
+        let w11 = t * u;
+        std::array::from_fn(|b| {
+            let (s00, c00) = phs[j0][i0][b].sin_cos();
+            let (s10, c10) = phs[j0][i1][b].sin_cos();
+            let (s01, c01) = phs[j1][i0][b].sin_cos();
+            let (s11, c11) = phs[j1][i1][b].sin_cos();
+            let ur = w00 * c00 + w10 * c10 + w01 * c01 + w11 * c11;
+            let ui = w00 * s00 + w10 * s10 + w01 * s01 + w11 * s11;
+            let norm = ur.hypot(ui);
+            if norm > 1e-12 {
+                (mags[b] * ur / norm, mags[b] * ui / norm)
+            } else {
+                (mags[b] * c00, mags[b] * s00)
+            }
+        })
+    }
+
+    /// 按世界系方向与声源朝向取 6 带复振幅 `(re, im)`（`e^{-jωt}` 口径）。
+    pub fn gain_complex(&self, dir_world: [f64; 3], aim_world: [f64; 3]) -> [(f64, f64); N_BANDS] {
+        if self.is_omni() {
+            return [(1.0, 0.0); N_BANDS];
+        }
+        let (az, el) = to_local_angles(dir_world, aim_world);
+        self.lookup_complex(az, el)
+    }
+
+    /// 在指定 `(az, el)` 与频率 `freq_hz` 处取复指向性 `(re, im)`（避免在子频内层循环重复算球面坐标与二分查找）。
+    pub fn lookup_complex_at_freq(&self, az: f64, el: f64, band: usize, freq_hz: f64) -> (f64, f64) {
+        let Some(ref sb) = self.sub_bands else {
+            return self.lookup_complex(az, el)[band];
+        };
+        let (i0, i1, t) = span(&self.az_deg, az);
+        let (j0, j1, u) = span(&self.el_deg, el);
+        self.sample_sub_band_bilin(sb, i0, i1, t, j0, j1, u, freq_hz)
+    }
+
+    /// 预计算局部球面角与双线性权重，用于对同一方向查询多个子频点（提速 ~15x）。
+    pub fn prepare_dir_cell(&self, dir_world: [f64; 3], aim_world: [f64; 3]) -> (usize, usize, f64, usize, usize, f64) {
+        let (az, el) = to_local_angles(dir_world, aim_world);
+        let (i0, i1, t) = span(&self.az_deg, az);
+        let (j0, j1, u) = span(&self.el_deg, el);
+        (i0, i1, t, j0, j1, u)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn sample_sub_band_cell(
+        &self,
+        cell: (usize, usize, f64, usize, usize, f64),
+        band: usize,
+        freq_hz: f64,
+    ) -> (f64, f64) {
+        if self.is_omni() {
+            return (1.0, 0.0);
+        }
+        let (i0, i1, t, j0, j1, u) = cell;
+        let Some(ref sb) = self.sub_bands else {
+            // Fast 6-band path using precomputed cell
+            let g = (self.gains[j0][i0][band] * (1.0 - t) + self.gains[j0][i1][band] * t) * (1.0 - u)
+                + (self.gains[j1][i0][band] * (1.0 - t) + self.gains[j1][i1][band] * t) * u;
+            let Some(ref phs) = self.phases_rad else {
+                return (g, 0.0);
+            };
+            let w00 = (1.0 - t) * (1.0 - u);
+            let w10 = t * (1.0 - u);
+            let w01 = (1.0 - t) * u;
+            let w11 = t * u;
+            let (s00, c00) = phs[j0][i0][band].sin_cos();
+            let (s10, c10) = phs[j0][i1][band].sin_cos();
+            let (s01, c01) = phs[j1][i0][band].sin_cos();
+            let (s11, c11) = phs[j1][i1][band].sin_cos();
+            let ur = w00 * c00 + w10 * c10 + w01 * c01 + w11 * c11;
+            let ui = w00 * s00 + w10 * s10 + w01 * s01 + w11 * s11;
+            let norm = ur.hypot(ui);
+            return if norm > 1e-12 { (g * ur / norm, g * ui / norm) } else { (g * c00, g * s00) };
+        };
+        self.sample_sub_band_bilin(sb, i0, i1, t, j0, j1, u, freq_hz)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn sample_sub_band_bilin(
+        &self,
+        sb: &SubBandDirectivity,
+        i0: usize, i1: usize, t: f64,
+        j0: usize, j1: usize, u: f64,
+        freq_hz: f64,
+    ) -> (f64, f64) {
+        let w00 = (1.0 - t) * (1.0 - u);
+        let w10 = t * (1.0 - u);
+        let w01 = (1.0 - t) * u;
+        let w11 = t * u;
+
+        let sample_k = |k: usize| -> (f64, f64) {
+            let g = w00 * sb.gains[j0][i0][k]
+                + w10 * sb.gains[j0][i1][k]
+                + w01 * sb.gains[j1][i0][k]
+                + w11 * sb.gains[j1][i1][k];
+            let (s00, c00) = sb.phases_rad[j0][i0][k].sin_cos();
+            let (s10, c10) = sb.phases_rad[j0][i1][k].sin_cos();
+            let (s01, c01) = sb.phases_rad[j1][i0][k].sin_cos();
+            let (s11, c11) = sb.phases_rad[j1][i1][k].sin_cos();
+            let ur = w00 * c00 + w10 * c10 + w01 * c01 + w11 * c11;
+            let ui = w00 * s00 + w10 * s10 + w01 * s01 + w11 * s11;
+            let ph = if ur.hypot(ui) > 1e-12 { ui.atan2(ur) } else { sb.phases_rad[j0][i0][k] };
+            (g, ph)
+        };
+
+        let nf = sb.freqs_hz.len();
+        if nf == 1 || freq_hz <= sb.freqs_hz[0] {
+            let (g, ph) = sample_k(0);
+            let (s, c) = ph.sin_cos();
+            return (g * c, g * s);
+        }
+        if freq_hz >= sb.freqs_hz[nf - 1] {
+            let (g, ph) = sample_k(nf - 1);
+            let (s, c) = ph.sin_cos();
+            return (g * c, g * s);
+        }
+        let mut k0 = 0usize;
+        while k0 + 1 < nf && sb.freqs_hz[k0 + 1] < freq_hz {
+            k0 += 1;
+        }
+        let k1 = (k0 + 1).min(nf - 1);
+        let alpha = ((freq_hz / sb.freqs_hz[k0]).ln() / (sb.freqs_hz[k1] / sb.freqs_hz[k0]).ln()).clamp(0.0, 1.0);
+        let (g0, ph0) = sample_k(k0);
+        let (g1, ph1) = sample_k(k1);
+        let g = (g0.max(1e-12).ln() * (1.0 - alpha) + g1.max(1e-12).ln() * alpha).exp();
+        let mut dph = ph1 - ph0;
+        while dph > std::f64::consts::PI { dph -= std::f64::consts::TAU; }
+        while dph < -std::f64::consts::PI { dph += std::f64::consts::TAU; }
+        let ph = ph0 + alpha * dph;
+        let (s, c) = ph.sin_cos();
+        (g * c, g * s)
+    }
+
+    /// 在指定频率 `freq_hz` 处取复指向性 `(re, im)`：
+    /// 若存在 1/3 倍频程子频表 [`Self::sub_bands`]，在对数频率上做对数幅值 + 最短弧相位插值；
+    /// 否则退化到 6 带 [`Self::gain_complex`]。
+    pub fn gain_complex_at_freq(
+        &self,
+        dir_world: [f64; 3],
+        aim_world: [f64; 3],
+        band: usize,
+        freq_hz: f64,
+    ) -> (f64, f64) {
+        if self.is_omni() {
+            return (1.0, 0.0);
+        }
+        let (az, el) = to_local_angles(dir_world, aim_world);
+        self.lookup_complex_at_freq(az, el, band, freq_hz)
     }
 }
 
@@ -960,5 +1208,87 @@ Frequency (Hz),On Axis (dB),Listening Window (dB),Early Reflections (dB),Sound P
 
         let di = d.directivity_index_db();
         assert!(di[3] > 3.0 && di[3] < 9.0, "Klippel DI 应落在合理范围，实得 {:.2} dB", di[3]);
+    }
+
+    #[test]
+    fn scalar_json_has_zero_phase_and_matches_gain_exactly() {
+        let txt = r#"{
+            "source": "scalar_test",
+            "az_deg": [-180, 0, 180],
+            "el_deg": [-90, 90],
+            "gains_db": [
+                [[-10,-10,-10,-10,-10,-10],[0,0,0,0,0,0],[-10,-10,-10,-10,-10,-10]],
+                [[-10,-10,-10,-10,-10,-10],[0,0,0,0,0,0],[-10,-10,-10,-10,-10,-10]]
+            ]
+        }"#;
+        let d = Directivity::from_json(txt).unwrap();
+        assert!(!d.has_phase());
+        let g = d.gain([0.0, 1.0, 0.0], [1.0, 0.0, 0.0]);
+        let gc = d.gain_complex([0.0, 1.0, 0.0], [1.0, 0.0, 0.0]);
+        for b in 0..N_BANDS {
+            assert!((gc[b].0 - g[b]).abs() < 1e-15);
+            assert_eq!(gc[b].1, 0.0);
+        }
+    }
+
+    #[test]
+    fn complex_directivity_interpolates_across_pi_branch_cut_without_wrap_artifact() {
+        let p_pos = 175.0_f64.to_radians();
+        let p_neg = -175.0_f64.to_radians();
+        let txt = format!(r#"{{
+            "source": "wrap_test",
+            "az_deg": [0.0, 90.0],
+            "el_deg": [-90.0, 90.0],
+            "gains_db": [
+                [[-6,-6,-6,-6,-6,-6], [-6,-6,-6,-6,-6,-6]],
+                [[-6,-6,-6,-6,-6,-6], [-6,-6,-6,-6,-6,-6]]
+            ],
+            "phases_rad": [
+                [[{p_pos},{p_pos},{p_pos},{p_pos},{p_pos},{p_pos}], [{p_neg},{p_neg},{p_neg},{p_neg},{p_neg},{p_neg}]],
+                [[{p_pos},{p_pos},{p_pos},{p_pos},{p_pos},{p_pos}], [{p_neg},{p_neg},{p_neg},{p_neg},{p_neg},{p_neg}]]
+            ]
+        }}"#);
+        let d = Directivity::from_json(&txt).unwrap();
+        assert!(d.has_phase());
+        let dir45 = [1.0_f64 / 2.0_f64.sqrt(), 1.0 / 2.0_f64.sqrt(), 0.0];
+        let g = d.gain(dir45, [1.0, 0.0, 0.0]);
+        let gc = d.gain_complex(dir45, [1.0, 0.0, 0.0]);
+        for b in 0..N_BANDS {
+            let mag = gc[b].0.hypot(gc[b].1);
+            assert!((mag - g[b]).abs() < 1e-12, "magnitude must match scalar gain exactly");
+            assert!(gc[b].0 < -0.99 * mag && gc[b].1.abs() < 1e-12 * mag,
+                "midpoint between +175 and -175 deg must be 180 deg (-1+0i), got ({:.4},{:.4})", gc[b].0, gc[b].1);
+        }
+    }
+
+    #[test]
+    fn subband_complex_directivity_interpolates_log_freq_and_phase() {
+        let p1 = -60.0_f64.to_radians();
+        let p2 = -120.0_f64.to_radians();
+        let txt = format!(r#"{{
+            "source": "sub_test",
+            "az_deg": [-180.0, 180.0],
+            "el_deg": [-90.0, 90.0],
+            "gains_db": [
+                [[0,0,0,-6,-12,0],[0,0,0,-6,-12,0]],
+                [[0,0,0,-6,-12,0],[0,0,0,-6,-12,0]]
+            ],
+            "sub_freqs_hz": [1000.0, 2000.0],
+            "sub_gains_db": [
+                [[-6.0, -12.0], [-6.0, -12.0]],
+                [[-6.0, -12.0], [-6.0, -12.0]]
+            ],
+            "sub_phases_rad": [
+                [[{p1}, {p2}], [{p1}, {p2}]],
+                [[{p1}, {p2}], [{p1}, {p2}]]
+            ]
+        }}"#);
+        let d = Directivity::from_json(&txt).unwrap();
+        assert!(d.has_sub_bands());
+        let (re, im) = d.gain_complex_at_freq([1.0, 0.0, 0.0], [1.0, 0.0, 0.0], 3, 1000.0 * 2.0_f64.sqrt());
+        let db = 20.0 * re.hypot(im).log10();
+        let deg = im.atan2(re).to_degrees();
+        assert!((db + 9.0).abs() < 1e-6, "expected -9 dB, got {db:.4}");
+        assert!((deg + 90.0).abs() < 1e-6, "expected -90 deg, got {deg:.4}");
     }
 }

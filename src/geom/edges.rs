@@ -79,19 +79,93 @@ pub fn extract_edges(mesh: &MeshData, min_dihedral_deg: f64) -> Vec<Edge> {
         }
     }
     let tri = |t: usize| mesh.tri(t);
-    // ⚠️ `[踩过]` 相邻面法向必须**统一朝外**，否则"凸/凹"判反（实测盒子 12 条边里有几条被判成凹）。
-    // 做法：用网格质心定向（`dot(n, c_tri − centroid) > 0` ⇒ 朝外）。
-    // 前提：**闭合且关于质心星形**（盒子/房间/我们所有场景都满足）；开放网格（薄屏）不走这条。
-    let mc = {
-        let mut acc = [0.0f64; 3];
-        for v in &mesh.verts { acc = add(acc, *v) }
-        mul(acc, 1.0 / mesh.verts.len().max(1) as f64)
+    // ⚠️ `[踩过]` 闭合体的相邻面法向必须**统一朝外**，否则"凸/凹"判反；但不能按组件质心逐面翻法向，
+    // 否则非凸闭合体（如 U 形/L 形凹槽内壁）与开放折面会被误翻。
+    // 正确做法：仅对**闭合可定向 2-流形**连通体按共享边邻接一致化绕向，再以有向体积整体定外法向；
+    // 开放网格（薄屏、开放折面等）保留三角原始法向。
+    let comp = triangle_components(mesh);
+    let ntri = mesh.num_triangles();
+    let mut comp_tris: HashMap<u32, Vec<usize>> = HashMap::new();
+    for (t, &cid) in comp.iter().enumerate() {
+        comp_tris.entry(cid).or_default().push(t);
+    }
+    let edge_orient_in_tri = |t: usize, p: u32, q: u32| -> i8 {
+        let f = mesh.faces[t];
+        for k in 0..3 {
+            let (u, v) = (f[k], f[(k + 1) % 3]);
+            if u == p && v == q { return 1 }
+            if u == q && v == p { return -1 }
+        }
+        0
     };
+    let mut tri_flip = vec![false; ntri];
+    for tris in comp_tris.values() {
+        let mut local_edges: HashMap<(u32, u32), Vec<usize>> = HashMap::new();
+        for &t in tris {
+            let f = mesh.faces[t];
+            for k in 0..3 {
+                let (a, b) = (f[k], f[(k + 1) % 3]);
+                let key = if a < b { (a, b) } else { (b, a) };
+                local_edges.entry(key).or_default().push(t);
+            }
+        }
+        let is_closed_manifold = !local_edges.is_empty()
+            && local_edges.values().all(|adj| adj.len() == 2);
+        if !is_closed_manifold {
+            continue;
+        }
+        let mut adj: HashMap<usize, Vec<(usize, bool)>> = HashMap::new();
+        for (&(p, q), ts) in &local_edges {
+            let (ta, tb) = (ts[0], ts[1]);
+            let same_orig_dir = edge_orient_in_tri(ta, p, q) == edge_orient_in_tri(tb, p, q);
+            adj.entry(ta).or_default().push((tb, same_orig_dir));
+            adj.entry(tb).or_default().push((ta, same_orig_dir));
+        }
+        let mut visited: HashMap<usize, bool> = HashMap::new();
+        let mut queue = std::collections::VecDeque::new();
+        let mut orientable = true;
+        let start = tris[0];
+        visited.insert(start, false);
+        queue.push_back(start);
+        while let Some(u) = queue.pop_front() {
+            let fu = visited[&u];
+            if let Some(nbs) = adj.get(&u) {
+                for &(v, same_orig_dir) in nbs {
+                    let fv = fu ^ same_orig_dir;
+                    match visited.get(&v) {
+                        Some(&prev) if prev != fv => { orientable = false; break; }
+                        Some(_) => {}
+                        None => {
+                            visited.insert(v, fv);
+                            queue.push_back(v);
+                        }
+                    }
+                }
+            }
+            if !orientable { break; }
+        }
+        if !orientable || visited.len() != tris.len() {
+            continue;
+        }
+        let anchor = tri(start)[0];
+        let mut vol6 = 0.0f64;
+        for &t in tris {
+            let [a, b, c] = tri(t);
+            let (a, b, c) = if visited[&t] { (a, c, b) } else { (a, b, c) };
+            vol6 += dot(sub(a, anchor), cross(sub(b, anchor), sub(c, anchor)));
+        }
+        if vol6.abs() < 1e-12 {
+            continue;
+        }
+        let invert_all = vol6 < 0.0;
+        for &t in tris {
+            tri_flip[t] = visited[&t] ^ invert_all;
+        }
+    }
     let normal = |t: usize| -> V3 {
         let [a, b, c] = tri(t);
         let n = unit(cross(sub(b, a), sub(c, a)));
-        let cen = mul(add(add(a, b), c), 1.0 / 3.0);
-        if dot(n, sub(cen, mc)) < 0.0 { mul(n, -1.0) } else { n }
+        if tri_flip[t] { mul(n, -1.0) } else { n }
     };
     let centroid = |t: usize| -> V3 {
         let [a, b, c] = tri(t);
@@ -275,12 +349,12 @@ pub fn component_tris(comp: &[u32], cid: u32) -> Vec<u32> {
 /// 返回 `Some(三角形号)`：`p` 在某个三角形内部/边界上（法向距离 ≤ `tol`），
 /// 且该三角形**不属于** `skip`（棱自己的两个面）。
 fn point_on_other_face(
-    mesh: &MeshData, p: V3, tol: f64, skip: (usize, usize), own_planes: &[(V3, f64)],
+    mesh: &MeshData, p: V3, tol: f64, skip: (usize, usize), own_planes: &[(V3, f64)], own_verts: &[u32],
 ) -> Option<usize> {
     let n = mesh.num_triangles();
     for t in 0..n {
         if t == skip.0 || t == skip.1 { continue }
-        if face_contains(mesh, t, p, tol, own_planes) { return Some(t) }
+        if face_contains(mesh, t, p, tol, own_planes, own_verts) { return Some(t) }
     }
     None
 }
@@ -290,18 +364,37 @@ fn point_on_other_face(
 /// 判定体与暴力版**逐字相同**——改的只是"扫哪些三角形"，所以结果不可能变。
 fn point_on_other_face_cand(
     mesh: &MeshData, p: V3, tol: f64, skip: (usize, usize), own_planes: &[(V3, f64)],
-    cand: &[u32],
+    own_verts: &[u32], cand: &[u32],
 ) -> Option<usize> {
     for &t32 in cand {
         let t = t32 as usize;
         if t == skip.0 || t == skip.1 { continue }
-        if face_contains(mesh, t, p, tol, own_planes) { return Some(t) }
+        if face_contains(mesh, t, p, tol, own_planes, own_verts) { return Some(t) }
     }
     None
 }
 
+fn shares_vertex(mesh: &MeshData, t: usize, own_verts: &[u32]) -> bool {
+    let f = mesh.faces[t];
+    f.iter().any(|v| own_verts.contains(v))
+}
+
+fn own_vertices(mesh: &MeshData, e: &Edge) -> Vec<u32> {
+    let mut verts = Vec::with_capacity(6);
+    let ntri = mesh.num_triangles();
+    for &t in [e.t1, e.t2].iter() {
+        if t >= ntri || (e.boundary && t != e.t1) { continue }
+        for &v in &mesh.faces[t] {
+            if !verts.contains(&v) { verts.push(v); }
+        }
+    }
+    verts
+}
+
 /// 单个三角形的"点在其上"判定（`point_on_other_face` 的循环体，原样抽出）。
-fn face_contains(mesh: &MeshData, t: usize, p: V3, tol: f64, own_planes: &[(V3, f64)]) -> bool {
+fn face_contains(
+    mesh: &MeshData, t: usize, p: V3, tol: f64, own_planes: &[(V3, f64)], own_verts: &[u32],
+) -> bool {
     if t >= mesh.num_triangles() { return false }
     let [a, b, c] = mesh.tri(t);
     let e1 = sub(b, a);
@@ -311,7 +404,15 @@ fn face_contains(mesh: &MeshData, t: usize, p: V3, tol: f64, own_planes: &[(V3, 
     if nl <= 1e-12 { return false }
     let nn = mul(nn, 1.0 / nl);
     let off = dot(nn, a);
-    if own_planes.iter().any(|(pn, po)| dot(nn, *pn) > 1.0 - 1e-6 && (off - *po).abs() < tol * 10.0) {
+    // 仅跳过与棱相邻面共面且**共享顶点**的同面三角（如同一四边形的另一半）；
+    // 独立物体上的共面表面（如箱底压在地板上，无论地板/箱底绕序如何）不共享顶点，必须判为 junction。
+    if shares_vertex(mesh, t, own_verts)
+        && own_planes.iter().any(|(pn, po)| {
+            let dp = dot(nn, *pn);
+            (dp > 1.0 - 1e-6 && (off - *po).abs() < tol * 10.0)
+                || (dp < -1.0 + 1e-6 && (off + *po).abs() < tol * 10.0)
+        })
+    {
         return false
     }
     let d = dot(sub(p, a), nn);
@@ -344,10 +445,11 @@ fn own_planes(mesh: &MeshData, e: &Edge) -> Vec<(V3, f64)> {
 fn is_junction_at(mesh: &MeshData, e: &Edge, q: V3, tol: f64) -> bool {
     let skip = if e.boundary { (e.t1, e.t1) } else { (e.t1, e.t2) };
     let own = own_planes(mesh, e);
+    let verts = own_vertices(mesh, e);
     match &e.junction_cand {
         // 已预计算：只扫邻近三角形（父集，见 `Bvh::segment_candidates`）
-        Some(cand) => point_on_other_face_cand(mesh, q, tol, skip, &own, cand).is_some(),
-        None => point_on_other_face(mesh, q, tol, skip, &own).is_some(),
+        Some(cand) => point_on_other_face_cand(mesh, q, tol, skip, &own, &verts, cand).is_some(),
+        None => point_on_other_face(mesh, q, tol, skip, &own, &verts).is_some(),
     }
 }
 
@@ -484,23 +586,9 @@ pub fn diffraction_paths_patch_self(
                 || (edge_cid.is_some() && comp.get(t).copied() == edge_cid)
         };
         if occ.blocked_pred(ps, q, skip, is_ex) || occ.blocked_pred(q, pr, skip, is_ex) { continue }
-        let t1 = {
-            let mid = mul(add(e.a, e.b), 0.5);
-            let cen = {
-                let [p0, p1, p2] = mesh.tri(e.t1);
-                mul(add(add(p0, p1), p2), 1.0 / 3.0)
-            };
-            let d = sub(cen, mid);
-            let proj = sub(d, mul(e.dir, dot(d, e.dir)));
-            let ln = norm(proj);
-            if ln > 1e-9 { mul(proj, 1.0 / ln) } else { unit(cross(e.n1, e.dir)) }
-        };
-        let t2 = cross(e.dir, t1);
-        let ang = |v: V3| -> f64 {
-            let proj = sub(v, mul(e.dir, dot(v, e.dir)));
-            let a = dot(proj, t2).atan2(dot(proj, t1));
-            if a < 0.0 { a + 2.0 * std::f64::consts::PI } else { a }
-        };
+        let (t1, t2) = edge_frame(mesh, e);
+        let phi_s = clamp_grazing_phi(e, edge_angle(sub(ps, q), e.dir, t1, t2));
+        let phi_r = clamp_grazing_phi(e, edge_angle(sub(pr, q), e.dir, t1, t2));
         let sin2_of = |from: V3| -> f64 {
             let d = sub(from, q);
             let ln = norm(d).max(1e-12);
@@ -510,7 +598,7 @@ pub fn diffraction_paths_patch_self(
         let sin2_beta0 = sin2_of(ps).max(sin2_of(pr));
         out.push(DiffPath {
             edge: i, point: q, s, r, length: s + r, excess,
-            wedge_n: e.wedge_n, phi_s: ang(sub(ps, q)), phi_r: ang(sub(pr, q)),
+            wedge_n: e.wedge_n, phi_s, phi_r,
             sin2_beta0,
         });
     }
@@ -574,33 +662,10 @@ pub fn diffraction_paths_self(
                 || (edge_cid.is_some() && comp.get(t).copied() == edge_cid)
         };
         if occ.blocked_pred(ps, q, skip, is_ex) || occ.blocked_pred(q, pr, skip, is_ex) { continue }
-        // 垂直边平面内的方位角参考 `t1` = **指向材料一侧**的几何方向。
-        //
-        // ⚠️ `[实测 bug 2026-12-12]` 原来用 `t1 = unit(cross(n1, dir))`——它**随三角形绕序翻转**。
-        // 薄屏是双面的，物理结果必须与绕序无关；实测翻转绕序后 `|U|` 从 0.3196 变 0.2486（**2.2 dB**）。
-        // 改用「棱中点 → 相邻三角形质心」在垂直于 `dir` 平面内的投影：
-        // 质心与绕序无关 ⇒ 参考方向只由**几何**决定。
-        let t1 = {
-            let mid = mul(add(e.a, e.b), 0.5);
-            let cen = {
-                let [p0, p1, p2] = mesh.tri(e.t1);
-                mul(add(add(p0, p1), p2), 1.0 / 3.0)
-            };
-            let d = sub(cen, mid);
-            let proj = sub(d, mul(e.dir, dot(d, e.dir)));
-            let ln = norm(proj);
-            if ln > 1e-9 {
-                mul(proj, 1.0 / ln)
-            } else {
-                unit(cross(e.n1, e.dir)) // 退化（质心落在棱上）时退回旧定义
-            }
-        };
-        let t2 = cross(e.dir, t1);
-        let ang = |v: V3| -> f64 {
-            let proj = sub(v, mul(e.dir, dot(v, e.dir)));
-            let a = dot(proj, t2).atan2(dot(proj, t1));
-            if a < 0.0 { a + 2.0 * std::f64::consts::PI } else { a }
-        };
+        // 统一调用 `edge_frame`（`t2` 强制朝向面 0 外法向 `e.n1`，对顶点索引重排完全不变）。
+        let (t1, t2) = edge_frame(mesh, e);
+        let phi_s = clamp_grazing_phi(e, edge_angle(sub(ps, q), e.dir, t1, t2));
+        let phi_r = clamp_grazing_phi(e, edge_angle(sub(pr, q), e.dir, t1, t2));
         // `sin²β₀`：与棱方向的夹角余量（两侧取较大者，避免虚增能量）
         let sin2_of = |from: V3| -> f64 {
             let d = sub(from, q);
@@ -611,7 +676,7 @@ pub fn diffraction_paths_self(
         let sin2_beta0 = sin2_of(ps).max(sin2_of(pr));
         out.push(DiffPath {
             edge: i, point: q, s, r, length: s + r, excess,
-            wedge_n: e.wedge_n, phi_s: ang(sub(ps, q)), phi_r: ang(sub(pr, q)),
+            wedge_n: e.wedge_n, phi_s, phi_r,
             sin2_beta0,
         });
     }
@@ -682,10 +747,8 @@ mod general_rules_tests {
                 "组内部的公共边不算边界，不应误杀");
     }
 
-    /// **规则 2**：物体不得遮住自己的棱（连通体排除），但**仍要遮住别人**。
-    ///
-    /// 前者若不做 ⇒ RS6 的顶棱全丢（箱体的另一半顶面三角挡住"棱→接收"）；
-    /// 后者若做过头（把连通体也放进阴影门）⇒ 箱子看上去"不挡"，整条路径被当成受照区丢掉。
+    /// **规则 2**：凸厚体阴影门必须挡住直达；深影区穿体伪单棱必须拒收，
+    /// 而源/收至少一侧合法贴面或高于顶面时，合法单棱（如后顶棱）必须保留。
     #[test]
     fn object_does_not_shadow_its_own_edge_but_still_blocks() {
         let (m, src, rcv) = box_on_floor();
@@ -696,13 +759,23 @@ mod general_rules_tests {
         let n_comp = comp.iter().collect::<std::collections::BTreeSet<_>>().len();
         println!("连通体 {n_comp} 个（应 2）");
         assert_eq!(n_comp, 2, "箱体六个面应连成一个连通体");
-        let paths = diffraction_paths_unified(&occ, &ed, src, rcv, 0.001, &[], true, &comp, &|_| true);
-        println!("统一口径路径 {} 条", paths.len());
-        for p in &paths { println!("   t={:7.3} ms L={:.3} q=({:.2},{:.2},{:.2})",
-                                   p.length / 343.0 * 1e3, p.length, p.point[0], p.point[1], p.point[2]); }
-        assert!(paths.iter().any(|p| (p.point[2] - 0.72).abs() < 1e-6),
-                "箱体顶棱必须给出路径（连通体排除生效）");
-        // 阴影门仍然工作：把箱子挪走前，直达必须判"被挡"
+        // 深影区（源/收均低于箱顶 z=0.72）：箱体所有单棱路径均穿体（落入材料扇区）或贴地 junction ⇒ 不得输出伪单棱
+        let paths_deep = diffraction_paths_unified(&occ, &ed, src, rcv, 0.001, &[], true, &comp, &|_| true);
+        let box_deep: Vec<_> = paths_deep.iter()
+            .filter(|p| p.point[0] >= 5.13 && p.point[0] <= 5.87 && p.point[1] >= 0.90 && p.point[1] <= 5.07)
+            .collect();
+        println!("深影区统一口径路径 {} 条（箱体伪单棱 {} 条）", paths_deep.len(), box_deep.len());
+        assert!(box_deep.is_empty(), "深影区厚体单棱穿体伪路径必须被拒收，实际 {} 条", box_deep.len());
+        // 源位于顶面贴面高度 z=0.72（合法贴面）、收仍在箱后阴影区 z=0.006：
+        // 后顶棱 x=5.86 合法且不被顶面另一半三角误挡；前顶棱 x=5.14 穿体仍须拒收。
+        let src_graze = [2.487, 2.985, 0.72];
+        let paths_graze = diffraction_paths_unified(&occ, &ed, src_graze, rcv, 0.001, &[], true, &comp, &|_| true);
+        println!("贴顶单棱路径 {} 条", paths_graze.len());
+        assert!(paths_graze.iter().any(|p| (p.point[0] - 5.86).abs() < 1e-6 && (p.point[2] - 0.72).abs() < 1e-6),
+                "合法贴顶的后顶棱单棱路径必须保留");
+        assert!(!paths_graze.iter().any(|p| (p.point[0] - 5.14).abs() < 1e-6 && (p.point[2] - 0.72).abs() < 1e-6),
+                "穿体的前顶棱单棱路径必须拒收");
+        // 阴影门仍然工作：箱子必须挡住直达
         let d = [rcv[0] - src[0], rcv[1] - src[1], rcv[2] - src[2]];
         let n = (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt();
         assert!(occ.blocked_ray(src, [d[0] / n, d[1] / n, d[2] / n], 1e-9, n - 1e-3, None),
@@ -800,72 +873,302 @@ mod junction_tests {
     }
 }
 
-/// **统一的一阶衍射路径搜索**（一场景无关的两集分离）。
+const WEDGE_PHI_TOL: f64 = 1e-5;
+const GRAZE_NUDGE_TOL: f64 = 1e-4;
+const GRAZE_NUDGE_DIST: f64 = 1e-5;
+
+/// 将非边界楔形棱的极角规范到自由扇区 `[0, wedge_n * π]`；
+/// 若方向严格落入材料内部 `(wedge_n * π + tol, 2π - tol)` 则返回 `None`。
+/// 薄板边界棱（`e.boundary == true`, `n = 2`）自由空间为整个 `[0, 2π]`，原样保留。
+fn sanitize_wedge_phi(e: &Edge, phi: f64) -> Option<f64> {
+    if e.boundary {
+        return Some(phi);
+    }
+    let tau = 2.0 * std::f64::consts::PI;
+    let max_phi = e.wedge_n * std::f64::consts::PI;
+    if phi >= tau - WEDGE_PHI_TOL {
+        Some(0.0)
+    } else if phi <= max_phi {
+        Some(phi)
+    } else if phi <= max_phi + WEDGE_PHI_TOL {
+        Some(max_phi)
+    } else {
+        None
+    }
+}
+
+/// 仅对贴面数值回绕做夹紧（`2π - ε → 0`, `nπ + ε → nπ`），不拒收路径。
+fn clamp_grazing_phi(e: &Edge, phi: f64) -> f64 {
+    if e.boundary {
+        return phi;
+    }
+    let tau = 2.0 * std::f64::consts::PI;
+    let max_phi = e.wedge_n * std::f64::consts::PI;
+    if phi >= tau - WEDGE_PHI_TOL {
+        0.0
+    } else if phi > max_phi && phi <= max_phi + WEDGE_PHI_TOL {
+        max_phi
+    } else {
+        phi
+    }
+}
+
+/// 若射线在非边界棱上合法贴面（`φ ≈ 0` 或 `φ ≈ nπ`），返回该贴面的外法向。
+fn grazing_normal(e: &Edge, phi: f64) -> Option<V3> {
+    if e.boundary {
+        return None;
+    }
+    let max_phi = e.wedge_n * std::f64::consts::PI;
+    if phi <= GRAZE_NUDGE_TOL {
+        Some(e.n1)
+    } else if (max_phi - phi).abs() <= GRAZE_NUDGE_TOL {
+        Some(e.n2)
+    } else {
+        None
+    }
+}
+
+/// 带合法贴面微偏的线段遮挡判定：
+/// 贴面射线沿面外法向微移 `1e-5 m` 以避开共面邻接三角边界的数值伪命中，
+/// 同时完整保留对非凸体突出部与其它遮挡物的真实遮挡检测。
+fn segment_blocked_for_edge<F: Fn(usize) -> bool>(
+    occ: &crate::geom::bvh::Occluder<'_>,
+    e: &Edge,
+    p: V3,
+    q: V3,
+    phi: f64,
+    skip: Option<(usize, usize)>,
+    is_ex: F,
+) -> bool {
+    if let Some(n_graze) = grazing_normal(e, phi) {
+        let len = norm(sub(q, p));
+        let eps = GRAZE_NUDGE_DIST.min(0.01 * len);
+        let off = mul(n_graze, eps);
+        occ.blocked_pred(add(p, off), add(q, off), skip, is_ex)
+    } else {
+        occ.blocked_pred(p, q, skip, is_ex)
+    }
+}
+
+fn middle_segment_blocked<F: Fn(usize) -> bool>(
+    occ: &crate::geom::bvh::Occluder<'_>,
+    e1: &Edge,
+    phi_r1: f64,
+    e2: &Edge,
+    phi_s2: f64,
+    q1: V3,
+    q2: V3,
+    is_ex: F,
+) -> bool {
+    let n_graze = match (grazing_normal(e1, phi_r1), grazing_normal(e2, phi_s2)) {
+        (Some(n1), Some(n2)) => {
+            let s = add(n1, n2);
+            if norm(s) > 1e-9 { Some(unit(s)) } else { Some(n1) }
+        }
+        (Some(n1), None) => Some(n1),
+        (None, Some(n2)) => Some(n2),
+        (None, None) => None,
+    };
+    if let Some(n_g) = n_graze {
+        let len = norm(sub(q2, q1));
+        let eps = GRAZE_NUDGE_DIST.min(0.01 * len);
+        let off = mul(n_g, eps);
+        occ.blocked_pred(add(q1, off), add(q2, off), None, is_ex)
+    } else {
+        occ.blocked_pred(q1, q2, None, is_ex)
+    }
+}
+
+fn fermat_pair(e1: &Edge, e2: &Edge, ps: V3, pr: V3) -> (V3, V3) {
+    // 平行棱闭式展开解（对薄厚体、极近平行棱无迭代慢收敛问题，且严格满足源-收互易）
+    if norm(cross(e1.dir, e2.dir)) < 1e-9 {
+        let d = e1.dir;
+        let perp_len = |v: V3| -> f64 { norm(sub(v, mul(d, dot(v, d)))) };
+        let a_perp = perp_len(sub(ps, e1.a));
+        let d0_perp = perp_len(sub(e2.a, e1.a));
+        let b_perp = perp_len(sub(pr, e2.a));
+        let w = a_perp + d0_perp + b_perp;
+        if w > 1e-12 {
+            let p = dot(sub(ps, e1.a), d);
+            let r = dot(sub(pr, e1.a), d);
+            let t1_star = p + (r - p) * (a_perp / w);
+            let t2_star = p + (r - p) * ((a_perp + d0_perp) / w);
+            let s2_a = dot(sub(e2.a, e1.a), d);
+            let s2_b = dot(sub(e2.b, e1.a), d);
+            let (s2_lo, s2_hi) = (s2_a.min(s2_b), s2_a.max(s2_b));
+            let t1 = t1_star.clamp(0.0, e1.length);
+            let t2 = t2_star.clamp(s2_lo, s2_hi);
+            let mut q1 = add(e1.a, mul(d, t1));
+            let mut q2 = add(e2.a, mul(d, t2 - s2_a));
+            if (t1 - t1_star).abs() > 1e-12 || (t2 - t2_star).abs() > 1e-12 {
+                // 若某一端触发端点夹紧，用两步单棱闭式解精修另一端
+                for _ in 0..8 {
+                    let p1 = q1;
+                    let p2 = q2;
+                    q2 = fermat_point(e2, q1, pr);
+                    q1 = fermat_point(e1, ps, q2);
+                    if norm(sub(q1, p1)) < 1e-12 && norm(sub(q2, p2)) < 1e-12 {
+                        break;
+                    }
+                }
+            }
+            return (q1, q2);
+        }
+    }
+    // 一般非平行棱：交替闭式 Fermat 迭代（收敛至 < 1e-11 m）
+    let mut q2 = fermat_point(e2, ps, pr);
+    let mut q1 = fermat_point(e1, ps, q2);
+    for _ in 0..64 {
+        let prev1 = q1;
+        let prev2 = q2;
+        q2 = fermat_point(e2, q1, pr);
+        q1 = fermat_point(e1, ps, q2);
+        if norm(sub(q1, prev1)) < 1e-11 && norm(sub(q2, prev2)) < 1e-11 {
+            break;
+        }
+    }
+    (q1, q2)
+}
+
+fn seg_seg_dist_sq(p1: V3, q1: V3, p2: V3, q2: V3) -> f64 {
+    let d1 = sub(q1, p1);
+    let d2 = sub(q2, p2);
+    let r = sub(p1, p2);
+    let a = dot(d1, d1);
+    let e = dot(d2, d2);
+    let f = dot(d2, r);
+    let (s, t) = if a <= 1e-18 && e <= 1e-18 {
+        (0.0, 0.0)
+    } else if a <= 1e-18 {
+        (0.0, (f / e).clamp(0.0, 1.0))
+    } else {
+        let c = dot(d1, r);
+        if e <= 1e-18 {
+            ((-c / a).clamp(0.0, 1.0), 0.0)
+        } else {
+            let b = dot(d1, d2);
+            let denom = a * e - b * b;
+            let mut s = if denom != 0.0 {
+                ((b * f - c * e) / denom).clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+            let tnom = b * s + f;
+            let t = if tnom < 0.0 {
+                s = (-c / a).clamp(0.0, 1.0);
+                0.0
+            } else if tnom > e {
+                s = ((b - c) / a).clamp(0.0, 1.0);
+                1.0
+            } else {
+                tnom / e
+            };
+            (s, t)
+        }
+    };
+    let c1 = add(p1, mul(d1, s));
+    let c2 = add(p2, mul(d2, t));
+    let diff = sub(c1, c2);
+    dot(diff, diff)
+}
+
+/// **统一的一阶衍射路径搜索**（物理合法性与贴面/穿体边界统一口径）。
 ///
-/// # 两个排除集，各管一件事（这是本项目踩过两次的坑）
-///
-/// | 用途 | 排除集 | 为什么 |
-/// |---|---|---|
-/// | **阴影门**（"受照区不算衍射"）| `exclude_refl`（镜像链用到的反射面）| 镜像点位于反射面另一侧，不排除就整条被判"被挡" |
-/// | **衍射段可见性** | `exclude_refl` ∪ **棱所属连通体** | 物体不能遮住自己的棱（箱体的另一半顶面三角会挡住"棱→接收"）|
-///
-/// ⛔ **绝不能把连通体也放进阴影门**：那样箱子看上去"不挡"，`require_shadow` 的判据就反过来，
-/// 整条路径被当成受照区丢掉（`EVAL06 §`/`RS6` 就是这么翻的车）。
-///
-/// `comp` 由 [`triangle_components`] 预先算好（一次，全网格）。
+/// - **阴影门**：只排除 `exclude_refl`（镜像链反射面），箱体等遮挡物仍挡住直达；
+/// - **材料扇区门**：非边界楔（`!e.boundary`）要求 `φ_s, φ_r ∈ [0, nπ]`，
+///   拒收穿入实体内部的伪单棱路径（交由双棱路径处理），同时保留 `φ ≈ 0 / nπ` 的合法贴面路径；
+/// - **薄板边界棱**（`e.boundary == true`, `n = 2`）：保留双面自由空间 `[0, 2π]` 与既有行为；
+/// - **局部坐标系**：复用 [`edge_frame`]（`t2` 对齐外法向 `e.n1`），对顶点索引与绕序重排不变。
 #[allow(clippy::too_many_arguments)]
 pub fn diffraction_paths_unified(
     occ: &crate::geom::bvh::Occluder<'_>, edges: &[Edge], ps: V3, pr: V3,
     min_excess: f64, exclude_refl: &[u32], require_shadow: bool, comp: &[u32],
     check: &dyn Fn(V3) -> bool,
 ) -> Vec<DiffPath> {
+    diffraction_paths_unified_max_len(
+        occ, edges, ps, pr, min_excess, f64::INFINITY, exclude_refl, require_shadow, comp, check,
+    )
+}
+
+/// Same as [`diffraction_paths_unified`], with an exact upper bound `max_len` (m) on total
+/// path length `s + r` (typically `duration_s * c`) so paths beyond the IR buffer are culled
+/// before junction/chain/BVH checks.
+#[allow(clippy::too_many_arguments)]
+pub fn diffraction_paths_unified_max_len(
+    occ: &crate::geom::bvh::Occluder<'_>, edges: &[Edge], ps: V3, pr: V3,
+    min_excess: f64, max_len: f64, exclude_refl: &[u32], require_shadow: bool, comp: &[u32],
+    check: &dyn Fn(V3) -> bool,
+) -> Vec<DiffPath> {
     let mesh = occ.mesh;
+    let _ = comp;
     let direct = norm(sub(pr, ps));
-    if require_shadow && !occ.blocked_excluding(ps, pr, None, exclude_refl) {
+    if direct > max_len {
         return Vec::new();
     }
+    // Only cast the direct-ray shadow check when `require_shadow` is actually needed.
+    let direct_blocked = if require_shadow {
+        occ.blocked_excluding(ps, pr, None, exclude_refl)
+    } else {
+        true
+    };
+    let ex_mask = if exclude_refl.len() > 24 {
+        let mut mask = vec![false; mesh.faces.len()];
+        for &t in exclude_refl {
+            if let Some(slot) = mask.get_mut(t as usize) { *slot = true; }
+        }
+        Some(mask)
+    } else {
+        None
+    };
+    let is_ex = |t: usize| -> bool {
+        if let Some(ref mask) = ex_mask {
+            mask.get(t).copied().unwrap_or(false)
+        } else {
+            exclude_refl.contains(&(t as u32))
+        }
+    };
     let mut out = Vec::new();
     for (i, e) in edges.iter().enumerate() {
         let q = fermat_point(e, ps, pr);
+        if require_shadow && !direct_blocked {
+            // Reflection-shadow / back-half-space gate for thin baffles (`e.boundary == true`):
+            // When `ps` and `pr` lie on opposite sides of the plate, no specular reflection can
+            // exist on the plate even if the direct ray passes beside its edge (e.g. BRAS RS2
+            // unblocked shadow configs). Allow edge diffraction on opposite-side boundary edges
+            // while keeping same-side (lit/reflection boundary) and closed-solid edges gated.
+            if !e.boundary {
+                continue;
+            }
+            let s_side = dot(sub(ps, q), e.n1);
+            let r_side = dot(sub(pr, q), e.n1);
+            if s_side * r_side >= -1e-9 {
+                continue;
+            }
+        }
         let s = norm(sub(ps, q));
         let r = norm(sub(q, pr));
         if s < 1e-9 || r < 1e-9 { continue }
+        let path_len = s + r;
+        if path_len > max_len { continue }
         // ⛔ **三角不等式**：任何路径的总长度不可能短于源-收直线距离。
-        //    `[实测 2026-12-14]` 放进"反射链 + 衍射"后，出现 L=5.8836 m 的路径（直达 6.027 m）——
-        //    物理上不可能，说明该链的展开点落在了不该落的位置（`p` 不在 `img→q` 之间这类退化）。
-        //    这是一条**与场景无关**的硬不变量，用 1 mm 容差兜住数值误差。
-        if s + r < direct - 1e-3 { continue }
-        let excess = s + r - direct;
+        if path_len < direct - 1e-3 { continue }
+        let excess = path_len - direct;
         if excess < min_excess { continue }
-        if is_junction_at(mesh, e, q, 1e-3) { continue }
-        // ⛔ **反射链可行性**（含"反射点必须严格在面内"）——漏掉这一步，退化反射会回来：
-        //    "把接收点镜像到薄屏自己的平面" ⇒ 反射点 == 衍射点 ⇒ 同一条路径算两遍、异相抵消
-        //    （实测 RS5：18.22 ms 从 −3.9 dB 掉到 −48 dB）。
+        // Run O(1) wedge-sector gate BEFORE expensive junction/chain/BVH checks (exact same result).
+        let (t1, t2) = edge_frame(mesh, e);
+        let raw_phi_s = edge_angle(sub(ps, q), e.dir, t1, t2);
+        let raw_phi_r = edge_angle(sub(pr, q), e.dir, t1, t2);
+        let Some(phi_s) = sanitize_wedge_phi(e, raw_phi_s) else { continue };
+        let Some(phi_r) = sanitize_wedge_phi(e, raw_phi_r) else { continue };
+        // ⛔ **反射链可行性**（含"反射点必须严格在面内"）
         if !check(q) { continue }
+        if is_junction_at(mesh, e, q, 1e-3) { continue }
         let skip = if e.boundary { Some((e.t1, e.t1)) } else { Some((e.t1, e.t2)) };
-        let mut vis_ex: Vec<u32> = exclude_refl.to_vec();
-        if e.t1 < comp.len() {
-            vis_ex.extend_from_slice(&component_tris(comp, comp[e.t1]));
-        } else {
-            vis_ex.push(e.t1 as u32);
+        if segment_blocked_for_edge(occ, e, ps, q, phi_s, skip, is_ex)
+            || segment_blocked_for_edge(occ, e, pr, q, phi_r, skip, is_ex)
+        {
+            continue
         }
-        if occ.blocked_excluding(ps, q, skip, &vis_ex) || occ.blocked_excluding(q, pr, skip, &vis_ex) { continue }
-        // 楔形方位角参考（与 `diffraction_paths_self` 同口径，见那里的注释）
-        let t1 = {
-            let mid = mul(add(e.a, e.b), 0.5);
-            let [p0, p1, p2] = mesh.tri(e.t1);
-            let cen = mul(add(add(p0, p1), p2), 1.0 / 3.0);
-            let d = sub(cen, mid);
-            let proj = sub(d, mul(e.dir, dot(d, e.dir)));
-            let ln = norm(proj);
-            if ln > 1e-9 { mul(proj, 1.0 / ln) } else { unit(cross(e.n1, e.dir)) }
-        };
-        let t2 = cross(e.dir, t1);
-        let ang = |v: V3| -> f64 {
-            let proj = sub(v, mul(e.dir, dot(v, e.dir)));
-            let a = dot(proj, t2).atan2(dot(proj, t1));
-            if a < 0.0 { a + 2.0 * std::f64::consts::PI } else { a }
-        };
         let sin2_of = |from: V3| -> f64 {
             let d = sub(from, q);
             let ln = norm(d).max(1e-12);
@@ -873,8 +1176,8 @@ pub fn diffraction_paths_unified(
             (1.0 - c * c).clamp(0.0, 1.0)
         };
         out.push(DiffPath {
-            edge: i, point: q, s, r, length: s + r, excess,
-            wedge_n: e.wedge_n, phi_s: ang(sub(ps, q)), phi_r: ang(sub(pr, q)),
+            edge: i, point: q, s, r, length: path_len, excess,
+            wedge_n: e.wedge_n, phi_s, phi_r,
             sin2_beta0: sin2_of(ps).max(sin2_of(pr)),
         });
     }
@@ -882,14 +1185,12 @@ pub fn diffraction_paths_unified(
     out
 }
 
-/// 棱的**平面内方位参考**（`t1` 指向材料侧、`t2 = dir × t1`），以及把方向投影后取极角。
+/// 棱的**平面内方位参考**（`t1` 沿面 0、`t2` 指向面 0 外法向 `e.n1` 所在的自由空间侧）。
 ///
-/// `[为什么必须统一]` UTD 的 `term()` 里同时用 `φ−φ'` 与 `φ+φ'`，**对整体平移不为零**
-/// ⇒ 两条棱的 `φ=0` 参考必须各自取"面 0"，不能随便挑一个坐标轴。
-///
-/// `[口径来源]` 与 `diffraction_paths_self` 内联的那段**逐位一致**：
-/// `t1` = 「棱中点 → 相邻三角形(t1)质心」在垂直于棱平面内的投影（与绕序无关）。
-/// 双重衍射必须复用同一函数，否则单棱对、双棱错（`EVAL13 §4.2` 就是这个坑）。
+/// `[顶点序不变性]` 旧版直接取 `t2 = cross(e.dir, t1)`，因 `extract_edges` 按顶点索引 `p < q`
+/// 定 `e.dir`，顶点重排会使 `e.dir` 反向，导致 `n ≠ 2` 的凸楔自由扇区翻入材料内部。
+/// 强制检查 `dot(t2, e.n1) >= 0` 后，自由空间恒为 `φ ∈ [0, nπ]`，对顶点索引重排完全不变；
+/// 若相邻两面 `t1/t2` 互换，则 `φ ↦ nπ − φ`，UTD 系数仍严格不变。
 pub fn edge_frame(mesh: &MeshData, e: &Edge) -> (V3, V3) {
     let mid = mul(add(e.a, e.b), 0.5);
     let cen = {
@@ -900,7 +1201,10 @@ pub fn edge_frame(mesh: &MeshData, e: &Edge) -> (V3, V3) {
     let proj = sub(d, mul(e.dir, dot(d, e.dir)));
     let ln = norm(proj);
     let t1 = if ln > 1e-9 { mul(proj, 1.0 / ln) } else { unit(cross(e.n1, e.dir)) };
-    let t2 = cross(e.dir, t1);
+    let mut t2 = unit(cross(e.dir, t1));
+    if dot(t2, e.n1) < 0.0 {
+        t2 = mul(t2, -1.0);
+    }
     (t1, t2)
 }
 
@@ -914,8 +1218,9 @@ pub fn edge_angle(v: V3, e_dir: V3, t1: V3, t2: V3) -> f64 {
 /// 双重衍射用的逐棱角度：`(φ_in, φ_out)`，**与单棱路径同一参考**。
 pub fn double_angles(mesh: &MeshData, e: &Edge, from: V3, to: V3) -> (f64, f64) {
     let (t1, t2) = edge_frame(mesh, e);
-    (edge_angle(sub(from, e_mid(e)), e.dir, t1, t2),
-     edge_angle(sub(to, e_mid(e)), e.dir, t1, t2))
+    let a = edge_angle(sub(from, e_mid(e)), e.dir, t1, t2);
+    let b = edge_angle(sub(to, e_mid(e)), e.dir, t1, t2);
+    (clamp_grazing_phi(e, a), clamp_grazing_phi(e, b))
 }
 
 fn e_mid(e: &Edge) -> V3 { mul(add(e.a, e.b), 0.5) }
@@ -935,53 +1240,52 @@ pub fn degenerate_along_face(mesh: &MeshData, e: &Edge, q: V3, other: V3) -> boo
 
 /// **二次衍射（棱 → 棱）**：`源 → q1(棱 e1) → q2(棱 e2) → 收`。
 ///
-/// # 为什么需要（`EVAL12 §6`）
-///
-/// 一阶衍射只绕**一条**棱。穿过**开口**（缝隙、门洞、走廊拐角）需要绕**两条**棱：
-/// 进缝一次、出缝一次。实测 BRAS RS6 的三条到达（19.09 / 19.39 / 19.68 ms = 6.55–6.75 m）
-/// 用全部 1428 条棱做一阶衍射**一条都算不出来**（落在 6.30–6.90 的是 0 条），
-/// 但"缝棱→缝棱"的组合**正好**给出 6.40–6.85 m。
-///
-/// ⇒ 这不是新物理：UTD 本来可以级联，只是此前只实现了一阶。
-///
-/// # 算法（标准做法：交替求 Fermat 驻定点，两轮足够）
-/// ```text
-/// q2 ← fermat(e2, ps, pr)          // 先忽略 e1
-/// 重复 2 次： q1 ← fermat(e1, ps, q2);  q2 ← fermat(e2, q1, pr)
-/// ```
-///
-/// # 剪枝（必须，否则 O(E²) 爆炸）
-/// `max_pair_dist`：两棱的最近点距超过它就不考虑（腔体/门洞的尺度量级）。
-/// 这不是拟合参数——它只影响性能与"哪些组合值得算"，`0` 表示关闭整个功能。
+/// # 几何与边界规则
+/// - **有序棱对**：遍历全部 `i != j`（跳过自对 `(i, i)`，同时覆盖 `(i, j)` 与 `(j, i)`，满足互易性）；
+/// - **合法贴面与穿体边界**：对非边界楔校验两棱四个方向均落在自由扇区 `[0, nπ]`（保留 `φ ≈ 0 / nπ`
+///   的共享面合法贴面路径，如厚体前顶棱→顶面→后顶棱，同时拒收任何穿体或逆序伪路径）；
+/// - **三段真实遮挡**：不盲目排除连通体，贴面段沿外法向微偏 `1e-5 m` 检查，确保非凸障碍物能正确遮挡。
 #[allow(clippy::too_many_arguments)]
 pub fn diffraction_paths_double(
     occ: &crate::geom::bvh::Occluder<'_>, edges: &[Edge], ps: V3, pr: V3,
     min_excess: f64, max_pair_dist: f64, exclude: &[u32], comp: &[u32],
 ) -> Vec<(usize, usize, V3, V3, f64)> {
     let mesh = occ.mesh;
+    let _ = comp;
     if max_pair_dist <= 0.0 { return Vec::new() }
     let direct = norm(sub(pr, ps));
+    let max_d2 = max_pair_dist * max_pair_dist;
+    let mut ex_mask = vec![false; mesh.faces.len()];
+    for &t in exclude {
+        if let Some(slot) = ex_mask.get_mut(t as usize) { *slot = true; }
+    }
+    let is_ex = |t: usize| ex_mask.get(t).copied().unwrap_or(false);
+    let frames: Vec<(V3, V3)> = edges.iter().map(|e| edge_frame(mesh, e)).collect();
+    let aabbs: Vec<(V3, V3)> = edges.iter().map(|e| {
+        (
+            [e.a[0].min(e.b[0]), e.a[1].min(e.b[1]), e.a[2].min(e.b[2])],
+            [e.a[0].max(e.b[0]), e.a[1].max(e.b[1]), e.a[2].max(e.b[2])],
+        )
+    }).collect();
     let mut out = Vec::new();
-    // 预筛：两棱 AABB 最近距离 ≤ max_pair_dist
     let n = edges.len();
     for i in 0..n {
         let e1 = &edges[i];
-        let (a1, b1) = (e1.a, e1.b);
-        for j in i..n {
+        let (lo1, hi1) = aabbs[i];
+        let (t1_1, t2_1) = frames[i];
+        for j in 0..n {
+            if i == j { continue }
             let e2 = &edges[j];
-            // 粗距离（四对角取最小，足够做剪枝）
-            let dmin = [
-                norm(sub(a1, e2.a)), norm(sub(a1, e2.b)),
-                norm(sub(b1, e2.a)), norm(sub(b1, e2.b)),
-            ].into_iter().fold(f64::INFINITY, f64::min);
-            if dmin > max_pair_dist { continue }
-            // 交替求 Fermat
-            let mut q2 = fermat_point(e2, ps, pr);
-            let mut q1 = fermat_point(e1, ps, q2);
-            for _ in 0..2 {
-                q2 = fermat_point(e2, q1, pr);
-                q1 = fermat_point(e1, ps, q2);
+            let (lo2, hi2) = aabbs[j];
+            // AABB 下界剪枝 + 精确三维线段距校验
+            let mut gap2 = 0.0;
+            for k in 0..3 {
+                let g = (lo1[k] - hi2[k]).max(lo2[k] - hi1[k]).max(0.0);
+                gap2 += g * g;
             }
+            if gap2 > max_d2 { continue }
+            if seg_seg_dist_sq(e1.a, e1.b, e2.a, e2.b) > max_d2 { continue }
+            let (q1, q2) = fermat_pair(e1, e2, ps, pr);
             let l1 = norm(sub(q1, ps));
             let l2 = norm(sub(q2, q1));
             let l3 = norm(sub(pr, q2));
@@ -989,29 +1293,29 @@ pub fn diffraction_paths_double(
             let total_len = l1 + l2 + l3;
             if total_len - direct < min_excess { continue }
             if total_len < direct - 1e-3 { continue }              // 三角不等式
-            if is_junction_at(mesh, e1, q1, 1e-3) || is_junction_at(mesh, e2, q2, 1e-3) { continue }
-            // ⛔ **级联 UTD 的退化条件**（`EVAL13 §7`，实测确认）：
-            // 若"棱1 → 棱2"的方向**落在棱1的某个面平面内**（缝的两片共面、厚屏的两条顶棱由顶面相连，
-            // 都是这种情形），则单棱 UTD 在该方向的两项**精确抵消**（`|D| ≈ 1e-17`），
-            // 级联乘积恒为 0。**不是归一化问题，无法靠系数修**——需要 uniform double coefficient
-            // （双 Fresnel 积分，见 IEEE TAP 1991 doi:10.1109/8.64428 / TAP 2005 doi:10.1109/tap.2004.841289）。
-            // 这类对直接跳过并计数，避免"加了 725 条路径却全是零"这种假象。
-            let deg1 = degenerate_along_face(mesh, e1, q1, q2);
-            let deg2 = degenerate_along_face(mesh, e2, q2, q1);
-            if deg1 || deg2 {
+            // 剔除与棱共线的退化射线（垂直棱分量近似为零，方位角无定义）
+            let has_perp = |v: V3, dir: V3| -> bool {
+                let p = sub(v, mul(dir, dot(v, dir)));
+                norm(p) > 1e-9
+            };
+            if !has_perp(sub(ps, q1), e1.dir) || !has_perp(sub(q2, q1), e1.dir)
+                || !has_perp(sub(q1, q2), e2.dir) || !has_perp(sub(pr, q2), e2.dir)
+            {
                 continue
             }
-            // 三段可见性（各段排除所属连通体）
-            let vis = |e: &Edge| -> Vec<u32> {
-                let mut v = exclude.to_vec();
-                if let Some(&cid) = comp.get(e.t1) { v.extend_from_slice(&component_tris(comp, cid)) }
-                v
-            };
-            let v1 = vis(e1);
-            let v2 = vis(e2);
-            if occ.blocked_excluding(ps, q1, None, &v1) { continue }
-            if occ.blocked_excluding(q1, q2, None, &v2) { continue }
-            if occ.blocked_excluding(pr, q2, None, &v2) { continue }
+            if is_junction_at(mesh, e1, q1, 1e-3) || is_junction_at(mesh, e2, q2, 1e-3) { continue }
+            // 两棱四个方向均须落在自由扇区 `[0, nπ]`（保留合法共享面贴面，拦截穿体与逆序伪路径）
+            let (t1_2, t2_2) = frames[j];
+            let Some(phi_s1) = sanitize_wedge_phi(e1, edge_angle(sub(ps, q1), e1.dir, t1_1, t2_1)) else { continue };
+            let Some(phi_r1) = sanitize_wedge_phi(e1, edge_angle(sub(q2, q1), e1.dir, t1_1, t2_1)) else { continue };
+            let Some(phi_s2) = sanitize_wedge_phi(e2, edge_angle(sub(q1, q2), e2.dir, t1_2, t2_2)) else { continue };
+            let Some(phi_r2) = sanitize_wedge_phi(e2, edge_angle(sub(pr, q2), e2.dir, t1_2, t2_2)) else { continue };
+            // 三段可见性（贴面段沿外法向微偏以通过共享面，同时检测非凸遮挡与其它物体）
+            let skip1 = if e1.boundary { Some((e1.t1, e1.t1)) } else { Some((e1.t1, e1.t2)) };
+            let skip2 = if e2.boundary { Some((e2.t1, e2.t1)) } else { Some((e2.t1, e2.t2)) };
+            if segment_blocked_for_edge(occ, e1, ps, q1, phi_s1, skip1, is_ex) { continue }
+            if middle_segment_blocked(occ, e1, phi_r1, e2, phi_s2, q1, q2, is_ex) { continue }
+            if segment_blocked_for_edge(occ, e2, pr, q2, phi_r2, skip2, is_ex) { continue }
             out.push((i, j, q1, q2, total_len));
         }
     }
@@ -1147,15 +1451,507 @@ pub fn fermat_point_public(e: &Edge, ps: V3, pr: V3) -> V3 { fermat_point(e, ps,
 pub fn junction_bruteforce(e: &Edge, mesh: &MeshData, q: V3, tol: f64) -> Option<usize> {
     let skip = if e.boundary { (e.t1, e.t1) } else { (e.t1, e.t2) };
     let own = own_planes(mesh, e);
-    point_on_other_face(mesh, q, tol, skip, &own)
+    let verts = own_vertices(mesh, e);
+    point_on_other_face(mesh, q, tol, skip, &own, &verts)
 }
 
 /// 走候选表的 junction 判定。
 pub fn junction_with_candidates(e: &Edge, mesh: &MeshData, q: V3, tol: f64) -> Option<usize> {
     let skip = if e.boundary { (e.t1, e.t1) } else { (e.t1, e.t2) };
     let own = own_planes(mesh, e);
+    let verts = own_vertices(mesh, e);
     match &e.junction_cand {
-        Some(c) => point_on_other_face_cand(mesh, q, tol, skip, &own, c),
-        None => point_on_other_face(mesh, q, tol, skip, &own),
+        Some(c) => point_on_other_face_cand(mesh, q, tol, skip, &own, &verts, c),
+        None => point_on_other_face(mesh, q, tol, skip, &own, &verts),
+    }
+}
+
+#[cfg(all(test, feature = "render"))]
+mod wedge_and_double_regression_tests {
+    use super::*;
+    use crate::geom::bvh::Occluder;
+    use crate::render::diffraction::WedgeGeom;
+
+    fn append_box(m: &mut MeshData, lo: V3, hi: V3, patch: u32, mat: &str) {
+        let base = m.verts.len() as u32;
+        let v = [
+            [lo[0], lo[1], lo[2]], [hi[0], lo[1], lo[2]], [hi[0], hi[1], lo[2]], [lo[0], hi[1], lo[2]],
+            [lo[0], lo[1], hi[2]], [hi[0], lo[1], hi[2]], [hi[0], hi[1], hi[2]], [lo[0], hi[1], hi[2]],
+        ];
+        m.verts.extend_from_slice(&v);
+        let f = [
+            [4u32, 5, 6], [4, 6, 7], [0, 3, 2], [0, 2, 1], [1, 2, 6], [1, 6, 5],
+            [0, 4, 7], [0, 7, 3], [0, 1, 5], [0, 5, 4], [3, 7, 6], [3, 6, 2],
+        ];
+        for t in f {
+            m.faces.push([t[0] + base, t[1] + base, t[2] + base]);
+            m.mats.push(mat.into());
+            m.patches.push(patch);
+        }
+    }
+
+    fn rs6_box_with_floor(floor_lo: [f64; 2], floor_hi: [f64; 2]) -> MeshData {
+        let mut m = MeshData::default();
+        m.verts.extend_from_slice(&[
+            [floor_lo[0], floor_lo[1], 0.0],
+            [floor_hi[0], floor_lo[1], 0.0],
+            [floor_hi[0], floor_hi[1], 0.0],
+            [floor_lo[0], floor_hi[1], 0.0],
+        ]);
+        m.faces.push([0, 1, 2]);
+        m.faces.push([0, 2, 3]);
+        m.mats.push("f".into());
+        m.mats.push("f".into());
+        m.patches.push(0);
+        m.patches.push(0);
+        append_box(&mut m, [5.14, 0.915, 0.0], [5.86, 5.055, 0.72], 1, "b");
+        m
+    }
+
+    fn permute_mesh(m: &MeshData, vert_perm: &[usize], reverse_faces: bool, flip_winding: bool) -> MeshData {
+        let n = m.verts.len();
+        assert_eq!(vert_perm.len(), n);
+        let mut inv = vec![0u32; n];
+        let mut verts = Vec::with_capacity(n);
+        for (new_idx, &old_idx) in vert_perm.iter().enumerate() {
+            verts.push(m.verts[old_idx]);
+            inv[old_idx] = new_idx as u32;
+        }
+        let mut faces: Vec<[u32; 3]> = m.faces.iter().map(|f| {
+            let mapped = [inv[f[0] as usize], inv[f[1] as usize], inv[f[2] as usize]];
+            if flip_winding { [mapped[0], mapped[2], mapped[1]] } else { mapped }
+        }).collect();
+        let mut mats = m.mats.clone();
+        let mut patches = m.patches.clone();
+        if reverse_faces {
+            faces.reverse();
+            mats.reverse();
+            patches.reverse();
+        }
+        MeshData { verts, faces, mats, patches }
+    }
+
+    fn utd_mag_bands(p: &DiffPath) -> [f64; 6] {
+        const BANDS: [f64; 6] = [125.0, 250.0, 500.0, 1000.0, 2000.0, 4000.0];
+        let g = WedgeGeom {
+            n: p.wedge_n, s: p.s, r: p.r, phi_s: p.phi_s, phi_r: p.phi_r,
+            sin2_beta0: p.sin2_beta0, reflection_sign: 1.0,
+        };
+        std::array::from_fn(|b| {
+            let k = 2.0 * std::f64::consts::PI * BANDS[b] / 343.0;
+            let (re, im) = g.diffracted_over_free(k);
+            re.hypot(im)
+        })
+    }
+
+    /// 回归 1：凸楔局部坐标系对顶点索引重排、面序反转、三角绕序翻转及非对称地板偏移完全不变（< 0.01 dB）。
+    #[test]
+    fn convex_wedge_vertex_and_face_permutation_invariance() {
+        // 非对称大地板（质心偏离箱体很远），验证按连通体质心定向不会把箱体法向拉反
+        let base = rs6_box_with_floor([-30.0, -20.0], [10.0, 12.0]);
+        let n = base.verts.len();
+        let perms: Vec<(Vec<usize>, bool, bool)> = vec![
+            ((0..n).collect(), false, false),
+            ((0..n).rev().collect(), false, false),
+            ((0..n).map(|i| (i * 5 + 3) % n).collect(), true, false),
+            ((0..n).rev().collect(), true, true),
+        ];
+        // RS6 LS3 (z=0.80 > 0.72) -> MP1 (z=0.006 < 0.72)：直达被挡，后顶棱为合法单棱路径
+        let src = [2.487, 2.985, 0.80];
+        let rcv = [8.512, 2.985, 0.006];
+
+        let mut ref_bands: Option<[f64; 6]> = None;
+        let mut ref_self_bands: Option<[f64; 6]> = None;
+        for (perm, rev_f, flip_w) in perms {
+            let m = permute_mesh(&base, &perm, rev_f, flip_w);
+            let ed = extract_edges(&m, 20.0);
+            let box_edges: Vec<_> = ed.iter().filter(|e| !e.boundary).collect();
+            assert_eq!(box_edges.len(), 12, "重排后箱体仍应有 12 条非边界凸棱");
+            for e in &box_edges {
+                assert!(e.convex && (e.wedge_n - 1.5).abs() < 1e-9, "凸楔 n 必须恒为 1.5");
+                let (_t1, t2) = edge_frame(&m, e);
+                assert!(dot(t2, e.n1) > 1.0 - 1e-12, "edge_frame 的 t2 必须始终指向外法向 e.n1");
+            }
+            let occ = Occluder::new(&m);
+            let comp = triangle_components(&m);
+            let paths = diffraction_paths_unified(&occ, &ed, src, rcv, 0.001, &[], true, &comp, &|_| true);
+            let top: Vec<_> = paths.iter()
+                .filter(|p| (p.point[0] - 5.86).abs() < 1e-6 && (p.point[2] - 0.72).abs() < 1e-6)
+                .collect();
+            assert_eq!(top.len(), 1, "合法后顶棱应恰好出现 1 条");
+            let p = top[0];
+            let max_phi = p.wedge_n * std::f64::consts::PI;
+            assert!(p.phi_s >= 0.0 && p.phi_s <= max_phi + 1e-9);
+            assert!(p.phi_r >= 0.0 && p.phi_r <= max_phi + 1e-9);
+            let bands = utd_mag_bands(p);
+            if let Some(rb) = ref_bands {
+                for b in 0..6 {
+                    let db = 20.0 * (bands[b] / rb[b]).log10();
+                    assert!(db.abs() < 0.01, "unified 重排后频带 {b} 偏差 {db:.6} dB >= 0.01 dB");
+                }
+            } else {
+                ref_bands = Some(bands);
+            }
+
+            // legacy `diffraction_paths_self` 同样须满足顶点重排不变性
+            let sp = diffraction_paths_checked(&occ, &ed, src, rcv, 0.001, &[], true, &|_| true);
+            let stop = sp.iter()
+                .find(|p| (p.point[0] - 5.86).abs() < 1e-6 && (p.point[2] - 0.72).abs() < 1e-6)
+                .expect("checked 应包含后顶棱");
+            let sb = utd_mag_bands(stop);
+            if let Some(rsb) = ref_self_bands {
+                for b in 0..6 {
+                    let db = 20.0 * (sb[b] / rsb[b]).log10();
+                    assert!(db.abs() < 0.01, "self 重排后频带 {b} 偏差 {db:.6} dB >= 0.01 dB");
+                }
+            } else {
+                ref_self_bands = Some(sb);
+            }
+        }
+    }
+
+    /// 回归 2：材料内部伪单棱拦截、合法贴面保留、亚毫米穿体拒收与非凸同连通体遮挡。
+    #[test]
+    fn material_interior_rejected_grazing_preserved_and_nonconvex_blocked() {
+        let m = rs6_box_with_floor([-4.0, -4.0], [15.0, 10.0]);
+        let occ = Occluder::new(&m);
+        let ed = extract_edges(&m, 20.0);
+        let comp = triangle_components(&m);
+        let rcv = [8.512, 2.985, 0.006];
+
+        // (a) 深影区：零箱体单棱，所有非边界路径角度均在 [0, nπ]
+        let p_deep = diffraction_paths_unified(&occ, &ed, [2.487, 2.985, 0.176], rcv, 0.001, &[], true, &comp, &|_| true);
+        for p in &p_deep {
+            let e = &ed[p.edge];
+            if !e.boundary {
+                assert!(p.phi_s <= e.wedge_n * std::f64::consts::PI + 1e-9);
+                assert!(p.phi_r <= e.wedge_n * std::f64::consts::PI + 1e-9);
+            }
+        }
+        assert!(p_deep.iter().all(|p| ed[p.edge].boundary), "深影区不得产出任何箱体单棱路径");
+
+        // (b) 精确贴顶 (z=0.72)：后顶棱合法保留且贴面角规范为 0 或 270°（不回绕到 360°）
+        let p_graze = diffraction_paths_unified(&occ, &ed, [2.487, 2.985, 0.72], rcv, 0.001, &[], true, &comp, &|_| true);
+        let back_top = p_graze.iter()
+            .find(|p| (p.point[0] - 5.86).abs() < 1e-6 && (p.point[2] - 0.72).abs() < 1e-6)
+            .expect("精确贴顶应保留后顶棱");
+        let max_phi = back_top.wedge_n * std::f64::consts::PI;
+        assert!(back_top.phi_s < 1e-5 || (max_phi - back_top.phi_s).abs() < 1e-5,
+                "贴顶角应规范到 0 或 nπ，实际 {:.6} rad", back_top.phi_s);
+        assert!(!p_graze.iter().any(|p| (p.point[0] - 5.14).abs() < 1e-6 && (p.point[2] - 0.72).abs() < 1e-6),
+                "前顶棱去向接收点穿体，必须拒收");
+
+        // (c) 低于顶面 1 mm (z=0.719)：穿体边界必须拒收后顶棱
+        let p_pen = diffraction_paths_unified(&occ, &ed, [2.487, 2.985, 0.719], rcv, 0.001, &[], true, &comp, &|_| true);
+        assert!(!p_pen.iter().any(|p| (p.point[0] - 5.86).abs() < 1e-6 && (p.point[2] - 0.72).abs() < 1e-6),
+                "低于顶面 1 mm 的穿体路径必须拒收");
+
+        // (d) 非凸单连通体：在箱体前部焊接凸起女儿墙 (x∈[5.14,5.30], z∈[0.72,1.50])
+        //     即使源在 z=0.80 使后顶棱局部角在 [0, 270°]，前部高墙仍须挡住后顶棱
+        let mut lmesh = rs6_box_with_floor([-4.0, -4.0], [15.0, 10.0]);
+        // 在顶面添加共享顶点的立墙（同连通体），直接跨立在 x=5.30 挡住 src(z=0.80)->后顶棱
+        let base = lmesh.verts.len() as u32;
+        lmesh.verts.extend_from_slice(&[
+            [5.30, 0.915, 0.72], [5.30, 5.055, 0.72], [5.30, 5.055, 1.50], [5.30, 0.915, 1.50],
+        ]);
+        lmesh.faces.push([base, base + 1, base + 2]);
+        lmesh.faces.push([base, base + 2, base + 3]);
+        lmesh.mats.extend(["b".into(), "b".into()]);
+        lmesh.patches.extend([1, 1]);
+        let occ_l = Occluder::new(&lmesh);
+        let ed_l = extract_edges(&lmesh, 20.0);
+        let comp_l = triangle_components(&lmesh);
+        let p_l = diffraction_paths_unified(&occ_l, &ed_l, [2.487, 2.985, 0.80], rcv, 0.001, &[], true, &comp_l, &|_| true);
+        assert!(!p_l.iter().any(|p| (p.point[0] - 5.86).abs() < 1e-6 && (p.point[2] - 0.72).abs() < 1e-6),
+                "顶面突起遮挡物必须挡住后顶棱单棱路径");
+    }
+
+    /// 回归 3：双棱顺序（禁自对、含正逆序）、共享面合法贴面、穿体拦截、顶点重排不变与互易性。
+    #[test]
+    fn double_diffraction_order_grazing_penetration_and_reciprocity() {
+        let base = rs6_box_with_floor([-4.0, -4.0], [15.0, 10.0]);
+        let src = [2.487, 2.985, 0.176];
+        let rcv = [8.512, 2.985, 0.006];
+
+        let run = |m: &MeshData, ps: V3, pr: V3| {
+            let occ = Occluder::new(m);
+            let ed = extract_edges(m, 20.0);
+            let comp = triangle_components(m);
+            let dbl = diffraction_paths_double(&occ, &ed, ps, pr, 0.001, 1.0, &[], &comp);
+            (ed, dbl)
+        };
+
+        let (ed, dbl) = run(&base, src, rcv);
+        println!("RS6 双棱路径 {} 条：", dbl.len());
+        for &(i, j, q1, q2, l) in &dbl {
+            println!("  ({i}->{j}) L={l:.4} m q1=({:.2},{:.2},{:.2}) q2=({:.2},{:.2},{:.2})",
+                     q1[0], q1[1], q1[2], q2[0], q2[1], q2[2]);
+        }
+        assert_eq!(dbl.len(), 3, "RS6 深影区双棱应恰好给出顶面+左右两侧 3 条合法路径");
+        for &(i, j, q1, q2, _) in &dbl {
+            assert_ne!(i, j, "禁止自对 (i == j)");
+            assert!(q1[0] < q2[0] - 0.5, "双棱必须按 src→前棱→后棱→rcv 正向顺序，实际 x: {:.2} -> {:.2}", q1[0], q2[0]);
+            assert!(!ed[i].boundary && !ed[j].boundary);
+            // 验证底棱贴地 junction 全部剔除
+            assert!(q1[2] > 1e-3 || q2[2] > 1e-3, "贴地底棱不得出现在双棱路径中");
+        }
+        // 最短路径必为前顶棱→顶面→后顶棱（L ≈ 6.1746 m）
+        assert!((dbl[0].2[2] - 0.72).abs() < 1e-6 && (dbl[0].3[2] - 0.72).abs() < 1e-6);
+        assert!((dbl[0].4 - 6.1746).abs() < 0.01, "顶面双棱路程应 ≈6.175 m，实际 {:.4}", dbl[0].4);
+
+        // 互易性：互换源收，长度完全一致且每条路径都能找到 (q1, q2) 精确对调的逆路径（兼容左右对称等长情形）
+        let (_ed_r, dbl_rev) = run(&base, rcv, src);
+        assert_eq!(dbl_rev.len(), dbl.len());
+        for fwd in &dbl {
+            assert!(
+                dbl_rev.iter().any(|rev| {
+                    (fwd.4 - rev.4).abs() < 1e-8
+                        && norm(sub(fwd.2, rev.3)) < 1e-7
+                        && norm(sub(fwd.3, rev.2)) < 1e-7
+                }),
+                "未找到与 ({}->{}) 精确对调的互易路径",
+                fwd.0, fwd.1
+            );
+        }
+
+        // 顶点索引反转 + 绕序翻转：双棱路径长度、驻定点与 double_angles 均不变
+        let n = base.verts.len();
+        let rev_mesh = permute_mesh(&base, &(0..n).rev().collect::<Vec<_>>(), true, true);
+        let (ed_p, dbl_p) = run(&rev_mesh, src, rcv);
+        assert_eq!(dbl_p.len(), dbl.len());
+        for a in &dbl {
+            let b = dbl_p.iter().find(|b| {
+                (a.4 - b.4).abs() < 1e-8
+                    && norm(sub(a.2, b.2)) < 1e-7
+                    && norm(sub(a.3, b.3)) < 1e-7
+            }).expect("重排网格后缺失对应双棱路径");
+            // 验证 double_angles 经 UTD 计算不受顶点重排影响
+            let (ps1_a, pr1_a) = double_angles(&base, &ed[a.0], src, a.3);
+            let (ps1_b, pr1_b) = double_angles(&rev_mesh, &ed_p[b.0], src, b.3);
+            let g_a = WedgeGeom { n: ed[a.0].wedge_n, s: 2.7, r: 0.72, phi_s: ps1_a, phi_r: pr1_a, sin2_beta0: 1.0, reflection_sign: 1.0 };
+            let g_b = WedgeGeom { n: ed_p[b.0].wedge_n, s: 2.7, r: 0.72, phi_s: ps1_b, phi_r: pr1_b, sin2_beta0: 1.0, reflection_sign: 1.0 };
+            let k = 2.0 * std::f64::consts::PI * 1000.0 / 343.0;
+            let (ra, ia) = g_a.bare(k);
+            let (rb, ib) = g_b.bare(k);
+            let db = 20.0 * (ra.hypot(ia) / rb.hypot(ib)).log10();
+            assert!(db.abs() < 0.01, "双棱顶点重排后 UTD 偏差 {db:.6} dB >= 0.01 dB");
+        }
+
+        // 顶面中央立挡板：应仅挡住顶面双棱，保留左右两侧双棱
+        let mut blocked_top = rs6_box_with_floor([-4.0, -4.0], [15.0, 10.0]);
+        append_box(&mut blocked_top, [5.45, 1.5, 0.72], [5.55, 4.5, 1.40], 2, "blk");
+        let (_ed_b, dbl_b) = run(&blocked_top, src, rcv);
+        assert!(!dbl_b.iter().any(|x| (x.2[2] - 0.72).abs() < 1e-6 && (x.3[2] - 0.72).abs() < 1e-6
+                                   && (x.2[0] - 5.14).abs() < 1e-6 && (x.3[0] - 5.86).abs() < 1e-6),
+                "顶面中央挡板必须阻断前顶棱→后顶棱路径");
+        assert!(dbl_b.iter().any(|x| (x.2[1] - 0.915).abs() < 1e-6 && (x.3[1] - 0.915).abs() < 1e-6),
+                "左侧双棱应不受顶面挡板影响");
+    }
+
+    /// 回归 4：薄板双面行为与双薄屏缝隙双棱在 unified / double 中完整保留。
+    #[test]
+    fn thin_plate_preserved_in_unified_and_parallel_screens_double() {
+        let mut m = MeshData::default();
+        m.verts.extend_from_slice(&[
+            [0.0, 0.0, -1.0], [2.0, 0.0, -1.0], [2.0, 0.0, 1.0], [0.0, 0.0, 1.0],
+        ]);
+        m.faces.push([0, 1, 2]);
+        m.faces.push([0, 2, 3]);
+        m.mats = vec!["s".into(); 2];
+        m.patches = vec![0, 0];
+        let ps = [1.0, -2.0, 0.0];
+        let pr = [1.0, 2.0, 0.0];
+        let occ = Occluder::new(&m);
+        let ed = extract_edges(&m, 1.0);
+        let comp = triangle_components(&m);
+        let p_uni = diffraction_paths_unified(&occ, &ed, ps, pr, 0.0, &[], true, &comp, &|_| true);
+        let p_chk = diffraction_paths_checked(&occ, &ed, ps, pr, 0.0, &[], true, &|_| true);
+        assert_eq!(p_uni.len(), 4, "薄板 4 条边界棱在 unified 中必须全部保留");
+        assert_eq!(p_chk.len(), 4);
+        // 翻转顶点与绕序后 UTD 幅值仍严格一致
+        let m_rev = permute_mesh(&m, &[3, 2, 1, 0], true, true);
+        let occ_r = Occluder::new(&m_rev);
+        let ed_r = extract_edges(&m_rev, 1.0);
+        let comp_r = triangle_components(&m_rev);
+        let p_rev = diffraction_paths_unified(&occ_r, &ed_r, ps, pr, 0.0, &[], true, &comp_r, &|_| true);
+        assert_eq!(p_rev.len(), 4);
+        let b0 = utd_mag_bands(&p_uni[0]);
+        let b1 = utd_mag_bands(&p_rev[0]);
+        for b in 0..6 {
+            let db = 20.0 * (b0[b] / b1[b]).log10();
+            assert!(db.abs() < 0.01, "薄板重排后频带 {b} 偏差 {db:.6} dB");
+        }
+
+        // 两块平行薄屏（x=0 与 x=0.8，高 z∈[-1, 1]）构成双薄屏障碍，应给出合法顶棱双衍射路径
+        let mut two = MeshData::default();
+        two.verts.extend_from_slice(&[
+            [0.0, -3.0, -1.0], [0.0, 3.0, -1.0], [0.0, 3.0, 1.0], [0.0, -3.0, 1.0],
+            [0.8, -3.0, -1.0], [0.8, 3.0, -1.0], [0.8, 3.0, 1.0], [0.8, -3.0, 1.0],
+        ]);
+        two.faces.extend([[0, 1, 2], [0, 2, 3], [4, 5, 6], [4, 6, 7]]);
+        two.mats = vec!["s".into(); 4];
+        two.patches = vec![0, 0, 1, 1];
+        let occ2 = Occluder::new(&two);
+        let ed2 = extract_edges(&two, 1.0);
+        let comp2 = triangle_components(&two);
+        let dbl2 = diffraction_paths_double(&occ2, &ed2, [-2.0, 0.0, 0.0], [2.8, 0.0, 0.0], 0.001, 1.0, &[], &comp2);
+        assert!(dbl2.iter().any(|x| (x.2[0] - 0.0).abs() < 1e-6 && (x.3[0] - 0.8).abs() < 1e-6
+                                 && (x.2[2] - 1.0).abs() < 1e-6 && (x.3[2] - 1.0).abs() < 1e-6),
+                "双平行薄屏顶棱应给出合法前→后双衍射路径");
+    }
+
+    /// 构造一个**非凸闭合 U 形实体**（沿 z∈[0,1] 拉伸的 8 顶点 U 形多边形，闭合 2-流形）。
+    /// 内凹槽底壁位于 x=0.5, y∈[0.5,3.5]，真外法向为 (+1,0,0)；而整体质心在 x≈1.8 > 0.5，
+    /// 若用组件质心逐面翻法向会把该内凹壁误翻为 (-1,0,0)！
+    fn closed_u_prism() -> MeshData {
+        // 逆时针 2D 轮廓（8 顶点）
+        let poly: [[f64; 2]; 8] = [
+            [0.0, 0.0], [4.0, 0.0], [4.0, 0.5], [0.5, 0.5],
+            [0.5, 3.5], [4.0, 3.5], [4.0, 4.0], [0.0, 4.0],
+        ];
+        let mut m = MeshData::default();
+        for &[x, y] in &poly { m.verts.push([x, y, 0.0]); } // 0..8 底面
+        for &[x, y] in &poly { m.verts.push([x, y, 1.0]); } // 8..16 顶面
+        let mut push_tri = |a: u32, b: u32, c: u32| {
+            m.faces.push([a, b, c]);
+            m.mats.push("u".into());
+            m.patches.push(0);
+        };
+        // 顶面（z=1，+z 法向）：拆成背杆 [0,3,4,7]、下臂 [0,1,2,3]、上臂 [4,5,6,7] 三个凸四边形
+        // 注意 [0,3] 和 [4,7] 为内部对角线，共享顶点，确保闭合 2-流形
+        for &(a, b, c) in &[
+            (0u32, 3, 4), (0, 4, 7),
+            (0, 1, 2), (0, 2, 3),
+            (4, 5, 6), (4, 6, 7),
+        ] {
+            push_tri(a + 8, b + 8, c + 8); // 顶面 (+z)
+            push_tri(a, c, b);             // 底面 (-z)
+        }
+        // 8 个侧面
+        for i in 0..8u32 {
+            let j = (i + 1) % 8;
+            push_tri(i, j, j + 8);
+            push_tri(i, j + 8, i + 8);
+        }
+        m
+    }
+
+    /// 回归 5：非凸闭合 U 形体经边邻接绕向一致化 + 有向体积整体定向后，
+    /// 内凹槽壁法向精确朝向空腔 (+1,0,0)、两内凹竖棱精确判为凹楔 (convex=false, n=0.5)，
+    /// 且在随机翻单面绕序与重排顶点后完全不变。
+    #[test]
+    fn nonconvex_closed_u_solid_concave_wedges_and_mixed_winding() {
+        let mut base = closed_u_prism();
+        // 故意把一半三角形翻成相反绕序（模拟脏 OBJ），验证邻接一致化 + 有向体积恢复精确外法向
+        for (idx, f) in base.faces.iter_mut().enumerate() {
+            if idx % 2 == 1 { f.swap(1, 2); }
+        }
+        let n = base.verts.len();
+        for (perm, rev_f, flip_w) in [
+            ((0..n).collect::<Vec<_>>(), false, false),
+            ((0..n).rev().collect::<Vec<_>>(), true, true),
+        ] {
+            let m = permute_mesh(&base, &perm, rev_f, flip_w);
+            let ed = extract_edges(&m, 20.0);
+            // 找内凹竖棱 (0.5, 0.5, z) 与 (0.5, 3.5, z)
+            let is_vert_at = |e: &Edge, x: f64, y: f64| {
+                e.dir[2].abs() > 0.99
+                    && (e.a[0] - x).abs() < 1e-9
+                    && (e.a[1] - y).abs() < 1e-9
+            };
+            let concave_lo = ed.iter().find(|e| is_vert_at(e, 0.5, 0.5)).expect("应提取到下内凹竖棱");
+            let concave_hi = ed.iter().find(|e| is_vert_at(e, 0.5, 3.5)).expect("应提取到上内凹竖棱");
+            for (label, ce, want_n_y) in [("下凹棱", concave_lo, 1.0f64), ("上凹棱", concave_hi, -1.0f64)] {
+                assert!(!ce.boundary && !ce.convex, "{label} 必须判为凹楔 (convex=false)");
+                assert!((ce.wedge_n - 0.5).abs() < 1e-9, "{label} 凹 90° 楔 n 必须为 0.5，实际 {}", ce.wedge_n);
+                // 两相邻面法向必为 (+1,0,0) 与 (0, ±1, 0)（均朝向内凹空腔）
+                let has_x = (ce.n1[0] - 1.0).abs() < 1e-9 || (ce.n2[0] - 1.0).abs() < 1e-9;
+                let has_y = (ce.n1[1] - want_n_y).abs() < 1e-9 || (ce.n2[1] - want_n_y).abs() < 1e-9;
+                assert!(has_x && has_y, "{label} 法向未朝向空腔: n1={:?} n2={:?}", ce.n1, ce.n2);
+                let (t1, t2) = edge_frame(&m, ce);
+                assert!(dot(t2, ce.n1) > 1.0 - 1e-12);
+                // 空腔内点 (1.5, 2.0, 0.5) 必落在 [0, 90°] 自由扇区，实体内点 (0.2, 0.2, 0.5) 必被材料扇区拦截
+                let q = [ce.a[0], ce.a[1], 0.5];
+                let phi_in = edge_angle(sub([1.5, 2.0, 0.5], q), ce.dir, t1, t2);
+                let phi_mat = edge_angle(sub([0.2, 0.2, 0.5], q), ce.dir, t1, t2);
+                assert!(sanitize_wedge_phi(ce, phi_in).is_some(), "{label} 空腔点应合法，phi={:.1}°", phi_in.to_degrees());
+                assert!(sanitize_wedge_phi(ce, phi_mat).is_none(), "{label} 实体内点应拒收，phi={:.1}°", phi_mat.to_degrees());
+            }
+            // 外凸竖棱 (0.0, 0.0, z) 仍须判为凸楔 (convex=true, n=1.5)
+            let convex_outer = ed.iter().find(|e| is_vert_at(e, 0.0, 0.0)).expect("应提取到外凸竖棱");
+            assert!(convex_outer.convex && (convex_outer.wedge_n - 1.5).abs() < 1e-9);
+        }
+    }
+
+    /// 回归 6：开放折面（非闭合 L 形两墙）保留原始面法向，不因质心位置把内凹墙角误翻为凸楔。
+    #[test]
+    fn open_folded_surface_preserves_original_normals_concave_and_convex() {
+        let make_open_l = |inward: bool| -> MeshData {
+            // 两张垂直半墙交于 x=0, y=0, z∈[0, 2]：墙 A 沿 +x (y=0)，墙 B 沿 +y (x=0)
+            let mut m = MeshData::default();
+            m.verts = vec![
+                [0.0, 0.0, 0.0], [2.0, 0.0, 0.0], [2.0, 0.0, 2.0], [0.0, 0.0, 2.0], // 0..4
+                [0.0, 2.0, 0.0], [0.0, 2.0, 2.0],                                   // 4..6
+            ];
+            if inward {
+                // 法向朝 (+x, +y) 房间内侧：墙 A 法向 (0,+1,0)，墙 B 法向 (+1,0,0) ⇒ 凹角 n=0.5
+                m.faces = vec![[0, 3, 2], [0, 2, 1], [0, 4, 5], [0, 5, 3]];
+            } else {
+                // 法向朝 (-x, -y) 外侧：墙 A 法向 (0,-1,0)，墙 B 法向 (-1,0,0) ⇒ 凸角 n=1.5
+                m.faces = vec![[0, 1, 2], [0, 2, 3], [0, 3, 5], [0, 5, 4]];
+            }
+            m.mats = vec!["w".into(); 4];
+            m.patches = vec![0; 4];
+            m
+        };
+
+        // 凹形开放折面（如无顶无底的 L 形内墙角）
+        let m_conc = make_open_l(true);
+        let n = m_conc.verts.len();
+        for perm in [(0..n).collect::<Vec<_>>(), (0..n).rev().collect::<Vec<_>>()] {
+            let m = permute_mesh(&m_conc, &perm, false, false);
+            let ed = extract_edges(&m, 20.0);
+            let fold = ed.iter().find(|e| !e.boundary).expect("应有 1 条折叠棱");
+            assert!(!fold.convex, "开放凹折面必须保留原法向并判为凹楔");
+            assert!((fold.wedge_n - 0.5).abs() < 1e-9, "开放凹 90° 折面 n 应为 0.5，实际 {}", fold.wedge_n);
+            let has_pos_x = (fold.n1[0] - 1.0).abs() < 1e-9 || (fold.n2[0] - 1.0).abs() < 1e-9;
+            let has_pos_y = (fold.n1[1] - 1.0).abs() < 1e-9 || (fold.n2[1] - 1.0).abs() < 1e-9;
+            assert!(has_pos_x && has_pos_y, "开放凹折面原法向被误翻: n1={:?} n2={:?}", fold.n1, fold.n2);
+        }
+
+        // 凸形开放折面（外法向指向 (-x,-y)）
+        let m_conv = make_open_l(false);
+        let ed_conv = extract_edges(&m_conv, 20.0);
+        let fold_conv = ed_conv.iter().find(|e| !e.boundary).expect("应有 1 条折叠棱");
+        assert!(fold_conv.convex, "开放凸折面应判为凸楔");
+        assert!((fold_conv.wedge_n - 1.5).abs() < 1e-9);
+    }
+
+    #[test]
+    fn baffle_back_halfspace_diffracts_without_lit_flag_while_front_side_stays_quiet() {
+        // 1 m x 1 m thin plate on x=0, y in [-0.5, 0.5], z in [0.52, 1.52] (RS2 1m geometry)
+        let mut m = MeshData::default();
+        m.verts = vec![
+            [0.0, -0.5, 0.52], [0.0, 0.5, 0.52], [0.0, 0.5, 1.52], [0.0, -0.5, 1.52],
+        ];
+        m.faces = vec![[0, 1, 2], [0, 2, 3]];
+        m.mats = vec!["mdf".into(); 2];
+        m.patches = vec![0, 0];
+        let occ = crate::geom::bvh::Occluder::new(&m);
+        let ed = extract_edges_indexed(&m, 20.0, occ.bvh(), 1e-3);
+        let comp = triangle_components(&m);
+        let ok = |_: V3| true;
+
+        // 1. Unblocked shadow behind plate (RS2 1m idx=11): src at x>0, rcv at x<0, direct ray misses plate
+        let ps = [2.83, 2.83, 1.02];
+        let pr_back = [-0.71, 0.71, 1.02];
+        assert!(!occ.blocked_excluding(ps, pr_back, None, &[]), "direct ray should pass beside plate");
+        let back_paths = diffraction_paths_unified(&occ, &ed, ps, pr_back, 0.0, &[], true, &comp, &ok);
+        assert_eq!(back_paths.len(), 4, "back-half-space unblocked shadow must emit all 4 plate-edge diffraction paths");
+
+        // 2. Lit/boundary on front side (same side x>0): require_shadow=true must stay empty (no double-count with Fresnel specular)
+        let pr_front = [2.83, -2.83, 1.02];
+        let front_paths = diffraction_paths_unified(&occ, &ed, ps, pr_front, 0.0, &[], true, &comp, &ok);
+        assert!(front_paths.is_empty(), "same-side front reflection zone must remain gated when require_shadow=true");
     }
 }

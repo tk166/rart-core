@@ -21,7 +21,7 @@
 
 use crate::geom::obj::MeshData;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 
 /// 一个反射平面组。
 #[derive(Debug, Clone)]
@@ -305,6 +305,510 @@ fn dist_point_seg(p: [f64; 3], a: [f64; 3], b: [f64; 3]) -> f64 {
     norm(sub(p, q))
 }
 
+/// 平面组允许反射的法向侧策略（由闭合体拓扑与空气参考点共同决定，不假设网格绕向）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FaceSidePolicy {
+    /// 仅允许 `g.normal` 正侧（`dot(n, p) - offset > 0`），拒绝负侧背向反射。
+    FrontOnly,
+    /// 仅允许 `g.normal` 负侧（`dot(n, p) - offset < 0`），拒绝正侧背向反射
+    /// （如法向朝内的闭合实体外表面，或法向朝外的闭合房间内表面）。
+    BackOnly,
+    /// 双面均允许反射（如开放零厚度单层薄板、闭合房间内部的单层隔板）。
+    DoubleSided,
+}
+
+impl FaceSidePolicy {
+    /// 给定点到平面的带符号距离 `signed_dist = dot(g.normal, p) - g.offset`，
+    /// 判断该侧是否允许反射（恰好落在平面上 `|signed_dist| <= 1e-9` 一律不允许）。
+    pub fn allows_signed_dist(self, signed_dist: f64) -> bool {
+        match self {
+            FaceSidePolicy::FrontOnly => signed_dist > 1e-9,
+            FaceSidePolicy::BackOnly => signed_dist < -1e-9,
+            FaceSidePolicy::DoubleSided => signed_dist.abs() > 1e-9,
+        }
+    }
+
+    /// 给定带符号距离 `signed_dist = dot(g.normal, p) - g.offset`，
+    /// 判断该点是否位于被拒绝的背向侧（返回 `true` 表示必须拒绝）。
+    pub fn rejects_signed_dist(self, signed_dist: f64) -> bool {
+        !self.allows_signed_dist(signed_dist)
+    }
+
+    /// 该平面组是否为单面（即会拒绝其中一侧的背向反射）。
+    pub fn is_one_sided(self) -> bool {
+        !matches!(self, FaceSidePolicy::DoubleSided)
+    }
+}
+
+/// 5 条互不共面、非轴对齐的探测射线方向，用于与绕向无关的闭合壳内外奇偶判定。
+const PARITY_DIRS: [[f64; 3]; 5] = [
+    [0.3713906763541037,  0.5570860145311556,  0.7427813527082074],
+    [0.8017837257372732, -0.2672612419124244,  0.5345224838248488],
+    [-0.2182178902359924, 0.8728715609439696, -0.4364357804719848],
+    [-0.6882472016116853,-0.4588314677411235, -0.5620685479828763],
+    [0.2672612419124244, -0.8017837257372732,  0.5345224838248488],
+];
+
+#[derive(Debug, Clone)]
+struct MeshComp {
+    tris: Vec<usize>,
+    bmin: [f64; 3],
+    bmax: [f64; 3],
+    closed: bool,
+    nonmanifold_edges: usize,
+    ref_inside: Option<bool>,
+}
+
+struct SideAnalyzer {
+    comp_of_tri: Vec<usize>,
+    group_policies: Vec<FaceSidePolicy>,
+    /// 当某个平面组跨多个连通体且策略不一致时，按 `(gi, cid)` 记录细粒度策略。
+    per_group_comp: HashMap<(usize, usize), FaceSidePolicy>,
+}
+
+fn quantize_pos(p: [f64; 3]) -> [i64; 3] {
+    [
+        (p[0] * 1e5).round() as i64,
+        (p[1] * 1e5).round() as i64,
+        (p[2] * 1e5).round() as i64,
+    ]
+}
+
+fn in_aabb(p: [f64; 3], bmin: [f64; 3], bmax: [f64; 3]) -> bool {
+    p[0] >= bmin[0] - 1e-9 && p[0] <= bmax[0] + 1e-9
+        && p[1] >= bmin[1] - 1e-9 && p[1] <= bmax[1] + 1e-9
+        && p[2] >= bmin[2] - 1e-9 && p[2] <= bmax[2] + 1e-9
+}
+
+/// 奇偶计数专用 Möller–Trumbore：区分“严格内部命中”与“擦边/擦顶”，完全不依赖三角形绕向。
+enum ParityHit {
+    Miss,
+    Clean,
+    Grazing,
+}
+
+fn ray_tri_parity(o: [f64; 3], d: [f64; 3], tri: [[f64; 3]; 3]) -> ParityHit {
+    let e1 = sub(tri[1], tri[0]);
+    let e2 = sub(tri[2], tri[0]);
+    let pv = cross(d, e2);
+    let det = dot(e1, pv);
+    if det.abs() < 1e-12 {
+        return ParityHit::Miss;
+    }
+    let inv = 1.0 / det;
+    let tv = sub(o, tri[0]);
+    let u = dot(tv, pv) * inv;
+    if !(-1e-7..=1.0 + 1e-7).contains(&u) {
+        return ParityHit::Miss;
+    }
+    let qv = cross(tv, e1);
+    let v = dot(d, qv) * inv;
+    if v < -1e-7 || u + v > 1.0 + 1e-7 {
+        return ParityHit::Miss;
+    }
+    let t = dot(e2, qv) * inv;
+    if t <= 0.0 {
+        return ParityHit::Miss;
+    }
+    if t < 1e-9 || u < 1e-7 || v < 1e-7 || u + v > 1.0 - 1e-7 {
+        ParityHit::Grazing
+    } else {
+        ParityHit::Clean
+    }
+}
+
+/// 带微小边界容差的射线-三角形求交（用于估测探测偏移 `eps`）。
+fn ray_tri_padded(o: [f64; 3], d: [f64; 3], tri: [[f64; 3]; 3], tmin: f64) -> Option<f64> {
+    let e1 = sub(tri[1], tri[0]);
+    let e2 = sub(tri[2], tri[0]);
+    let pv = cross(d, e2);
+    let det = dot(e1, pv);
+    if det.abs() < 1e-12 { return None }
+    let inv = 1.0 / det;
+    let tv = sub(o, tri[0]);
+    let u = dot(tv, pv) * inv;
+    if !(-1e-9..=1.0 + 1e-9).contains(&u) { return None }
+    let qv = cross(tv, e1);
+    let v = dot(d, qv) * inv;
+    if v < -1e-9 || u + v > 1.0 + 1e-9 { return None }
+    let t = dot(e2, qv) * inv;
+    if t > tmin { Some(t) } else { None }
+}
+
+/// 与网格绕向无关的点在闭合连通体内外判定（Jordan 奇偶定理 + 5 方向干净射线表决）。
+fn point_inside_component(
+    occ: &crate::geom::bvh::Occluder<'_>,
+    m: &MeshData,
+    comp_of_tri: &[usize],
+    comp: &MeshComp,
+    cid: usize,
+    q: [f64; 3],
+) -> Option<bool> {
+    if !in_aabb(q, comp.bmin, comp.bmax) {
+        return Some(false);
+    }
+    let use_bvh = comp.tris.len() > 64 && !occ.bvh.is_empty();
+    let mut clean_total = 0usize;
+    let mut clean_inside = 0usize;
+    for &dir in &PARITY_DIRS {
+        let mut cnt = 0usize;
+        let mut grazing = false;
+        if use_bvh {
+            let hits = occ.bvh.all_hits(m, q, dir, 0.0, f64::INFINITY);
+            for (_t, ti) in hits {
+                if comp_of_tri[ti] != cid { continue }
+                match ray_tri_parity(q, dir, m.tri(ti)) {
+                    ParityHit::Miss => {}
+                    ParityHit::Clean => cnt += 1,
+                    ParityHit::Grazing => { grazing = true; break }
+                }
+            }
+        } else {
+            for &ti in &comp.tris {
+                match ray_tri_parity(q, dir, m.tri(ti)) {
+                    ParityHit::Miss => {}
+                    ParityHit::Clean => cnt += 1,
+                    ParityHit::Grazing => { grazing = true; break }
+                }
+            }
+        }
+        if !grazing {
+            clean_total += 1;
+            if cnt % 2 == 1 {
+                clean_inside += 1;
+            }
+        }
+    }
+    if clean_total == 0 {
+        return None;
+    }
+    if clean_inside == clean_total {
+        return Some(true);
+    }
+    if clean_inside == 0 {
+        return Some(false);
+    }
+    // 含极少非流形边（如箱体共棱 T-junction）的闭合壳，若 ≥4/5 干净射线一致仍可稳健判定
+    if comp.nonmanifold_edges > 0 && clean_total >= 4 {
+        if clean_inside + 1 >= clean_total { return Some(true) }
+        if clean_inside <= 1 { return Some(false) }
+    }
+    None
+}
+
+/// 沿 `±normal` 估测该三角形到同连通体对侧面的最近距离，确保探测点 `c ± eps·n` 不越过极薄板。
+fn nearest_thickness_along_normal(
+    occ: &crate::geom::bvh::Occluder<'_>,
+    m: &MeshData,
+    comp_of_tri: &[usize],
+    comp: &MeshComp,
+    cid: usize,
+    self_tri: usize,
+    origin: [f64; 3],
+    normal: [f64; 3],
+) -> f64 {
+    let use_bvh = comp.tris.len() > 64 && !occ.bvh.is_empty();
+    let mut best = f64::INFINITY;
+    for sign in [1.0f64, -1.0f64] {
+        let dir = scale(normal, sign);
+        if use_bvh {
+            let hits = occ.bvh.all_hits(m, origin, dir, 1e-7, f64::INFINITY);
+            for (t, ti) in hits {
+                if ti == self_tri || comp_of_tri[ti] != cid { continue }
+                let [a, b, c] = m.tri(ti);
+                let cen = [(a[0] + b[0] + c[0]) / 3.0, (a[1] + b[1] + c[1]) / 3.0, (a[2] + b[2] + c[2]) / 3.0];
+                if dot(sub(cen, origin), normal).abs() <= 1e-7 { continue }
+                best = best.min(t);
+                break;
+            }
+        } else {
+            for &ti in &comp.tris {
+                if ti == self_tri { continue }
+                let tri = m.tri(ti);
+                let cen = [
+                    (tri[0][0] + tri[1][0] + tri[2][0]) / 3.0,
+                    (tri[0][1] + tri[1][1] + tri[2][1]) / 3.0,
+                    (tri[0][2] + tri[1][2] + tri[2][2]) / 3.0,
+                ];
+                if dot(sub(cen, origin), normal).abs() <= 1e-7 { continue }
+                if let Some(t) = ray_tri_padded(origin, dir, tri, 1e-7) {
+                    best = best.min(t);
+                }
+            }
+        }
+    }
+    best
+}
+
+/// 判断是否存在与 `groups[gi]` 共面、法向相反且在探测点 `probe` 处重合的另一平面组
+/// （显式背靠背零厚度双面片：各组只管自己法向正侧，避免同一侧重复计数）。
+fn has_coincident_opposite_group(
+    m: &MeshData, groups: &[PlaneGroup], gi: usize, probe: [f64; 3],
+) -> bool {
+    let g = &groups[gi];
+    for (gj, other) in groups.iter().enumerate() {
+        if gj == gi { continue }
+        if dot(g.normal, other.normal) < -0.999
+            && (g.offset + other.offset).abs() <= 1e-4
+            && point_in_group_tri(m, other, probe, 1e-3).is_some()
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// 判断两个平面组是否共面（同向共面或反向共面，均不可能连续反射）。
+fn groups_coplanar(a: &PlaneGroup, b: &PlaneGroup, tol: f64) -> bool {
+    let plane_tol = tol.min(1e-4).max(1e-6);
+    let c = dot(a.normal, b.normal);
+    (c >= 1.0 - 1e-6 && (a.offset - b.offset).abs() <= plane_tol)
+        || (c <= -1.0 + 1e-6 && (a.offset + b.offset).abs() <= plane_tol)
+}
+
+impl SideAnalyzer {
+    fn new(
+        occ: &crate::geom::bvh::Occluder<'_>,
+        m: &MeshData,
+        groups: &[PlaneGroup],
+        ref_point: [f64; 3],
+    ) -> Self {
+        let nt = m.num_triangles();
+        // 按量化 3D 顶点位置建无向边（兼容未焊接重复顶点的闭合盒子），并划分边连通体
+        let mut edge_tris: HashMap<([i64; 3], [i64; 3]), Vec<usize>> = HashMap::with_capacity(nt * 2);
+        for ti in 0..nt {
+            let [a, b, c] = m.tri(ti);
+            let q = [quantize_pos(a), quantize_pos(b), quantize_pos(c)];
+            for k in 0..3 {
+                let (u, v) = (q[k], q[(k + 1) % 3]);
+                if u == v { continue }
+                let key = if u < v { (u, v) } else { (v, u) };
+                edge_tris.entry(key).or_default().push(ti);
+            }
+        }
+        let mut parent: Vec<usize> = (0..nt).collect();
+        fn find(p: &mut [usize], mut x: usize) -> usize {
+            while p[x] != x {
+                let gp = p[p[x]];
+                p[x] = gp;
+                x = gp;
+            }
+            x
+        }
+        for ts in edge_tris.values() {
+            let r0 = find(&mut parent, ts[0]);
+            for &t in &ts[1..] {
+                let rt = find(&mut parent, t);
+                if rt != r0 { parent[rt] = r0 }
+            }
+        }
+        let mut root_to_cid: HashMap<usize, usize> = HashMap::new();
+        let mut comp_of_tri = vec![0usize; nt];
+        let mut comps: Vec<MeshComp> = Vec::new();
+        for ti in 0..nt {
+            let r = find(&mut parent, ti);
+            let cid = match root_to_cid.get(&r) {
+                Some(&id) => id,
+                None => {
+                    let id = comps.len();
+                    root_to_cid.insert(r, id);
+                    comps.push(MeshComp {
+                        tris: Vec::new(),
+                        bmin: [f64::INFINITY; 3],
+                        bmax: [f64::NEG_INFINITY; 3],
+                        closed: false,
+                        nonmanifold_edges: 0,
+                        ref_inside: None,
+                    });
+                    id
+                }
+            };
+            comp_of_tri[ti] = cid;
+            let comp = &mut comps[cid];
+            comp.tris.push(ti);
+            for p in m.tri(ti) {
+                for k in 0..3 {
+                    comp.bmin[k] = comp.bmin[k].min(p[k]);
+                    comp.bmax[k] = comp.bmax[k].max(p[k]);
+                }
+            }
+        }
+        let mut boundary_cnt = vec![0usize; comps.len()];
+        for ts in edge_tris.values() {
+            let cid = comp_of_tri[ts[0]];
+            if ts.len() == 1 {
+                boundary_cnt[cid] += 1;
+            } else if ts.len() > 2 {
+                comps[cid].nonmanifold_edges += 1;
+            }
+        }
+        for (cid, comp) in comps.iter_mut().enumerate() {
+            comp.closed = boundary_cnt[cid] == 0 && comp.tris.len() >= 4;
+            if comp.closed {
+                comp.ref_inside = point_inside_component(occ, m, &comp_of_tri, comp, cid, ref_point);
+            }
+        }
+
+        let mut group_policies = vec![FaceSidePolicy::DoubleSided; groups.len()];
+        let mut per_group_comp: HashMap<(usize, usize), FaceSidePolicy> = HashMap::new();
+
+        for (gi, g) in groups.iter().enumerate() {
+            // 为本组涉及的每个连通体选一个内切圆半径最大的代表三角形（避开狭长退化三角形）
+            let mut best_tri_per_comp: BTreeMap<usize, (usize, f64)> = BTreeMap::new();
+            for &ti_u32 in &g.tris {
+                let ti = ti_u32 as usize;
+                if ti >= nt { continue }
+                let cid = comp_of_tri[ti];
+                let [a, b, c] = m.tri(ti);
+                let l0 = norm(sub(b, a));
+                let l1 = norm(sub(c, b));
+                let l2 = norm(sub(a, c));
+                let perim = l0 + l1 + l2;
+                let area = 0.5 * norm(cross(sub(b, a), sub(c, a)));
+                if area <= 1e-12 || perim <= 1e-12 { continue }
+                let inrad = area / perim;
+                best_tri_per_comp
+                    .entry(cid)
+                    .and_modify(|e| { if inrad > e.1 { *e = (ti, inrad) } })
+                    .or_insert((ti, inrad));
+            }
+            if best_tri_per_comp.is_empty() {
+                continue;
+            }
+            let mut agreed: Option<FaceSidePolicy> = None;
+            let mut mixed = false;
+            for (cid, (rep_ti, _)) in &best_tri_per_comp {
+                let cid = *cid;
+                let rep_ti = *rep_ti;
+                let [a, b, c] = m.tri(rep_ti);
+                let cen = [
+                    (a[0] + b[0] + c[0]) / 3.0,
+                    (a[1] + b[1] + c[1]) / 3.0,
+                    (a[2] + b[2] + c[2]) / 3.0,
+                ];
+                let comp = &comps[cid];
+                let pol = if comp.closed {
+                    if let Some(air_inside) = comp.ref_inside {
+                        let d_hit = nearest_thickness_along_normal(
+                            occ, m, &comp_of_tri, comp, cid, rep_ti, cen, g.normal,
+                        );
+                        let eps = if d_hit.is_finite() {
+                            (0.25 * d_hit).clamp(1e-8, 1e-3)
+                        } else {
+                            1e-4
+                        };
+                        let p_plus = [
+                            cen[0] + eps * g.normal[0],
+                            cen[1] + eps * g.normal[1],
+                            cen[2] + eps * g.normal[2],
+                        ];
+                        let p_minus = [
+                            cen[0] - eps * g.normal[0],
+                            cen[1] - eps * g.normal[1],
+                            cen[2] - eps * g.normal[2],
+                        ];
+                        let in_plus = point_inside_component(occ, m, &comp_of_tri, comp, cid, p_plus);
+                        let in_minus = point_inside_component(occ, m, &comp_of_tri, comp, cid, p_minus);
+                        match (in_plus, in_minus) {
+                            (Some(ip), Some(im)) if ip != im => {
+                                if ip == air_inside {
+                                    FaceSidePolicy::FrontOnly
+                                } else {
+                                    FaceSidePolicy::BackOnly
+                                }
+                            }
+                            _ => {
+                                if has_coincident_opposite_group(m, groups, gi, cen) {
+                                    FaceSidePolicy::FrontOnly
+                                } else {
+                                    FaceSidePolicy::DoubleSided
+                                }
+                            }
+                        }
+                    } else if has_coincident_opposite_group(m, groups, gi, cen) {
+                        FaceSidePolicy::FrontOnly
+                    } else {
+                        FaceSidePolicy::DoubleSided
+                    }
+                } else if has_coincident_opposite_group(m, groups, gi, cen) {
+                    FaceSidePolicy::FrontOnly
+                } else {
+                    FaceSidePolicy::DoubleSided
+                };
+                per_group_comp.insert((gi, cid), pol);
+                match agreed {
+                    None => agreed = Some(pol),
+                    Some(prev) if prev != pol => mixed = true,
+                    _ => {}
+                }
+            }
+            group_policies[gi] = if mixed {
+                FaceSidePolicy::DoubleSided
+            } else {
+                agreed.unwrap_or(FaceSidePolicy::DoubleSided)
+            };
+        }
+
+        Self { comp_of_tri, group_policies, per_group_comp }
+    }
+
+    fn group_policy(&self, gi: usize) -> FaceSidePolicy {
+        self.group_policies.get(gi).copied().unwrap_or(FaceSidePolicy::DoubleSided)
+    }
+
+    fn policy_for_tri(&self, gi: usize, tri: u32) -> FaceSidePolicy {
+        let t = tri as usize;
+        if let Some(&cid) = self.comp_of_tri.get(t) {
+            if let Some(&pol) = self.per_group_comp.get(&(gi, cid)) {
+                return pol;
+            }
+        }
+        self.group_policy(gi)
+    }
+}
+
+/// 一次性为全部 `PlaneGroup` 判定允许反射的侧向策略（与任意网格绕向无关）。
+///
+/// 供 Baker（如 `omni.rs::reflective_taps` 的 Fresnel 近边补丁）在遍历平面组前调用一次，
+/// 避免逐组重复建连通体拓扑：
+/// - 闭合体边界平面组（有厚度薄板、箱体障碍物、闭合房间壳）→ [`FaceSidePolicy::FrontOnly`] 或
+///   [`FaceSidePolicy::BackOnly`]，由空气参考点 `ref_point`（通常传 `src`）与射线奇偶判定决定；
+/// - 显式零厚度背靠背重合双面片 → 各自 [`FaceSidePolicy::FrontOnly`]（防止同侧双计）；
+/// - 开放零厚度单层薄板 / 闭合体内部单层隔板 → [`FaceSidePolicy::DoubleSided`]。
+pub fn plane_group_side_policies(
+    occ: &crate::geom::bvh::Occluder<'_>,
+    m: &MeshData,
+    groups: &[PlaneGroup],
+    ref_point: [f64; 3],
+) -> Vec<FaceSidePolicy> {
+    SideAnalyzer::new(occ, m, groups, ref_point).group_policies
+}
+
+/// 判断平面组 `groups[gi]` 对 `(src, dst)` 的反射是否应被拒绝（包含异侧穿墙与单面背向反射）。
+///
+/// - 返回 `true`：必须拒绝（`src`/`dst` 在平面异侧、落在平面上，或位于闭合体实心背面）；
+/// - 返回 `false`：位于合法反射侧（含开放零厚度双面薄板的任意同侧）。
+///
+/// 若在循环中遍历所有 `groups`，推荐先调一次 [`plane_group_side_policies`]，再检查
+/// `ds * dr <= 0.0 || policies[gi].rejects_signed_dist(ds) || policies[gi].rejects_signed_dist(dr)`。
+pub fn group_rejects_backface(
+    occ: &crate::geom::bvh::Occluder<'_>,
+    m: &MeshData,
+    groups: &[PlaneGroup],
+    gi: usize,
+    src: [f64; 3],
+    dst: [f64; 3],
+) -> bool {
+    let Some(g) = groups.get(gi) else { return true };
+    let ds = dot(g.normal, src) - g.offset;
+    let dr = dot(g.normal, dst) - g.offset;
+    if ds * dr <= 0.0 || ds.abs() <= 1e-9 || dr.abs() <= 1e-9 {
+        return true;
+    }
+    let policies = plane_group_side_policies(occ, m, groups, src);
+    policies[gi].rejects_signed_dist(ds) || policies[gi].rejects_signed_dist(dr)
+}
+
 /// 一次一阶反射求解的全部参数。
 #[derive(Debug, Clone, Copy)]
 pub struct EarlyOpts {
@@ -332,11 +836,17 @@ pub fn first_order(
 ///
 /// `[为什么]` 建树是毫秒级（20 万面 39 ms），反复调用必须建一次查多次；
 /// 遮挡查询从"逐三角形暴力 O(T)"换成 BVH 后，单次 ~0.04–0.08 µs。
+/// 判断两条反射路径的三维反射点序列是否重合（消除同一平面内局部翻转三角形拼缝上的重复计数）。
+fn same_reflection_chain(a: &[[f64; 3]], b: &[[f64; 3]]) -> bool {
+    a.len() == b.len() && a.iter().zip(b.iter()).all(|(&p, &q)| norm(sub(p, q)) <= 1e-5)
+}
+
 pub fn first_order_with(
     occ: &crate::geom::bvh::Occluder<'_>,
     m: &MeshData, groups: &[PlaneGroup], src: [f64; 3], dst: [f64; 3], o: &EarlyOpts,
 ) -> Vec<EarlyTap> {
-    let mut out = Vec::new();
+    let sides = SideAnalyzer::new(occ, m, groups, src);
+    let mut out: Vec<EarlyTap> = Vec::new();
     for (gi, g) in groups.iter().enumerate() {
         let n = g.normal;
         // 平面：n·x = g.offset ⇔ n·x − offset = 0 ⇒ 带符号距离 = n·x − offset
@@ -344,15 +854,20 @@ pub fn first_order_with(
         let d = -g.offset;
         // 源与听点必须在同一侧（房间里 ⇒ 同侧），否则镜像是"穿过墙"的假解
         let r = dot(n, dst) - g.offset;
-        if s * r <= 0.0 { continue }
+        if s * r <= 0.0 || s.abs() <= 1e-9 || r.abs() <= 1e-9 { continue }
+        // 绕向无关的闭合体背面剔除（开放零厚度薄板为 DoubleSided，两面均放行）
+        if sides.group_policy(gi).rejects_signed_dist(s) { continue }
         let img = [src[0] - 2.0 * s * n[0], src[1] - 2.0 * s * n[1], src[2] - 2.0 * s * n[2]];
         // 反射点：线段 img → dst 的平面交点
         let denom = dot(n, sub(dst, img));
         if denom.abs() < 1e-12 { continue }
         let t = (-dot(n, img) - d) / denom;
-        if !(0.0..1.0).contains(&t) { continue }
+        if !(t > 1e-9 && t < 1.0 - 1e-9) { continue }
         let x = [img[0] + t * (dst[0] - img[0]), img[1] + t * (dst[1] - img[1]), img[2] + t * (dst[2] - img[2])];
         let Some(hit_tri) = point_in_group_tri(m, g, x, o.tol) else { continue };
+        if sides.policy_for_tri(gi, hit_tri).rejects_signed_dist(s) { continue }
+        // 若同一墙面因混杂绕向被拆成两个共面组、且反射点恰落在公共对角拼缝上，按三维反射点去重
+        if out.iter().any(|prev| norm(sub(prev.point, x)) <= 1e-5) { continue }
         // 入射角：入射线方向（从源指向反射点）与法向的夹角
         let inc_dir = scale(sub(x, src), 1.0 / norm(sub(x, src)).max(1e-12));
         let incidence = dot(inc_dir, n).abs().clamp(0.0, 1.0).acos();
@@ -363,6 +878,14 @@ pub fn first_order_with(
         // 遮挡：s→x 与 x→r 都不能先撞到别的东西（BVH；`tmax = 长度 − tol` 与原语义一致）
         if occ.blocked_ray(src, scale(sub(x, src), 1.0 / d1.max(1e-12)), 1e-9, d1 - o.tol, None) { continue }
         if occ.blocked_ray(x, scale(sub(dst, x), 1.0 / d2.max(1e-12)), 1e-9, d2 - o.tol, None) { continue }
+        // Seam guard: prevent specular reflection from leaking under a partition/wall meeting plane group `g` at `x`
+        let step_a = (o.tol * 1.5).min(0.25 * d1);
+        let step_b = (o.tol * 1.5).min(0.25 * d2);
+        let va = scale(sub(src, x), step_a / d1.max(1e-12));
+        let vb = scale(sub(dst, x), step_b / d2.max(1e-12));
+        let p_in = [x[0] + va[0], x[1] + va[1], x[2] + va[2]];
+        let p_out = [x[0] + vb[0], x[1] + vb[1], x[2] + vb[2]];
+        if occ.blocked_excluding(p_in, p_out, None, &g.tris) { continue }
         let dir = scale(sub(dst, x), 1.0 / d2.max(1e-12));
         out.push(EarlyTap {
             delay: tau,
@@ -423,57 +946,74 @@ pub fn image_sources(
     src: [f64; 3], dst: [f64; 3], o: &EarlyOpts, max_order: u8, node_budget: usize,
 ) -> ImageSources {
     if max_order <= 1 { return ImageSources::first_order(occ, m, groups, src, dst, o) }
-    let mut out: Vec<EarlyTap> = Vec::new();
+    let sides = SideAnalyzer::new(occ, m, groups, src);
+    let mut out: Vec<(EarlyTap, Vec<[f64; 3]>)> = Vec::new();
     let mut nodes = 0usize;
     let mut truncated = false;
     let mut seq: Vec<usize> = Vec::with_capacity(max_order as usize);
     let mut imgs: Vec<[f64; 3]> = Vec::with_capacity(max_order as usize + 1);
     imgs.push(src);
 
+    #[allow(clippy::too_many_arguments)]
     fn rec(
         seq: &mut Vec<usize>, imgs: &mut Vec<[f64; 3]>,
         occ: &crate::geom::bvh::Occluder<'_>, m: &MeshData, groups: &[PlaneGroup],
+        sides: &SideAnalyzer,
         src: [f64; 3], dst: [f64; 3], o: &EarlyOpts, max_order: u8,
-        out: &mut Vec<EarlyTap>, nodes: &mut usize, budget: usize, truncated: &mut bool,
+        out: &mut Vec<(EarlyTap, Vec<[f64; 3]>)>, nodes: &mut usize, budget: usize, truncated: &mut bool,
     ) {
         // ⚠️ `[踩过]` 第一版写成"只在恰好 == max_order 时验证"，浅阶全被丢掉
         // （两块平行板只出 4 阶结果）。正确做法：**每一层都验证并输出**。
         if !seq.is_empty() {
-            if let Some(t) = validate(occ, m, groups, src, dst, o, seq, imgs) { out.push(t) }
+            if let Some((t, xs)) = validate(occ, m, groups, sides, src, dst, o, seq, imgs) {
+                if !out.iter().any(|(_, prev_xs)| same_reflection_chain(prev_xs, &xs)) {
+                    out.push((t, xs));
+                }
+            }
         }
         if seq.len() as u8 >= max_order { return }
         for gi in 0..groups.len() {
-            if seq.last() == Some(&gi) { continue }          // 同面不连续
-            if *nodes >= budget { *truncated = true; return }
-            *nodes += 1;
+            if let Some(&last) = seq.last() {
+                // 同面或共面（含反向共面）不得连续反射，阻断 G1→G2→G1 退化幽灵链
+                if last == gi || groups_coplanar(&groups[last], &groups[gi], o.tol) { continue }
+            }
             let g = &groups[gi];
             let p = *imgs.last().unwrap();
             let d = dot(g.normal, p) - g.offset;
+            // 镜像源落在平面上会导致重合镜像与零长段
+            if d.abs() <= 1e-9 { continue }
+            // Borish (1984) 背面剪枝：对单面平面组，imgs[k] 与真实前跳点 x_{k-1} 必在平面同侧
+            if sides.group_policy(gi).rejects_signed_dist(d) { continue }
+            if *nodes >= budget { *truncated = true; return }
+            *nodes += 1;
             let img = [p[0] - 2.0 * d * g.normal[0], p[1] - 2.0 * d * g.normal[1], p[2] - 2.0 * d * g.normal[2]];
             seq.push(gi);
             imgs.push(img);
-            rec(seq, imgs, occ, m, groups, src, dst, o, max_order, out, nodes, budget, truncated);
+            rec(seq, imgs, occ, m, groups, sides, src, dst, o, max_order, out, nodes, budget, truncated);
             imgs.pop();
             seq.pop();
         }
     }
-    rec(&mut seq, &mut imgs, occ, m, groups, src, dst, o, max_order, &mut out, &mut nodes, node_budget, &mut truncated);
-    out.sort_by(|a, b| a.delay.total_cmp(&b.delay));
-    ImageSources { taps: out, nodes, truncated }
+    rec(&mut seq, &mut imgs, occ, m, groups, &sides, src, dst, o, max_order, &mut out, &mut nodes, node_budget, &mut truncated);
+    let mut taps: Vec<EarlyTap> = out.into_iter().map(|(t, _)| t).collect();
+    taps.sort_by(|a, b| a.delay.total_cmp(&b.delay));
+    ImageSources { taps, nodes, truncated }
 }
 
-/// 校验一条镜像序列是否对应真实可听路径，是则返回 tap。
+/// 校验一条镜像序列是否对应真实可听路径，是则返回 `(tap, 反射点序列)`。
 #[allow(clippy::too_many_arguments)]
 fn validate(
     occ: &crate::geom::bvh::Occluder<'_>, m: &MeshData, groups: &[PlaneGroup],
+    sides: &SideAnalyzer,
     src: [f64; 3], dst: [f64; 3], o: &EarlyOpts, seq: &[usize], imgs: &[[f64; 3]],
-) -> Option<EarlyTap> {
+) -> Option<(EarlyTap, Vec<[f64; 3]>)> {
     let n = seq.len();
     // 总路径长度 = |s_n − dst|
     let total = norm(sub(imgs[n], dst));
     if total / o.c > o.tau_max { return None }
     // 回推反射点
     let mut xs = vec![[0.0f64; 3]; n];
+    let mut hit_tris = vec![0u32; n];
     let mut prev = dst;
     for k in (0..n).rev() {
         let g = &groups[seq[k]];
@@ -481,13 +1021,42 @@ fn validate(
         let denom = dot(g.normal, sub(prev, a));
         if denom.abs() < 1e-12 { return None }
         let t = (g.offset - dot(g.normal, a)) / denom;
-        if !(0.0..=1.0).contains(&t) { return None }
+        // 严格开区间 (0, 1)：禁止 t=0 / t=1 端点重合退化（如凸棱零长双跳或共面零长反射）
+        if !(t > 1e-9 && t < 1.0 - 1e-9) { return None }
         let x = [a[0] + t * (prev[0] - a[0]), a[1] + t * (prev[1] - a[1]), a[2] + t * (prev[2] - a[2])];
-        point_in_group_tri(m, g, x, o.tol)?;      // 反射点必须落在多边形内
+        let ti = point_in_group_tri(m, g, x, o.tol)?;      // 反射点必须落在多边形内
         xs[k] = x;
+        hit_tris[k] = ti;
         prev = x;
     }
-    // 遮挡：逐段检查
+    // 逐跳几何合法性：同侧性、绕向无关背面剔除、非零段长与共面/凸棱容差泄漏拦截
+    let sep_tol = o.tol.max(1e-6);
+    for k in 0..n {
+        let g = &groups[seq[k]];
+        let in_pt = if k == 0 { src } else { xs[k - 1] };
+        let out_pt = if k + 1 == n { dst } else { xs[k + 1] };
+        let d_in = dot(g.normal, in_pt) - g.offset;
+        let d_out = dot(g.normal, out_pt) - g.offset;
+        // 入射端与出射端必须在反射面的严格同一侧（排除穿面与面内共面退化）
+        if d_in * d_out <= 0.0 || d_in.abs() <= 1e-9 || d_out.abs() <= 1e-9 {
+            return None;
+        }
+        // 多阶相邻反射点必须严格分离，且各自偏离对方平面超过容差裙边（防 RS4 凸棱 tol 泄漏与共面退化）
+        if k > 0 {
+            if norm(sub(xs[k], xs[k - 1])) <= 2.0 * sep_tol || d_in.abs() <= sep_tol {
+                return None;
+            }
+        }
+        if k + 1 < n && d_out.abs() <= sep_tol {
+            return None;
+        }
+        // 单面闭合体背面剔除（按命中三角形所属连通体精确判定，100% 绕向无关）
+        let pol = sides.policy_for_tri(seq[k], hit_tris[k]);
+        if pol.rejects_signed_dist(d_in) || pol.rejects_signed_dist(d_out) {
+            return None;
+        }
+    }
+    // 遮挡：逐段检查（不再静默跳过零长段）
     let mut chain = Vec::with_capacity(n + 2);
     chain.push(src);
     chain.extend_from_slice(&xs);
@@ -495,8 +1064,22 @@ fn validate(
     for w in chain.windows(2) {
         let (a, b) = (w[0], w[1]);
         let d = norm(sub(b, a));
-        if d < 1e-9 { continue }
-        if occ.blocked_ray(a, scale(sub(b, a), 1.0 / d), 1e-9, d - o.tol, None) { return None }
+        if d <= 1e-9 { return None }
+        if d > o.tol && occ.blocked_ray(a, scale(sub(b, a), 1.0 / d), 1e-9, d - o.tol, None) { return None }
+    }
+    // Seam guard: prevent specular rays from leaking through a wall/partition resting on plane group `seq[k]` at `xs[k]`
+    for k in 0..n {
+        let (a, x, b) = (chain[k], chain[k + 1], chain[k + 2]);
+        let (da, db) = (norm(sub(a, x)), norm(sub(b, x)));
+        let step_a = (o.tol * 1.5).min(0.25 * da);
+        let step_b = (o.tol * 1.5).min(0.25 * db);
+        let va = scale(sub(a, x), step_a / da.max(1e-12));
+        let vb = scale(sub(b, x), step_b / db.max(1e-12));
+        let p_in = [x[0] + va[0], x[1] + va[1], x[2] + va[2]];
+        let p_out = [x[0] + vb[0], x[1] + vb[1], x[2] + vb[2]];
+        if occ.blocked_excluding(p_in, p_out, None, &groups[seq[k]].tris) {
+            return None;
+        }
     }
     // 逐跳入射角 + 首跳反射点的材质
     let mut path = Vec::with_capacity(n);
@@ -509,11 +1092,11 @@ fn validate(
         path.push((seq[k] as u32, incidence));
         incoming = xs[k];
     }
-    let hit_tri = point_in_group_tri(m, &groups[seq[0]], xs[0], o.tol)?;
+    let hit_tri = hit_tris[0];
     let d1 = norm(sub(xs[0], src));
     let d2 = norm(sub(dst, xs[n - 1]));
     let dir = scale(sub(dst, xs[n - 1]), 1.0 / d2.max(1e-12));
-    Some(EarlyTap {
+    Some((EarlyTap {
         delay: total / o.c,
         direction: dir,
         spread_gain: 1.0 / (d1 * d2).sqrt().max(1e-12),
@@ -527,7 +1110,7 @@ fn validate(
         path,
         order: n as u8,
         edge_gap_m: 0.0,
-    })
+    }, xs))
 }
 
 #[cfg(test)]
@@ -757,5 +1340,410 @@ mod tests {
         // 挡板面（x≈3.0）本身应当出现一条
         assert!(after.iter().any(|t| (t.point[0] - 3.0).abs() < 1e-6),
                 "挡板自身没有产生一阶反射");
+    }
+
+    /// 辅助：往 `MeshData` 追加一个闭合轴对齐盒（`outward = true` 为法向朝外，`false` 为法向朝内）。
+    fn push_box(m: &mut MeshData, lo: [f64; 3], hi: [f64; 3], outward: bool, mat: &str, patch: u32) {
+        let base = m.verts.len() as u32;
+        let v = [
+            [lo[0], lo[1], lo[2]], [hi[0], lo[1], lo[2]], [hi[0], hi[1], lo[2]], [lo[0], hi[1], lo[2]],
+            [lo[0], lo[1], hi[2]], [hi[0], lo[1], hi[2]], [hi[0], hi[1], hi[2]], [lo[0], hi[1], hi[2]],
+        ];
+        for q in v { m.verts.push(q); }
+        // 标准朝外绕向
+        let f = [
+            [0u32, 3, 2], [0, 2, 1], // -z
+            [4, 5, 6], [4, 6, 7],    // +z
+            [0, 1, 5], [0, 5, 4],    // -y
+            [2, 3, 7], [2, 7, 6],    // +y
+            [1, 2, 6], [1, 6, 5],    // +x
+            [0, 4, 7], [0, 7, 3],    // -x
+        ];
+        for t in f {
+            let tri = if outward {
+                [base + t[0], base + t[1], base + t[2]]
+            } else {
+                [base + t[0], base + t[2], base + t[1]]
+            };
+            m.faces.push(tri);
+            m.mats.push(mat.into());
+            m.patches.push(patch);
+        }
+    }
+
+    /// 辅助：翻转网格中部分或全部三角形绕向（用于检验绕向无关性）。
+    fn flip_mesh_winding(m: &MeshData, every_other: bool) -> MeshData {
+        let mut out = m.clone();
+        for (i, f) in out.faces.iter_mut().enumerate() {
+            if !every_other || i % 2 == 0 {
+                f.swap(1, 2);
+            }
+        }
+        out
+    }
+
+    /// 辅助：构造 BRAS RS4 3×3 九块 25 mm 厚共面 MDF 反射板阵列（`x ∈ [-0.025, 0]`）。
+    fn rs4_array_mesh(outward: bool) -> MeshData {
+        let mut m = MeshData::default();
+        let ys = [(-1.15, -0.47), (-0.34, 0.34), (0.47, 1.15)];
+        let zs = [(0.185, 0.865), (0.995, 1.675), (1.805, 2.485)];
+        let mut p = 0u32;
+        for &(z0, z1) in &zs {
+            for &(y0, y1) in &ys {
+                push_box(&mut m, [-0.025, y0, z0], [0.0, y1, z1], outward, "MDF25mmA", p);
+                p += 1;
+            }
+        }
+        m
+    }
+
+    /// **RS4 共面九板多阶回归**：修前 `--order 2` 在 `onCenter LS1→MP1` 产生 16 条幽灵二阶反射，
+    /// 在 `offCenter LS4→MP4` 产生 15 条幽灵二阶反射；修后在正向/反向/混合绕向下均严格零幽灵。
+    #[test]
+    fn rs4_coplanar_thick_plates_order2_no_ghosts_and_winding_invariant() {
+        let o = EarlyOpts { c: 343.0, tau_max: 0.06, tol: 1e-3 };
+        let on_src = [3.29, 1.9, 1.335];
+        let on_dst = [3.29, -1.9, 1.335];
+        let on_dst_perturb = [3.29, -1.9, 1.3352]; // 0.2 mm 扰动：专查凸棱 tol 裙边泄漏
+        let off_src = [3.29, 1.56, 0.93];
+        let off_dst = [3.29, -2.24, 0.93];
+
+        let meshes = [
+            ("outward", rs4_array_mesh(true)),
+            ("inward", rs4_array_mesh(false)),
+            ("mixed_winding", flip_mesh_winding(&rs4_array_mesh(true), true)),
+        ];
+        for (label, m) in &meshes {
+            let gs = plane_groups(m, 0.5, 1e-3);
+            let occ = crate::geom::bvh::Occluder::new(m);
+
+            // onCenter LS1→MP1：2 阶与 3 阶均只应剩 1 条真实一阶正面反射（x=0）
+            for ord in [2u8, 3u8] {
+                let res = image_sources(&occ, m, &gs, on_src, on_dst, &o, ord, 200_000);
+                assert_eq!(res.taps.len(), 1, "{label} onCenter order={ord} 出现幽灵反射: {:?}", res.taps);
+                assert_eq!(res.taps[0].order, 1);
+                assert!(res.taps[0].point[0].abs() < 1e-6, "{label} 反射点未落在前表面 x=0: {:?}", res.taps[0].point);
+            }
+            // 0.2 mm 凸棱裙边扰动：同样严格 1 条
+            let res_p = image_sources(&occ, m, &gs, on_src, on_dst_perturb, &o, 2, 200_000);
+            assert_eq!(res_p.taps.len(), 1, "{label} 扰动工况出现凸棱 tol 泄漏: {:?}", res_p.taps);
+            assert_eq!(res_p.taps[0].order, 1);
+
+            // offCenter LS4→MP4（镜面点落在 13 cm 板缝内）：2 阶与 3 阶均严格 0 条反射
+            for ord in [2u8, 3u8] {
+                let res = image_sources(&occ, m, &gs, off_src, off_dst, &o, ord, 200_000);
+                assert_eq!(res.taps.len(), 0, "{label} offCenter order={ord} 出现幽灵反射: {:?}", res.taps);
+            }
+
+            // 供 Baker Fresnel 近边补丁共用的背面接口：前表面放行、背表面（x=-0.025）必须拒绝
+            let policies = plane_group_side_policies(&occ, m, &gs, off_src);
+            let mut front_checked = 0usize;
+            let mut back_checked = 0usize;
+            for (gi, g) in gs.iter().enumerate() {
+                if g.normal[0].abs() > 0.99 {
+                    let x_plane = g.offset / g.normal[0];
+                    let rej = group_rejects_backface(&occ, m, &gs, gi, off_src, off_dst);
+                    let ds = dot(g.normal, off_src) - g.offset;
+                    assert_eq!(rej, policies[gi].rejects_signed_dist(ds), "{label} 批量/单组 API 结果不一致");
+                    if x_plane.abs() < 1e-4 {
+                        assert!(!rej, "{label} 前表面 x=0 不应被拒绝 (policy={:?})", policies[gi]);
+                        front_checked += 1;
+                    } else if (x_plane + 0.025).abs() < 1e-4 {
+                        assert!(rej, "{label} 背表面 x=-0.025 必须被拒绝 (policy={:?})", policies[gi]);
+                        back_checked += 1;
+                    }
+                }
+            }
+            assert!(front_checked >= 1 && back_checked >= 1, "{label} 未检到前后大面");
+        }
+    }
+
+    /// **单面闭合体 vs 合法双面薄板 vs 重合背靠背双面片**，且对闭合体绕向翻转完全不变。
+    #[test]
+    fn side_policy_distinguishes_closed_box_open_thin_plate_and_coincident_sheet() {
+        let o = EarlyOpts { c: 343.0, tau_max: 0.2, tol: 1e-3 };
+        let src_pos = [2.0, 0.2, 1.0];
+        let dst_pos = [2.0, -0.2, 1.0];
+        let src_neg = [-2.0, 0.2, 1.0];
+        let dst_neg = [-2.0, -0.2, 1.0];
+
+        // 1) 闭合 25 mm 厚板：分别测法向朝外与法向朝内（如 rs2_plate_1m_box.obj）
+        for outward in [true, false] {
+            let mut m = MeshData::default();
+            push_box(&mut m, [0.0, -0.5, 0.5], [0.025, 0.5, 1.5], outward, "mdf", 0);
+            let gs = plane_groups(&m, 0.5, 1e-3);
+            let occ = crate::geom::bvh::Occluder::new(&m);
+            let pols = plane_group_side_policies(&occ, &m, &gs, src_pos);
+            let want_pol = if outward { FaceSidePolicy::FrontOnly } else { FaceSidePolicy::BackOnly };
+            for (gi, g) in gs.iter().enumerate() {
+                if g.normal[0].abs() > 0.99 {
+                    let x_plane = g.offset / g.normal[0];
+                    assert_eq!(pols[gi], want_pol, "outward={outward} x={x_plane}");
+                    let rej_pos = group_rejects_backface(&occ, &m, &gs, gi, src_pos, dst_pos);
+                    let rej_neg = group_rejects_backface(&occ, &m, &gs, gi, src_neg, dst_neg);
+                    if (x_plane - 0.025).abs() < 1e-4 {
+                        assert!(!rej_pos && rej_neg, "outward={outward} +x 面应在 +x 侧放行、-x 侧拒绝");
+                    } else {
+                        assert!(rej_pos && !rej_neg, "outward={outward} -x 面应在 +x 侧拒绝、-x 侧放行");
+                    }
+                }
+            }
+        }
+
+        // 2) 合法开放零厚度双面薄板（单层两三角）：无论绕向 +x 还是 -x，两面均须放行
+        for flip in [false, true] {
+            let mut m = MeshData::default();
+            for p in [[0.0, -0.5, 0.5], [0.0, 0.5, 0.5], [0.0, 0.5, 1.5], [0.0, -0.5, 1.5]] {
+                m.verts.push(p);
+            }
+            let faces = if !flip { [[0, 1, 2], [0, 2, 3]] } else { [[0, 2, 1], [0, 3, 2]] };
+            for f in faces {
+                m.faces.push(f);
+                m.mats.push("mdf".into());
+                m.patches.push(0);
+            }
+            let gs = plane_groups(&m, 0.5, 1e-3);
+            let occ = crate::geom::bvh::Occluder::new(&m);
+            let pols = plane_group_side_policies(&occ, &m, &gs, src_pos);
+            assert_eq!(pols, vec![FaceSidePolicy::DoubleSided]);
+            assert!(!group_rejects_backface(&occ, &m, &gs, 0, src_pos, dst_pos));
+            assert!(!group_rejects_backface(&occ, &m, &gs, 0, src_neg, dst_neg));
+            assert_eq!(first_order_with(&occ, &m, &gs, src_pos, dst_pos, &o).len(), 1);
+            assert_eq!(first_order_with(&occ, &m, &gs, src_neg, dst_neg, &o).len(), 1);
+        }
+
+        // 3) 显式重合背靠背零厚度双面片（x=0 上正反两面各一组）：每侧只计 1 条、不双计、无共面高阶幽灵
+        let mut m = MeshData::default();
+        for p in [[0.0, -0.5, 0.5], [0.0, 0.5, 0.5], [0.0, 0.5, 1.5], [0.0, -0.5, 1.5]] {
+            m.verts.push(p);
+        }
+        for f in [[0, 1, 2], [0, 2, 3], [0, 2, 1], [0, 3, 2]] {
+            m.faces.push(f);
+            m.mats.push("mdf".into());
+            m.patches.push(0);
+        }
+        let gs = plane_groups(&m, 0.5, 1e-3);
+        assert_eq!(gs.len(), 2, "背靠背双面片应拆为正反 2 个平面组");
+        let occ = crate::geom::bvh::Occluder::new(&m);
+        for (src, dst) in [(src_pos, dst_pos), (src_neg, dst_neg)] {
+            let r1 = first_order_with(&occ, &m, &gs, src, dst, &o);
+            let r3 = image_sources(&occ, &m, &gs, src, dst, &o, 3, 10_000);
+            assert_eq!(r1.len(), 1, "背靠背零厚双面片一阶不得双计");
+            assert_eq!(r3.taps.len(), 1, "背靠背零厚双面片三阶不得出现共面幽灵反射: {:?}", r3.taps);
+        }
+    }
+
+    /// **同向共面多组退化链（G1→G2→G1）**：手动构造两个同向共面平面组时，3 阶不得出现零长幽灵反射。
+    #[test]
+    fn coplanar_groups_order3_no_degenerate_ghosts() {
+        let mut m = MeshData::default();
+        for p in [[0.0, -1.0, 0.0], [0.0, 1.0, 0.0], [0.0, 1.0, 2.0], [0.0, -1.0, 2.0]] {
+            m.verts.push(p);
+        }
+        m.faces.push([0, 1, 2]);
+        m.faces.push([0, 2, 3]);
+        m.mats.extend(["mdf".into(), "mdf".into()]);
+        m.patches.extend([0, 1]);
+        // 故意分成两个同向共面 PlaneGroup（模拟未合并共面片）
+        let gs = vec![
+            PlaneGroup { normal: [1.0, 0.0, 0.0], offset: 0.0, tris: vec![0, 1], area: 4.0, material: "mdf".into() },
+            PlaneGroup { normal: [1.0, 0.0, 0.0], offset: 0.0, tris: vec![0, 1], area: 4.0, material: "mdf".into() },
+        ];
+        let occ = crate::geom::bvh::Occluder::new(&m);
+        let o = EarlyOpts { c: 343.0, tau_max: 0.2, tol: 1e-3 };
+        let res = image_sources(&occ, &m, &gs, [2.0, 0.3, 1.0], [2.0, -0.3, 1.0], &o, 3, 10_000);
+        assert!(res.taps.iter().all(|t| t.order == 1), "共面组出现了高阶退化幽灵反射: {:?}", res.taps);
+    }
+
+    /// **闭合房间 2 阶绕向不变性 + 非凸 L 形房间凹角外侧背面剔除**。
+    #[test]
+    fn closed_room_order2_winding_invariant_and_nonconvex_l_room_backface() {
+        let o = EarlyOpts { c: 343.0, tau_max: 0.2, tol: 1e-3 };
+        let src = [1.1, 0.7, 0.9];
+        let dst = [2.9, 2.2, 1.7];
+
+        let inward = box_mesh([0.0, 0.0, 0.0], [4.0, 3.0, 2.5]);
+        let outward = flip_mesh_winding(&inward, false);
+        let mixed = flip_mesh_winding(&inward, true);
+
+        let mut ref_delays: Option<Vec<(u8, f64)>> = None;
+        for (label, m) in [("inward", inward), ("outward", outward), ("mixed", mixed)] {
+            let gs = plane_groups(&m, 0.5, 1e-3);
+            let occ = crate::geom::bvh::Occluder::new(&m);
+            let res = image_sources(&occ, &m, &gs, src, dst, &o, 2, 100_000);
+            let o1 = res.taps.iter().filter(|t| t.order == 1).count();
+            let o2 = res.taps.iter().filter(|t| t.order == 2).count();
+            // 矩形房间一般位置解析解：1 阶 6 条，2 阶 6(对面)+12(邻面)=18 条
+            assert_eq!((o1, o2), (6, 18), "{label} 鞋盒 1/2 阶条数应为 (6, 18)，实得 ({o1}, {o2})");
+            let cur: Vec<(u8, f64)> = res.taps.iter().map(|t| (t.order, t.delay)).collect();
+            if let Some(ref want) = ref_delays {
+                for (a, b) in want.iter().zip(cur.iter()) {
+                    assert_eq!(a.0, b.0, "{label} 阶数不一致");
+                    assert!((a.1 - b.1).abs() < 1e-12, "{label} 延迟不一致 {} vs {}", a.1, b.1);
+                }
+            } else {
+                ref_delays = Some(cur);
+            }
+        }
+
+        // L 形非凸闭合房间：xy 轮廓 (0,0)-(4,0)-(4,2)-(2,2)-(2,4)-(0,4)，z ∈ [0, 3]
+        // 凹角墙 W_x：x=2, y∈[2,4]（室内在 x<2，室外背面在 x>2）
+        let build_l_room = |flip_all: bool| -> MeshData {
+            let poly = [[0.0, 0.0], [4.0, 0.0], [4.0, 2.0], [2.0, 2.0], [2.0, 4.0], [0.0, 4.0]];
+            let mut m = MeshData::default();
+            for &[x, y] in &poly { m.verts.push([x, y, 0.0]); } // 0..6 底面
+            for &[x, y] in &poly { m.verts.push([x, y, 3.0]); } // 6..12 顶面
+            let mut add = |a: u32, b: u32, c: u32| {
+                let tri = if flip_all { [a, c, b] } else { [a, b, c] };
+                m.faces.push(tri);
+                m.mats.push("wall".into());
+                m.patches.push(0);
+            };
+            // 底面（法向 +z 朝内）：分成两块矩形 [0,4]×[0,2] 与 [0,2]×[2,4]
+            add(0, 1, 2); add(0, 2, 3); add(0, 3, 5); add(3, 4, 5);
+            // 顶面（法向 -z 朝内）
+            add(6, 8, 7); add(6, 9, 8); add(6, 11, 9); add(9, 11, 10);
+            // 6 面侧墙（法向朝内）
+            for i in 0..6u32 {
+                let j = (i + 1) % 6;
+                add(i, j + 6, j);
+                add(i, i + 6, j + 6);
+            }
+            m
+        };
+        // 源与听点均在右翼 (x > 2, y < 2)：处于凹角墙 W_x (x=2, y∈[2,4]) 的室外背面侧 (x > 2)
+        let l_src = [3.0, 0.8, 1.5];
+        let l_dst = [3.2, 1.4, 1.5];
+        for flip in [false, true] {
+            let m = build_l_room(flip);
+            let gs = plane_groups(&m, 0.5, 1e-3);
+            let occ = crate::geom::bvh::Occluder::new(&m);
+            let wx = gs.iter().position(|g| {
+                g.normal[0].abs() > 0.99 && ((g.offset / g.normal[0]) - 2.0).abs() < 1e-4
+            }).expect("应找到 L 形房凹角墙 x=2");
+            assert!(
+                group_rejects_backface(&occ, &m, &gs, wx, l_src, l_dst),
+                "flip={flip} L 形房凹角墙 x=2 的室外背面必须被拒绝"
+            );
+        }
+    }
+
+    /// **闭合房间（朝内）+ 室内闭合障碍物（也朝内，模拟 room1.obj）+ 室内开放薄挡板**。
+    #[test]
+    fn room_with_interior_inward_furniture_and_open_baffle() {
+        let mut m = box_mesh([0.0, 0.0, 0.0], [6.0, 5.0, 3.0]); // 房间：法向朝内
+        push_box(&mut m, [4.0, 1.5, 0.0], [5.0, 3.5, 1.5], false, "wood", 10); // 障碍物：故意也法向朝内！
+        // 室内开放薄挡板 x=2.0，法向 +x，但源在 x=1.0（-x 侧）
+        let base = m.verts.len() as u32;
+        for p in [[2.0, 0.5, 0.5], [2.0, 1.5, 0.5], [2.0, 1.5, 1.5], [2.0, 0.5, 1.5]] {
+            m.verts.push(p);
+        }
+        for f in [[0u32, 1, 2], [0, 2, 3]] {
+            m.faces.push([base + f[0], base + f[1], base + f[2]]);
+            m.mats.push("baffle".into());
+            m.patches.push(20);
+        }
+        let gs = plane_groups(&m, 0.5, 1e-3);
+        let occ = crate::geom::bvh::Occluder::new(&m);
+        let src = [1.0, 1.0, 1.0];
+        let dst = [1.2, 2.5, 1.0];
+        let pols = plane_group_side_policies(&occ, &m, &gs, src);
+
+        // 障碍物前表面 x=4.0（法向朝内即 +x，空气在 -x 侧 ⇒ BackOnly，必须允许 src 在 x=1.0 侧）
+        let furn_front = gs.iter().position(|g| {
+            g.material == "wood" && g.normal[0].abs() > 0.99 && ((g.offset / g.normal[0]) - 4.0).abs() < 1e-4
+        }).expect("缺障碍物前表面 x=4");
+        assert_eq!(pols[furn_front], FaceSidePolicy::BackOnly);
+        assert!(!group_rejects_backface(&occ, &m, &gs, furn_front, src, dst));
+
+        // 障碍物背表面 x=5.0（空气在 +x 侧 ⇒ 必须拒绝 src 在 x=1.0 侧）
+        let furn_back = gs.iter().position(|g| {
+            g.material == "wood" && g.normal[0].abs() > 0.99 && ((g.offset / g.normal[0]) - 5.0).abs() < 1e-4
+        }).expect("缺障碍物背表面 x=5");
+        assert_eq!(pols[furn_back], FaceSidePolicy::BackOnly);
+        assert!(group_rejects_backface(&occ, &m, &gs, furn_back, src, dst));
+
+        // 开放薄挡板 x=2.0 ⇒ DoubleSided，-x 侧允许反射
+        let baffle = gs.iter().position(|g| g.material == "baffle").expect("缺薄挡板");
+        assert_eq!(pols[baffle], FaceSidePolicy::DoubleSided);
+        assert!(!group_rejects_backface(&occ, &m, &gs, baffle, src, dst));
+    }
+
+    /// **RS3 有厚度平行板（两块 25 mm 闭合盒）**：正/反绕向下 1–4 阶均恰好 8 条，零背面与零边角幽灵。
+    #[test]
+    fn rs3_thick_parallel_plates_multi_order_no_backface() {
+        let o = EarlyOpts { c: 343.0, tau_max: 0.4, tol: 1e-3 };
+        let src = [3.0, 0.0, 1.02];
+        let dst = [7.0, 0.0, 1.02];
+        for outward in [true, false] {
+            let mut m = MeshData::default();
+            push_box(&mut m, [-0.0125, -1.0, 0.02], [0.0125, 1.0, 2.02], outward, "mdf", 0);
+            push_box(&mut m, [9.9875, -1.0, 0.02], [10.0125, 1.0, 2.02], outward, "mdf", 1);
+            let gs = plane_groups(&m, 0.5, 1e-3);
+            let occ = crate::geom::bvh::Occluder::new(&m);
+            let res = image_sources(&occ, &m, &gs, src, dst, &o, 4, 200_000);
+            assert!(!res.truncated);
+            assert_eq!(res.taps.len(), 8, "outward={outward} 1–4 阶应恰好 8 条，实得 {}", res.taps.len());
+            for ord in 1..=4u8 {
+                assert_eq!(res.taps.iter().filter(|t| t.order == ord).count(), 2,
+                           "outward={outward} 第 {ord} 阶应有 2 条");
+            }
+        }
+    }
+
+    /// **未焊接重复顶点闭合盒 + 亚毫米超薄闭合板（厚 0.2 mm < o.tol）**：
+    /// 即使遮挡容差 `d - o.tol` 跳过前表面、且顶点未焊接，仍须绕向无关地拒掉背面、放行正面。
+    #[test]
+    fn unwelded_and_ultrathin_closed_plates_reject_backface_winding_invariant() {
+        let o = EarlyOpts { c: 343.0, tau_max: 0.2, tol: 1e-3 };
+        let src = [2.0, 0.3, 1.0];
+        let dst = [2.0, -0.3, 1.0];
+
+        // 1) 构造 0.2 mm 超薄闭合盒，并将所有三角形拆成独立未焊接顶点（polygon soup）
+        for outward in [true, false] {
+            let mut welded = MeshData::default();
+            push_box(&mut welded, [-0.0002, -0.5, 0.5], [0.0, 0.5, 1.5], outward, "mdf", 0);
+            let mut unwelded = MeshData::default();
+            for ti in 0..welded.num_triangles() {
+                let tri = welded.tri(ti);
+                let b = unwelded.verts.len() as u32;
+                unwelded.verts.extend_from_slice(&tri);
+                unwelded.faces.push([b, b + 1, b + 2]);
+                unwelded.mats.push(welded.mats[ti].clone());
+                unwelded.patches.push(welded.patches[ti]);
+            }
+            let gs = plane_groups(&unwelded, 0.5, 1e-4);
+            let occ = crate::geom::bvh::Occluder::new(&unwelded);
+            let r1 = first_order_with(&occ, &unwelded, &gs, src, dst, &o);
+            let r2 = image_sources(&occ, &unwelded, &gs, src, dst, &o, 2, 100_000);
+            assert_eq!(r1.len(), 1, "outward={outward} 超薄未焊接盒一阶应恰好 1 条（背面被拒），实得 {}", r1.len());
+            assert!(r1[0].point[0].abs() < 1e-6, "一阶反射应落在前表面 x=0，实得 {:?}", r1[0].point);
+            assert_eq!(r2.taps.len(), 1, "outward={outward} 超薄未焊接盒二阶不得出幽灵反射，实得 {}", r2.taps.len());
+        }
+    }
+
+    #[test]
+    fn partition_on_floor_blocks_symmetric_seam_reflection() {
+        // Floor at z=0, partition at exact midpoint x=5.4995, z in [0, 2.066].
+        // Symmetric src=(2.487,2.985,1.235) and dst=(8.512,2.985,1.235) have floor reflection
+        // point at (5.4995, 2.985, 0.0) -- right on the partition-floor seam.
+        // The solid partition must block this floor reflection (zero leak under the wall).
+        let mut m = MeshData::default();
+        m.verts = vec![
+            [-4.0, 0.0, 0.0], [15.0, 0.0, 0.0], [15.0, 6.0, 0.0], [-4.0, 6.0, 0.0],
+            [5.4995, 0.0, 0.0], [5.4995, 6.0, 0.0], [5.4995, 6.0, 2.066], [5.4995, 0.0, 2.066],
+        ];
+        m.faces = vec![[0, 1, 2], [0, 2, 3], [4, 5, 6], [4, 6, 7]];
+        m.mats = vec!["floor".into(), "floor".into(), "wall".into(), "wall".into()];
+        m.patches = vec![0, 0, 1, 1];
+        let gs = plane_groups(&m, 0.5, 1e-3);
+        let occ = crate::geom::bvh::Occluder::new(&m);
+        let o = EarlyOpts::default();
+        let src = [2.487, 2.985, 1.235];
+        let dst = [8.512, 2.985, 1.235];
+        let r1 = first_order_with(&occ, &m, &gs, src, dst, &o);
+        let r2 = image_sources(&occ, &m, &gs, src, dst, &o, 1, 10_000);
+        assert!(r1.is_empty(), "first_order must block floor reflection at partition seam, got {}", r1.len());
+        assert!(r2.taps.is_empty(), "image_sources must block floor reflection at partition seam, got {}", r2.taps.len());
     }
 }
