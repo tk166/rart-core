@@ -911,7 +911,10 @@ pub fn first_order_with(
 /// 多阶镜像源（Borish 1984）的结果与诊断。
 pub struct ImageSources {
     pub taps: Vec<EarlyTap>,
-    /// 探索过的候选数（= 递归节点数）
+    /// 探索过的候选数（= **去重后**的递归节点数）。
+    ///
+    /// 节点预算按它计：同一个候选在"按阶多次遍历"时只在它自己那一阶计一次，
+    /// 所以未截断时这个数与修前（单趟深度优先）逐位相同，可直接对照历史日志。
     pub nodes: usize,
     /// 是否因节点预算被截断（**被截断就不是完整结果**，调用方要如实标注）
     pub truncated: bool,
@@ -940,7 +943,11 @@ impl ImageSources {
 ///
 /// - **同面不连续反射**（`A→A` 不可能：没有别的面反射回来，光就回不到 A）；
 /// - `tau_max`（在叶子上用精确路径长度判）；
-/// - **节点预算**：防止高阶爆炸；一旦触顶 `truncated = true`，调用方不许当完整结果用。
+/// - **节点预算**：防止高阶爆炸；预算**从低阶向高阶分配**（见下），
+///   一旦触顶 `truncated = true`，调用方不许当完整结果用。
+///
+/// 逐阶加深，每轮只验证目标阶的候选。重复走过的前缀不重复扣预算。
+/// 除结果外只需保留当前链，无需缓存整层候选。
 pub fn image_sources(
     occ: &crate::geom::bvh::Occluder<'_>, m: &MeshData, groups: &[PlaneGroup],
     src: [f64; 3], dst: [f64; 3], o: &EarlyOpts, max_order: u8, node_budget: usize,
@@ -950,54 +957,72 @@ pub fn image_sources(
     let mut out: Vec<(EarlyTap, Vec<[f64; 3]>)> = Vec::new();
     let mut nodes = 0usize;
     let mut truncated = false;
-    let mut seq: Vec<usize> = Vec::with_capacity(max_order as usize);
-    let mut imgs: Vec<[f64; 3]> = Vec::with_capacity(max_order as usize + 1);
-    imgs.push(src);
 
-    #[allow(clippy::too_many_arguments)]
-    fn rec(
-        seq: &mut Vec<usize>, imgs: &mut Vec<[f64; 3]>,
-        occ: &crate::geom::bvh::Occluder<'_>, m: &MeshData, groups: &[PlaneGroup],
-        sides: &SideAnalyzer,
-        src: [f64; 3], dst: [f64; 3], o: &EarlyOpts, max_order: u8,
-        out: &mut Vec<(EarlyTap, Vec<[f64; 3]>)>, nodes: &mut usize, budget: usize, truncated: &mut bool,
-    ) {
-        // ⚠️ `[踩过]` 第一版写成"只在恰好 == max_order 时验证"，浅阶全被丢掉
-        // （两块平行板只出 4 阶结果）。正确做法：**每一层都验证并输出**。
-        if !seq.is_empty() {
-            if let Some((t, xs)) = validate(occ, m, groups, sides, src, dst, o, seq, imgs) {
-                if !out.iter().any(|(_, prev_xs)| same_reflection_chain(prev_xs, &xs)) {
-                    out.push((t, xs));
-                }
-            }
-        }
-        if seq.len() as u8 >= max_order { return }
-        for gi in 0..groups.len() {
-            if let Some(&last) = seq.last() {
-                // 同面或共面（含反向共面）不得连续反射，阻断 G1→G2→G1 退化幽灵链
-                if last == gi || groups_coplanar(&groups[last], &groups[gi], o.tol) { continue }
-            }
-            let g = &groups[gi];
-            let p = *imgs.last().unwrap();
-            let d = dot(g.normal, p) - g.offset;
-            // 镜像源落在平面上会导致重合镜像与零长段
-            if d.abs() <= 1e-9 { continue }
-            // Borish (1984) 背面剪枝：对单面平面组，imgs[k] 与真实前跳点 x_{k-1} 必在平面同侧
-            if sides.group_policy(gi).rejects_signed_dist(d) { continue }
-            if *nodes >= budget { *truncated = true; return }
-            *nodes += 1;
-            let img = [p[0] - 2.0 * d * g.normal[0], p[1] - 2.0 * d * g.normal[1], p[2] - 2.0 * d * g.normal[2]];
-            seq.push(gi);
-            imgs.push(img);
-            rec(seq, imgs, occ, m, groups, sides, src, dst, o, max_order, out, nodes, budget, truncated);
-            imgs.pop();
-            seq.pop();
-        }
+    for depth_limit in 1..=max_order {
+        let mut seq: Vec<usize> = Vec::with_capacity(depth_limit as usize);
+        let mut imgs: Vec<[f64; 3]> = Vec::with_capacity(depth_limit as usize + 1);
+        imgs.push(src);
+        enumerate_order(
+            &mut seq, &mut imgs, occ, m, groups, &sides, src, dst, o, depth_limit,
+            &mut out, &mut nodes, node_budget, &mut truncated,
+        );
+        // 预算已尽：更高的阶连一个候选都展开不了，没必要再空走一趟
+        if truncated { break }
     }
-    rec(&mut seq, &mut imgs, occ, m, groups, &sides, src, dst, o, max_order, &mut out, &mut nodes, node_budget, &mut truncated);
     let mut taps: Vec<EarlyTap> = out.into_iter().map(|(t, _)| t).collect();
     taps.sort_by(|a, b| a.delay.total_cmp(&b.delay));
     ImageSources { taps, nodes, truncated }
+}
+
+/// 深度优先的镜像链枚举，**只输出恰为 `depth_limit` 阶**的路径（一趟一层）。
+#[allow(clippy::too_many_arguments)]
+fn enumerate_order(
+    seq: &mut Vec<usize>, imgs: &mut Vec<[f64; 3]>,
+    occ: &crate::geom::bvh::Occluder<'_>, m: &MeshData, groups: &[PlaneGroup],
+    sides: &SideAnalyzer,
+    src: [f64; 3], dst: [f64; 3], o: &EarlyOpts, depth_limit: u8,
+    out: &mut Vec<(EarlyTap, Vec<[f64; 3]>)>, nodes: &mut usize, budget: usize, truncated: &mut bool,
+) {
+    // 预算已尽：这一趟再走也不会产生任何新阶的路径，直接收摊（省掉剩余浅层重走）
+    if *truncated { return }
+    // ⚠️ `[踩过]` 第一版写成"只在恰好 == max_order 时验证"，浅阶全被丢掉
+    // （两块平行板只出 4 阶结果）。正确做法：**每一阶都验证并输出**；按阶加深后就是
+    // "本趟目标阶达到就验证"，逐阶各走一趟合起来等价于逐阶都输出。
+    let depth = seq.len() as u8;
+    if depth > 0 && depth == depth_limit {
+        if let Some((t, xs)) = validate(occ, m, groups, sides, src, dst, o, seq, imgs) {
+            if !out.iter().any(|(_, prev_xs)| same_reflection_chain(prev_xs, &xs)) {
+                out.push((t, xs));
+            }
+        }
+    }
+    if depth >= depth_limit { return }
+    for gi in 0..groups.len() {
+        if *truncated { return }
+        if let Some(&last) = seq.last() {
+            // 同面或共面（含反向共面）不得连续反射，阻断 G1→G2→G1 退化幽灵链
+            if last == gi || groups_coplanar(&groups[last], &groups[gi], o.tol) { continue }
+        }
+        let g = &groups[gi];
+        let p = *imgs.last().unwrap();
+        let d = dot(g.normal, p) - g.offset;
+        // 镜像源落在平面上会导致重合镜像与零长段
+        if d.abs() <= 1e-9 { continue }
+        // Borish (1984) 背面剪枝：对单面平面组，imgs[k] 与真实前跳点 x_{k-1} 必在平面同侧
+        if sides.group_policy(gi).rejects_signed_dist(d) { continue }
+        // 预算只对**新候选**（本趟目标阶 = `depth + 1`）扣一次：更浅的候选是低阶那几趟
+        // 已经扣过的重走，重复扣会让同一份预算在几趟之间被反复消耗、截断得比修前还早。
+        if depth + 1 == depth_limit {
+            if *nodes >= budget { *truncated = true; return }
+            *nodes += 1;
+        }
+        let img = [p[0] - 2.0 * d * g.normal[0], p[1] - 2.0 * d * g.normal[1], p[2] - 2.0 * d * g.normal[2]];
+        seq.push(gi);
+        imgs.push(img);
+        enumerate_order(seq, imgs, occ, m, groups, sides, src, dst, o, depth_limit, out, nodes, budget, truncated);
+        imgs.pop();
+        seq.pop();
+    }
 }
 
 /// 校验一条镜像序列是否对应真实可听路径，是则返回 `(tap, 反射点序列)`。
@@ -1168,6 +1193,115 @@ mod tests {
         assert_eq!(r.taps.iter().filter(|t| t.order == 1).count(), 2, "1 次反射应有两块板各一条");
         assert!(r.taps.iter().all(|t| t.order >= 1 && t.order <= 4));
         assert!(r.taps.iter().all(|t| t.path.len() == t.order as usize), "path 长度必须等于阶数");
+    }
+
+    /// 两条 `tap` 是否指同一条路径（与列表顺序无关：同阶 + 同面组 + 同延迟 + 同首跳点）。
+    fn tap_same_path(a: &EarlyTap, b: &EarlyTap) -> bool {
+        a.order == b.order
+            && a.group == b.group
+            && a.path.len() == b.path.len()
+            && (a.delay - b.delay).abs() <= 1e-12
+            && a.point.iter().zip(b.point.iter()).all(|(x, y)| (x - y).abs() <= 1e-6)
+    }
+
+    /// `subset` 里每一条都必须在 `full` 里真实存在（预算不许"造"路径）。
+    fn each_path_in(subset: &[EarlyTap], full: &[EarlyTap]) -> bool {
+        subset.iter().all(|t| full.iter().any(|u| tap_same_path(t, u)))
+    }
+
+    /// **节点预算截断必须按阶优先：低阶（尤其一阶）永远完整，丢只丢最高阶。**
+    ///
+    /// `[为什么必须钉死]` 修前是单趟深度优先：预算在第一条深链上就被吃光，
+    /// 6 面房间只剩"第一个可反射面组的 1..N 阶"，其余 5 个面组的**一阶**反射全部消失 ——
+    /// 调用方拿到的是连"看得见的墙"都不全的列表，而截断标记只能提示、不能补算。
+    #[test]
+    fn budget_truncation_keeps_low_orders() {
+        let m = box_mesh([0.0, 0.0, 0.0], [4.0, 3.0, 2.5]);
+        let gs = plane_groups(&m, 0.5, 1e-3);
+        let occ = crate::geom::bvh::Occluder::new(&m);
+        let o = EarlyOpts { c: 343.0, tau_max: 0.08, tol: 1e-3 };
+        let (s, d) = ([1.0, 1.0, 1.0], [3.0, 2.0, 1.5]);
+        assert!(gs.len() >= 6, "盒式网格应至少 6 个平面组，实际 {}", gs.len());
+
+        // 完整结果（预算充裕）：不许标截断，且一阶必须与 `first_order_with` 逐条对应
+        let full = image_sources(&occ, &m, &gs, s, d, &o, 3, 10_000_000);
+        assert!(!full.truncated, "预算充裕时不允许标截断");
+        let first = first_order_with(&occ, &m, &gs, s, d, &o);
+        assert!(first.len() >= 6, "房间里应有 ≥6 条一阶反射，实际 {}", first.len());
+        assert_eq!(full.taps.iter().filter(|t| t.order == 1).count(), first.len(),
+                   "完整结果的一阶必须等于 first_order_with");
+        assert!(full.taps.iter().any(|t| t.order >= 2), "盒式场景应有多阶反射");
+
+        // 预算 = 走完一阶所需的候选数 + 1：一阶必然完整，二阶及以后只能部分
+        let budget = gs.len() + 1;
+        let tight = image_sources(&occ, &m, &gs, s, d, &o, 3, budget);
+        assert!(tight.truncated, "预算 {budget} 必须被如实标为截断");
+        assert_eq!(tight.taps.iter().filter(|t| t.order == 1).count(), first.len(),
+                   "截断时一阶仍必须完整（修前只剩 1 条）: {:?}", tight.taps);
+        // 出现的阶必须是从 1 开始的连续前缀：不允许"缺二阶却有四阶"
+        let mut orders: Vec<u8> = tight.taps.iter().map(|t| t.order).collect();
+        orders.sort_unstable();
+        orders.dedup();
+        assert_eq!(orders.first().copied(), Some(1), "截断结果必须至少含一阶");
+        assert_eq!(orders, (1..=*orders.last().unwrap()).collect::<Vec<u8>>(),
+                   "阶必须从低到高连续，实际 {orders:?}");
+        // 截断前拿到的每一条都必须是完整结果里真实存在的那一条
+        assert!(each_path_in(&tight.taps, &full.taps), "截断结果里出现完整结果没有的路径");
+        assert!(tight.taps.len() < full.taps.len(), "预算不足却给出了完整数量的反射");
+    }
+
+    /// **未截断时结果与"预算这件事"无关**（预算只决定截断，不改变内容），
+    /// 且预算单调：加大预算绝不会让反射变少。
+    #[test]
+    fn generous_budget_matches_unlimited_and_is_monotone() {
+        let m = box_mesh([0.0, 0.0, 0.0], [4.0, 3.0, 2.5]);
+        let gs = plane_groups(&m, 0.5, 1e-3);
+        let occ = crate::geom::bvh::Occluder::new(&m);
+        let o = EarlyOpts { c: 343.0, tau_max: 0.08, tol: 1e-3 };
+        let (s, d) = ([1.0, 1.0, 1.0], [3.0, 2.0, 1.5]);
+
+        let unlimited = image_sources(&occ, &m, &gs, s, d, &o, 3, usize::MAX);
+        let generous = image_sources(&occ, &m, &gs, s, d, &o, 3, 200_000);
+        assert!(!unlimited.truncated && !generous.truncated);
+        assert_eq!(unlimited.taps.len(), generous.taps.len());
+        assert!(each_path_in(&generous.taps, &unlimited.taps) && each_path_in(&unlimited.taps, &generous.taps),
+                "未截断时两份结果必须逐条一致");
+        assert_eq!(unlimited.nodes, generous.nodes,
+                   "未截断时 nodes 应是去重后的候选数，与预算大小无关");
+
+        let mut prev = 0usize;
+        for budget in [gs.len(), gs.len() + 3, gs.len() * 2, 200_000] {
+            let r = image_sources(&occ, &m, &gs, s, d, &o, 3, budget);
+            assert!(r.taps.len() >= prev, "预算 {budget} 反而更少: {} < {}", r.taps.len(), prev);
+            assert!(each_path_in(&r.taps, &unlimited.taps), "预算 {budget} 给出了完整结果没有的路径");
+            prev = r.taps.len();
+        }
+        assert_eq!(prev, unlimited.taps.len(), "充裕预算应给出完整条数");
+    }
+
+    /// 预算为 0 / 极小时不 panic、不假完整；`max_order == 1` 的快捷路径**完全不吃预算**
+    /// （Baker 用 `image_sources(..., 1, 0)` 取一阶，签名里的 0 不是"零预算"）。
+    #[test]
+    fn zero_budget_reports_truncation_and_order1_ignores_budget() {
+        let m = box_mesh([0.0, 0.0, 0.0], [4.0, 3.0, 2.5]);
+        let gs = plane_groups(&m, 0.5, 1e-3);
+        let occ = crate::geom::bvh::Occluder::new(&m);
+        let o = EarlyOpts { c: 343.0, tau_max: 0.08, tol: 1e-3 };
+        let (s, d) = ([1.0, 1.0, 1.0], [3.0, 2.0, 1.5]);
+
+        for budget in [0usize, 1] {
+            let r = image_sources(&occ, &m, &gs, s, d, &o, 3, budget);
+            assert!(r.truncated, "budget={budget} 必须标截断");
+            assert!(r.nodes <= budget, "budget={budget} 下 nodes={} 超支", r.nodes);
+            assert!(r.taps.iter().all(|t| t.order >= 1 && t.order <= 3));
+        }
+        let z = image_sources(&occ, &m, &gs, s, d, &o, 3, 0);
+        assert!(z.taps.is_empty() && z.nodes == 0, "预算 0 不应产生任何候选");
+
+        let one = image_sources(&occ, &m, &gs, s, d, &o, 1, 0);
+        assert!(!one.truncated, "一阶快捷路径不该受预算影响");
+        assert_eq!(one.nodes, gs.len(), "一阶路径的 nodes 仍按平面组数报");
+        assert_eq!(one.taps.len(), first_order_with(&occ, &m, &gs, s, d, &o).len());
     }
 
     /// 轴对齐盒子（法向朝内，与房间网格一致）。
