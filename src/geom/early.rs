@@ -359,7 +359,9 @@ struct MeshComp {
     ref_inside: Option<bool>,
 }
 
-struct SideAnalyzer {
+#[derive(Debug, Clone)]
+pub struct SideAnalyzer {
+    ref_point: [f64; 3],
     comp_of_tri: Vec<usize>,
     group_policies: Vec<FaceSidePolicy>,
     /// 当某个平面组跨多个连通体且策略不一致时，按 `(gi, cid)` 记录细粒度策略。
@@ -437,7 +439,7 @@ fn ray_tri_padded(o: [f64; 3], d: [f64; 3], tri: [[f64; 3]; 3], tmin: f64) -> Op
 
 /// 与网格绕向无关的点在闭合连通体内外判定（Jordan 奇偶定理 + 5 方向干净射线表决）。
 fn point_inside_component(
-    occ: &crate::geom::bvh::Occluder<'_>,
+    bvh: &crate::geom::bvh::Bvh,
     m: &MeshData,
     comp_of_tri: &[usize],
     comp: &MeshComp,
@@ -447,14 +449,14 @@ fn point_inside_component(
     if !in_aabb(q, comp.bmin, comp.bmax) {
         return Some(false);
     }
-    let use_bvh = comp.tris.len() > 64 && !occ.bvh.is_empty();
+    let use_bvh = comp.tris.len() > 64 && !bvh.is_empty();
     let mut clean_total = 0usize;
     let mut clean_inside = 0usize;
     for &dir in &PARITY_DIRS {
         let mut cnt = 0usize;
         let mut grazing = false;
         if use_bvh {
-            let hits = occ.bvh.all_hits(m, q, dir, 0.0, f64::INFINITY);
+            let hits = bvh.all_hits(m, q, dir, 0.0, f64::INFINITY);
             for (_t, ti) in hits {
                 if comp_of_tri[ti] != cid { continue }
                 match ray_tri_parity(q, dir, m.tri(ti)) {
@@ -498,7 +500,7 @@ fn point_inside_component(
 
 /// 沿 `±normal` 估测该三角形到同连通体对侧面的最近距离，确保探测点 `c ± eps·n` 不越过极薄板。
 fn nearest_thickness_along_normal(
-    occ: &crate::geom::bvh::Occluder<'_>,
+    bvh: &crate::geom::bvh::Bvh,
     m: &MeshData,
     comp_of_tri: &[usize],
     comp: &MeshComp,
@@ -507,12 +509,12 @@ fn nearest_thickness_along_normal(
     origin: [f64; 3],
     normal: [f64; 3],
 ) -> f64 {
-    let use_bvh = comp.tris.len() > 64 && !occ.bvh.is_empty();
+    let use_bvh = comp.tris.len() > 64 && !bvh.is_empty();
     let mut best = f64::INFINITY;
     for sign in [1.0f64, -1.0f64] {
         let dir = scale(normal, sign);
         if use_bvh {
-            let hits = occ.bvh.all_hits(m, origin, dir, 1e-7, f64::INFINITY);
+            let hits = bvh.all_hits(m, origin, dir, 1e-7, f64::INFINITY);
             for (t, ti) in hits {
                 if ti == self_tri || comp_of_tri[ti] != cid { continue }
                 let [a, b, c] = m.tri(ti);
@@ -567,8 +569,10 @@ fn groups_coplanar(a: &PlaneGroup, b: &PlaneGroup, tol: f64) -> bool {
 }
 
 impl SideAnalyzer {
-    fn new(
-        occ: &crate::geom::bvh::Occluder<'_>,
+    /// 复用已建好的 `Bvh`，按给定空气参考点 `ref_point`（通常为声源位置）预计算全网格侧向策略。
+    /// 当房间几何与声源位置未变化时，可在多次听者漫游中直接复用。
+    pub fn from_bvh(
+        bvh: &crate::geom::bvh::Bvh,
         m: &MeshData,
         groups: &[PlaneGroup],
         ref_point: [f64; 3],
@@ -645,7 +649,7 @@ impl SideAnalyzer {
         for (cid, comp) in comps.iter_mut().enumerate() {
             comp.closed = boundary_cnt[cid] == 0 && comp.tris.len() >= 4;
             if comp.closed {
-                comp.ref_inside = point_inside_component(occ, m, &comp_of_tri, comp, cid, ref_point);
+                comp.ref_inside = point_inside_component(bvh, m, &comp_of_tri, comp, cid, ref_point);
             }
         }
 
@@ -690,7 +694,7 @@ impl SideAnalyzer {
                 let pol = if comp.closed {
                     if let Some(air_inside) = comp.ref_inside {
                         let d_hit = nearest_thickness_along_normal(
-                            occ, m, &comp_of_tri, comp, cid, rep_ti, cen, g.normal,
+                            bvh, m, &comp_of_tri, comp, cid, rep_ti, cen, g.normal,
                         );
                         let eps = if d_hit.is_finite() {
                             (0.25 * d_hit).clamp(1e-8, 1e-3)
@@ -707,8 +711,8 @@ impl SideAnalyzer {
                             cen[1] - eps * g.normal[1],
                             cen[2] - eps * g.normal[2],
                         ];
-                        let in_plus = point_inside_component(occ, m, &comp_of_tri, comp, cid, p_plus);
-                        let in_minus = point_inside_component(occ, m, &comp_of_tri, comp, cid, p_minus);
+                        let in_plus = point_inside_component(bvh, m, &comp_of_tri, comp, cid, p_plus);
+                        let in_minus = point_inside_component(bvh, m, &comp_of_tri, comp, cid, p_minus);
                         match (in_plus, in_minus) {
                             (Some(ip), Some(im)) if ip != im => {
                                 if ip == air_inside {
@@ -749,7 +753,22 @@ impl SideAnalyzer {
             };
         }
 
-        Self { comp_of_tri, group_policies, per_group_comp }
+        Self { ref_point, comp_of_tri, group_policies, per_group_comp }
+    }
+
+    fn new(
+        occ: &crate::geom::bvh::Occluder<'_>,
+        m: &MeshData,
+        groups: &[PlaneGroup],
+        ref_point: [f64; 3],
+    ) -> Self {
+        Self::from_bvh(&occ.bvh, m, groups, ref_point)
+    }
+
+    /// 构造该侧向分析器时使用的空气参考点（声源坐标）。
+    #[inline]
+    pub fn ref_point(&self) -> [f64; 3] {
+        self.ref_point
     }
 
     fn group_policy(&self, gi: usize) -> FaceSidePolicy {
@@ -845,7 +864,22 @@ pub fn first_order_with(
     occ: &crate::geom::bvh::Occluder<'_>,
     m: &MeshData, groups: &[PlaneGroup], src: [f64; 3], dst: [f64; 3], o: &EarlyOpts,
 ) -> Vec<EarlyTap> {
-    let sides = SideAnalyzer::new(occ, m, groups, src);
+    let sides = SideAnalyzer::from_bvh(&occ.bvh, m, groups, src);
+    first_order_cached(&occ.bvh, m, groups, &sides, src, dst, o)
+}
+
+/// 复用外部缓存的 `Bvh` 与对应声源位置的 [`SideAnalyzer`] 求全部有效一阶反射（与 [`first_order`] 逐位一致）。
+///
+/// 适用于听者高频漫游但房间网格与声源位置不变的场景：免去每帧重建 BVH 与全网格侧向拓扑分析。
+pub fn first_order_cached(
+    bvh: &crate::geom::bvh::Bvh,
+    m: &MeshData,
+    groups: &[PlaneGroup],
+    sides: &SideAnalyzer,
+    src: [f64; 3],
+    dst: [f64; 3],
+    o: &EarlyOpts,
+) -> Vec<EarlyTap> {
     let mut out: Vec<EarlyTap> = Vec::new();
     for (gi, g) in groups.iter().enumerate() {
         let n = g.normal;
@@ -876,8 +910,8 @@ pub fn first_order_with(
         let tau = (d1 + d2) / o.c;
         if tau > o.tau_max { continue }
         // 遮挡：s→x 与 x→r 都不能先撞到别的东西（BVH；`tmax = 长度 − tol` 与原语义一致）
-        if occ.blocked_ray(src, scale(sub(x, src), 1.0 / d1.max(1e-12)), 1e-9, d1 - o.tol, None) { continue }
-        if occ.blocked_ray(x, scale(sub(dst, x), 1.0 / d2.max(1e-12)), 1e-9, d2 - o.tol, None) { continue }
+        if bvh.any_hit(m, src, scale(sub(x, src), 1.0 / d1.max(1e-12)), 1e-9, d1 - o.tol, None) { continue }
+        if bvh.any_hit(m, x, scale(sub(dst, x), 1.0 / d2.max(1e-12)), 1e-9, d2 - o.tol, None) { continue }
         // Seam guard: prevent specular reflection from leaking under a partition/wall meeting plane group `g` at `x`
         let step_a = (o.tol * 1.5).min(0.25 * d1);
         let step_b = (o.tol * 1.5).min(0.25 * d2);
@@ -885,7 +919,12 @@ pub fn first_order_with(
         let vb = scale(sub(dst, x), step_b / d2.max(1e-12));
         let p_in = [x[0] + va[0], x[1] + va[1], x[2] + va[2]];
         let p_out = [x[0] + vb[0], x[1] + vb[1], x[2] + vb[2]];
-        if occ.blocked_excluding(p_in, p_out, None, &g.tris) { continue }
+        let seam_d = sub(p_out, p_in);
+        let seam_len = norm(seam_d);
+        if seam_len >= 1e-12 {
+            let seam_u = scale(seam_d, 1.0 / seam_len);
+            if bvh.any_hit_ex(m, p_in, seam_u, 1e-6, seam_len - 1e-6, None, &g.tris) { continue }
+        }
         let dir = scale(sub(dst, x), 1.0 / d2.max(1e-12));
         out.push(EarlyTap {
             delay: tau,
