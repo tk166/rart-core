@@ -1066,29 +1066,40 @@ fn span(grid: &[f64], x: f64) -> (usize, usize, f64) {
     (i, i + 1, t)
 }
 
-/// 世界系方向 → 声源局部 (az, el)（度）。局部 x = 声源朝向。
-pub fn to_local_angles(dir_world: [f64; 3], aim_world: [f64; 3]) -> (f64, f64) {
+/// 构造以 `aim_world` 为局部 +X（前向）的右手标准正交基 `(f=前, y=左, z=上)`。
+///
+/// 始终优先将世界 `+Z` 正交投影到 `f` 的法平面（`z_raw = [0,0,1] - f·f_z`），在 `norm(z_raw) >= 1e-4`
+/// （仰/俯角 ≤ ~89.994°，`f64` 仍保留约 12 位有效精度且避免在 81.9° 附近引入人工翻滚不连续环）时直接使用；
+/// 仅当 `aim` 落在距天顶/天底 `0.006°` 以内（`norm(z_raw) < 1e-4`）时回退至世界 `+X` 并对其做
+/// Gram-Schmidt 正交化，保证严格单位正交、右手系与有限值。
+fn local_frame(aim_world: [f64; 3]) -> ([f64; 3], [f64; 3], [f64; 3]) {
     let f = unit(aim_world);
-    let d = unit(dir_world);
-    // 局部 z：世界 +z 去掉沿 f 的分量
-    let mut z = [0.0, 0.0, 1.0];
-    let dotfz = f[2];
-    z = [
-        z[0] - f[0] * dotfz,
-        z[1] - f[1] * dotfz,
-        z[2] - f[2] * dotfz,
-    ];
-    if norm(z) < 1e-6 {
-        z = [1.0, 0.0, 0.0]
+    let z_raw = [-f[0] * f[2], -f[1] * f[2], 1.0 - f[2] * f[2]];
+    let z = if norm(z_raw) >= 1e-4 {
+        unit(z_raw)
     } else {
-        z = unit(z)
-    }
+        // 退化极点（|f_z| ≈ 1）：以世界 +X 为参考上方向并正交化
+        let ref_up = [1.0, 0.0, 0.0];
+        let dot_fr = f[0];
+        unit([
+            ref_up[0] - f[0] * dot_fr,
+            ref_up[1] - f[1] * dot_fr,
+            ref_up[2] - f[2] * dot_fr,
+        ])
+    };
     // 右手系（X 前 / Y 左 / Z 上）：y = z × f
-    let y = [
+    let y = unit([
         z[1] * f[2] - z[2] * f[1],
         z[2] * f[0] - z[0] * f[2],
         z[0] * f[1] - z[1] * f[0],
-    ];
+    ]);
+    (f, y, z)
+}
+
+/// 世界系方向 → 声源局部 (az, el)（度）。局部 x = 声源朝向。
+pub fn to_local_angles(dir_world: [f64; 3], aim_world: [f64; 3]) -> (f64, f64) {
+    let (f, y, z) = local_frame(aim_world);
+    let d = unit(dir_world);
     let xc = d[0] * f[0] + d[1] * f[1] + d[2] * f[2];
     let yc = d[0] * y[0] + d[1] * y[1] + d[2] * y[2];
     let zc = d[0] * z[0] + d[1] * z[1] + d[2] * z[2];
@@ -1290,5 +1301,150 @@ Frequency (Hz),On Axis (dB),Listening Window (dB),Early Reflections (dB),Sound P
         let deg = im.atan2(re).to_degrees();
         assert!((db + 9.0).abs() < 1e-6, "expected -9 dB, got {db:.4}");
         assert!((deg + 90.0).abs() < 1e-6, "expected -90 deg, got {deg:.4}");
+    }
+
+    #[test]
+    fn near_vertical_and_degenerate_aim_produce_orthonormal_frame_and_finite_gains() {
+        let dot = |a: [f64; 3], b: [f64; 3]| a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+        let cross = |a: [f64; 3], b: [f64; 3]| {
+            [
+                a[1] * b[2] - a[2] * b[1],
+                a[2] * b[0] - a[0] * b[2],
+                a[0] * b[1] - a[1] * b[0],
+            ]
+        };
+
+        let txt = r#"{
+            "source": "ceiling_test",
+            "az_deg": [-180, -90, 0, 90, 180],
+            "el_deg": [-90, 0, 90],
+            "gains_db": [
+                [[-18,-18,-18,-18,-18,-18],[-12,-12,-12,-12,-12,-12],[-6,-6,-6,-6,-6,-6],[-12,-12,-12,-12,-12,-12],[-18,-18,-18,-18,-18,-18]],
+                [[-15,-15,-15,-15,-15,-15],[-6,-6,-6,-6,-6,-6],[0,0,0,0,0,0],[-6,-6,-6,-6,-6,-6],[-15,-15,-15,-15,-15,-15]],
+                [[-18,-18,-18,-18,-18,-18],[-12,-12,-12,-12,-12,-12],[-6,-6,-6,-6,-6,-6],[-12,-12,-12,-12,-12,-12],[-18,-18,-18,-18,-18,-18]]
+            ]
+        }"#;
+        let dir_tbl = Directivity::from_json(txt).unwrap();
+
+        let aims = [
+            [0.0, 0.0, -1.0],
+            [0.0, 0.0, 1.0],
+            [0.02, 0.0, -0.9998],
+            [5e-5, 0.0, -1.0],
+            [0.0, 0.0, 0.0],
+        ];
+        let probes = [
+            [1.0, 0.0, 0.0],
+            [0.0, 1.0, 0.0],
+            [0.0, 0.0, -1.0],
+            [0.0, 0.0, 1.0],
+            [0.02, 0.0, -0.9998],
+            [-0.5, 0.5, -0.7],
+        ];
+
+        for aim in aims {
+            let (f, y, z) = local_frame(aim);
+            for v in [f, y, z] {
+                assert!(
+                    v.iter().all(|c| c.is_finite()),
+                    "aim={aim:?}: non-finite basis vector {v:?}"
+                );
+                assert!(
+                    (norm(v) - 1.0).abs() < 1e-12,
+                    "aim={aim:?}: basis vector not unit: norm={}",
+                    norm(v)
+                );
+            }
+            assert!(dot(f, y).abs() < 1e-12, "aim={aim:?}: f·y={}", dot(f, y));
+            assert!(dot(f, z).abs() < 1e-12, "aim={aim:?}: f·z={}", dot(f, z));
+            assert!(dot(y, z).abs() < 1e-12, "aim={aim:?}: y·z={}", dot(y, z));
+            let det = dot(cross(f, y), z);
+            assert!(
+                (det - 1.0).abs() < 1e-12,
+                "aim={aim:?}: basis must be right-handed, det={det}"
+            );
+
+            for &d in &probes {
+                let (az, el) = to_local_angles(d, aim);
+                assert!(
+                    az.is_finite() && (-180.0..=180.0).contains(&az),
+                    "aim={aim:?}, dir={d:?}: invalid az={az}"
+                );
+                assert!(
+                    el.is_finite() && (-90.0..=90.0).contains(&el),
+                    "aim={aim:?}, dir={d:?}: invalid el={el}"
+                );
+                let g = dir_tbl.gain(d, aim);
+                for (b, &gb) in g.iter().enumerate() {
+                    assert!(
+                        gb.is_finite() && (0.0..=1.0001).contains(&gb),
+                        "aim={aim:?}, dir={d:?}, band={b}: out-of-bounds gain={gb}"
+                    );
+                }
+            }
+
+            if norm(aim) > 1e-12 {
+                let (az0, el0) = to_local_angles(aim, aim);
+                assert!(
+                    az0.abs() < 1e-9 && el0.abs() < 1e-9,
+                    "aim={aim:?}: on-axis should map to (0, 0), got ({az0}, {el0})"
+                );
+                let g_on = dir_tbl.gain(aim, aim);
+                assert!(
+                    g_on.iter().all(|&v| (v - 1.0).abs() < 1e-9),
+                    "aim={aim:?}: on-axis gain should be 1.0, got {g_on:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn asymmetric_directivity_is_continuous_across_81_9_deg_elevation_at_az_90() {
+        // 强左右/上下非对称指向性表：若局部坐标系在 ~81.9° 处发生 90° 滚转跳变，
+        // 离轴增益会出现 > 8 dB 的阶跃突变；保持世界 +Z 参考至 89.994° 后必须平滑连续 (< 0.25 dB)。
+        let txt = r#"{
+            "source": "asymmetric_roll_test",
+            "az_deg": [-180, -90, 0, 90, 180],
+            "el_deg": [-90, 0, 90],
+            "gains_db": [
+                [[-18,-18,-18,-18,-18,-18],[-15,-15,-15,-15,-15,-15],[-12,-12,-12,-12,-12,-12],[-15,-15,-15,-15,-15,-15],[-18,-18,-18,-18,-18,-18]],
+                [[-16,-16,-16,-16,-16,-16],[-14,-14,-14,-14,-14,-14],[0,0,0,0,0,0],[-2,-2,-2,-2,-2,-2],[-16,-16,-16,-16,-16,-16]],
+                [[-18,-18,-18,-18,-18,-18],[-4,-4,-4,-4,-4,-4],[-3,-3,-3,-3,-3,-3],[-4,-4,-4,-4,-4,-4],[-18,-18,-18,-18,-18,-18]]
+            ]
+        }"#;
+        let dir_tbl = Directivity::from_json(txt).unwrap();
+
+        let aim_at_az90 = |el_deg: f64| -> [f64; 3] {
+            let el = el_deg.to_radians();
+            [0.0, el.cos(), el.sin()]
+        };
+
+        let probe_dirs = [
+            [1.0, 0.0, 0.0],
+            [-1.0, 0.0, 0.0],
+            [0.0, 1.0, 0.0],
+            [0.6, 0.4, -0.7],
+            [-0.5, 0.5, 0.7],
+        ];
+
+        for sign in [-1.0_f64, 1.0_f64] {
+            let aim_before = aim_at_az90(sign * 81.85);
+            let aim_after = aim_at_az90(sign * 81.95);
+            for &probe in &probe_dirs {
+                let g_before = dir_tbl.gain(probe, aim_before);
+                let g_after = dir_tbl.gain(probe, aim_after);
+                for b in 0..N_BANDS {
+                    let db_before = 20.0 * g_before[b].max(1e-12).log10();
+                    let db_after = 20.0 * g_after[b].max(1e-12).log10();
+                    let delta = (db_before - db_after).abs();
+                    assert!(
+                        delta < 0.25,
+                        "el={}→{}° (az=90°), probe={probe:?}, band={b}: discontinuity {delta:.3} dB ({db_before:.2} vs {db_after:.2} dB)",
+                        sign * 81.85,
+                        sign * 81.95
+                    );
+                }
+            }
+        }
     }
 }
