@@ -296,6 +296,9 @@ pub struct ArtModel {
     pub raw_escaped: usize,
     /// 发射的射线总数
     pub raw_total_rays: usize,
+    /// Number of empty columns filled during assembly, before band weighting.
+    pub diffuse_columns_filled: usize,
+    pub specular_columns_filled: usize,
     /// 可见路径数（= 非零 `path_lengths` 的个数）
     pub num_paths: usize,
     /// 每条路径的长度（米）
@@ -607,6 +610,8 @@ pub fn assemble_with(
         num_patches: np,
         raw_escaped: raw.escaped,
         raw_total_rays: raw.total_rays,
+        diffuse_columns_filled: d_filled,
+        specular_columns_filled: s_filled,
         num_paths: nv,
         path_lengths: pl,
         path_etendues: pe,

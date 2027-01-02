@@ -104,6 +104,21 @@ pub struct Recipe {
     pub sampler: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub skip_mode: Option<String>,
+    // Effective solver parameters and fallback counts. Legacy packages omit these.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fs: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub short_delay: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub nev: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub visibility: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fill_empty_diffuse: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub diffuse_columns_filled: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub specular_columns_filled: Option<usize>,
     /// `patches.bin` 内容指纹（FNV-1a64），用于跨流程绑定几何版本
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub geom_hash: Option<String>,

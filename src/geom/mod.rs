@@ -24,6 +24,28 @@ pub mod obj;
 pub mod parallel2d;
 pub mod voxel;
 
+// ── Phase 3：可复用的网格诊断 / 面选择拓扑 / 参数化声学元件 ──
+// 这三块**只出数**（零 GUI、零音频设备、零 FFI），`rart-ar` 与 `rart-baker` 共用同一份实现：
+//   * `preflight` —— 导入前诊断（漏缝 / 非流形 / 退化 / 单位错配）
+//   * `selection` —— 面选择拓扑预计算（L2 共面泛洪 / L3 连通体 / L5 法向分类与小面继承）
+//   * `acoustic_elements` —— `AbsorberBlock` / `AcousticBaffle` 的水密 12 三角盒体（含 2 mm 贴墙间隙）
+pub mod acoustic_elements;
+pub mod preflight;
+pub mod selection;
+
 pub use csg::{csg_dedupe, CsgOpts, CsgReport};
 pub use obj::{load_obj, write_obj, MeshData};
 pub use voxel::{extract_cavity, CavityOpts, CavityReport};
+
+pub use acoustic_elements::{
+    AbsorberBlock, AcousticBaffle, AcousticElementMesh, BoxFaceGroup, ElementFrame, BOX_TRIANGLES,
+    MAX_AIR_GAP_M, WALL_CLEARANCE_M,
+};
+pub use preflight::{
+    analyze_mesh_preflight, analyze_mesh_preflight_mesh, MeshPreflightReport, DEGENERATE_AREA_M2,
+    SCALE_WARN_TOO_LARGE_M, SCALE_WARN_TOO_SMALL_M,
+};
+pub use selection::{
+    MeshSelectionTopology, SurfaceNormalClass, CEILING_NZ_MAX, DEFAULT_COPLANAR_DEG,
+    DEFAULT_TINY_FACE_M2, FLOOR_NZ_MIN, WALL_NZ_ABS_MAX,
+};

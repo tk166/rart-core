@@ -13,7 +13,9 @@ publish = false
 default = ["geom", "bundle", "metrics"]
 
 # ── 叶子模块（互相独立）──
-geom = ["dep:geo"]                          # OBJ / CSG / 体素 / 早期镜像 / 边 / BVH
+# ⚠️ `geom` 现在也带 serde：`geom::preflight::MeshPreflightReport` 必须能被 `rart-baker preflight --json`
+#    与 `rart-ar` 的导入面板直接序列化（serde 是纯 Rust、无 FFI，符合「core 只出数」的边界）。
+geom = ["dep:geo", "dep:serde"]             # OBJ / CSG / 体素 / 早期镜像 / 边 / BVH / 诊断 / 面选择 / 元件盒
 bundle = ["dep:serde", "dep:serde_json"]    # .sabundle 产物格式
 metrics = []    # ISO 3382-1 指标
 hrtf = []       # .sahrf 产物 + 方向插值 + 分数延迟
@@ -38,7 +40,7 @@ runtime = ["hrtf", "pose"]
 full = ["room", "render", "runtime", "verify"]
 
 [dependencies]
-# 只有 `bundle` 用 serde（`[实测]` 全仓唯一一处 `Serialize/Deserialize` 在 bundle）
+# 产物格式（`.sabundle`）与 `geom` 的诊断报告用 serde（纯 Rust，无 FFI）
 serde = { version = "1", features = ["derive"], optional = true }
 serde_json = { version = "1", optional = true }
 # ⚠️ `default-features = false` 是刻意的：默认会拉 `rayon`（并行）与 `spade`（Delaunay），

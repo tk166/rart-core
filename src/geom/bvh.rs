@@ -77,6 +77,72 @@ pub struct Bvh {
 
 impl Bvh {
     pub fn is_empty(&self) -> bool { self.nodes.is_empty() }
+
+    /// Traverse in near-first order while keeping the caller's exact intersection
+    /// and exclusion rules. Rejected faces never shorten the search interval.
+    /// Equal-distance hits are resolved by input order, as in a linear scan.
+    #[cfg(feature = "room")]
+    pub(crate) fn nearest_filtered(
+        &self, origin: [f32; 3], direction: [f32; 3],
+        mut hit: impl FnMut(usize) -> Option<f32>,
+    ) -> Option<(usize, f32)> {
+        if self.nodes.is_empty() { return None; }
+        let o = origin.map(f64::from);
+        let inv = direction.map(|x| 1.0 / f64::from(x));
+        let entry = |id: u32| -> f64 {
+            let node = &self.nodes[id as usize];
+            let mut near = 0.0_f64;
+            let mut far = f64::INFINITY;
+            for k in 0..3 {
+                let (lo, hi) = (node.bmin[k], node.bmax[k]);
+                // A triangle test permits up to two slightly negative barycentric
+                // weights. Also allow f32 rounding on translated meshes.
+                let pad = (hi - lo) * 0.0021
+                    + 16.0 * f64::from(f32::EPSILON) * (1.0 + lo.abs().max(hi.abs()).max(o[k].abs()));
+                if direction[k] == 0.0 {
+                    if o[k] < lo - pad || o[k] > hi + pad { return f64::INFINITY; }
+                } else {
+                    let a = (lo - pad - o[k]) * inv[k];
+                    let b = (hi + pad - o[k]) * inv[k];
+                    near = near.max(a.min(b));
+                    far = far.min(a.max(b));
+                    if near > far { return f64::INFINITY; }
+                }
+            }
+            near
+        };
+        // Median splits on u32 face counts bound depth to 32. No per-ray allocation.
+        let mut stack = [(0_u32, 0.0_f64); 34];
+        let mut len = 1;
+        let mut best = (usize::MAX, f32::INFINITY);
+        while len != 0 {
+            len -= 1;
+            let (id, near) = stack[len];
+            if near > f64::from(best.1) { continue; }
+            let node = &self.nodes[id as usize];
+            if node.count != 0 {
+                for &face in &self.tris[node.start as usize..(node.start + node.count) as usize] {
+                    let i = face as usize;
+                    if let Some(t) = hit(i) {
+                        if t.is_finite() && (t < best.1 || (t == best.1 && i < best.0)) {
+                            best = (i, t);
+                        }
+                    }
+                }
+            } else {
+                let mut a = (node.left, entry(node.left));
+                let mut b = (node.right, entry(node.right));
+                if a.1 < b.1 { std::mem::swap(&mut a, &mut b); }
+                for item in [a, b] {
+                    if item.1.is_finite() && item.1 <= f64::from(best.1) {
+                        stack[len] = item;
+                        len += 1;
+                    }
+                }
+            }
+        }
+        (best.0 != usize::MAX).then_some(best)
+    }
     pub fn node_count(&self) -> usize { self.nodes.len() }
 
     /// 由网格构建（三角形索引与 `mesh.faces` 对齐）。
